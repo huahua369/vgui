@@ -88,6 +88,8 @@ public:
     // DPI is read from the event's SDL window. Route gamepad button presses
     // only to the active preview for the foreground window.
     bool handle_event(const SDL_Event&, vgui_cursor& cursor);
+    // Check the canvas input gate without moving focus or dispatching an event.
+    bool accepts_gamepad_input() const;
     void set_navigation_editor(std::function<void(std::uint64_t, set_property)> commit);
     // Discard any open preview dialog and drop input ownership without invalidating a cached frame.
     void cancel_interaction();

@@ -167,6 +167,11 @@ public:
     }
     const ui::session& history() const { return session_; }
     std::string_view selection() const { return workbench_.selection(); }
+    vgui_item_id gamepad_page() const {
+        const auto* page = find_page(active_);
+        return page && page->preview && page->last_model_revision == session_.revision() &&
+            !vgui_drag_active(shell_) && page->preview->accepts_gamepad_input() ? active_ : 0;
+    }
     bool preview_event(const SDL_Event& event, vgui_cursor& cursor) {
         // An active drag-and-drop also owns keyboard events such as Escape.
         if (event.type != SDL_EVENT_WINDOW_FOCUS_LOST && vgui_drag_active(shell_)) return false;
@@ -3995,14 +4000,17 @@ public:
         require_(SDL_GetGamepadFromID(id_) != nullptr, "the editor did not open the hot-plugged gamepad");
     }
 
-    void tap(SDL_GamepadButton button) {
+    void set_button(SDL_GamepadButton button, bool down) {
         require_(SDL_GetKeyboardFocus() == window_, "the smoke window lost SDL keyboard focus");
-        for (const bool down : {true, false}) {
-            require_(SDL_SetJoystickVirtualButton(joystick_, button, down), "cannot set a virtual gamepad button");
-            // Dispatch each real SDL edge before scheduling the next one.
-            SDL_UpdateJoysticks();
-            frame_();
-        }
+        require_(SDL_SetJoystickVirtualButton(joystick_, button, down), "cannot set a virtual gamepad button");
+        // Dispatch each real SDL edge before scheduling the next one.
+        SDL_UpdateJoysticks();
+        frame_();
+    }
+
+    void tap(SDL_GamepadButton button) {
+        set_button(button, true);
+        set_button(button, false);
     }
 
     void move_stick(SDL_GamepadAxis axis, Sint16 value) {
@@ -4519,7 +4527,8 @@ void exercise_navigation_edit(os_window& win, vgui_context* shell, designer& edi
 }
 
 void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_context* shell,
-                         designer& editor, const std::function<void()>& frame, const fs::path& sandbox) {
+                         designer& editor, const std::function<void()>& frame,
+                         const std::function<void(Uint64)>& advance_gamepad, const fs::path& sandbox) {
     const auto require = [](bool passed, std::string_view message) {
         if (!passed) throw std::runtime_error("Native navigation: " + std::string(message));
     };
@@ -4903,6 +4912,182 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         "returning to Design must hide an open focus debug strip and its toggle");
     pad.unplug();
     unchanged("navigating, toggling focus debug, locating nodes, or simulating availability changed the design");
+
+    {
+        // A three-node cycle distinguishes one step from no step or several.
+        // Keep it separate from the fixture that checks automatic links and pixels.
+        ui::document repeat_doc;
+        require(ui::decode_json(R"({"format":"vgui-ui-design","version":1,"root":"root","nodes":{
+            "root":{"type":"panel","props":{"layout":"absolute","nav_start":"first"},
+                "children":["first","second","third","dialog"]},
+            "first":{"type":"button","props":{"x":20,"y":40,"width":100,"height":36,"text":"First",
+                "nav_right":"second","nav_left":"third","open_modal":"dialog","action":"repeat.open"}},
+            "second":{"type":"button","props":{"x":150,"y":40,"width":100,"height":36,"text":"Second",
+                "nav_right":"third","nav_left":"first","action":"repeat.second"}},
+            "third":{"type":"button","props":{"x":280,"y":40,"width":100,"height":36,"text":"Third",
+                "nav_right":"first","nav_left":"second","action":"repeat.third"}},
+            "dialog":{"type":"panel","props":{"modal":true,"modal_start_focus":"inside_first",
+                "modal_return_focus":"first","x":40,"y":80,"width":300,"height":120,"layout":"row","gap":12},
+                "children":["inside_first","inside_second"]},
+            "inside_first":{"type":"button","props":{"width":100,"height":36,"text":"Inside first",
+                "nav_right":"inside_second"}},
+            "inside_second":{"type":"button","props":{"width":100,"height":36,"text":"Inside second",
+                "nav_right":"inside_first"}}
+        }})", repeat_doc), "decode the held gamepad fixture");
+        const auto repeat_file = sandbox / "nav-repeat.vgui.json";
+        require(ui::write_document(repeat_file, repeat_doc) && editor.open(repeat_file), "open the held gamepad fixture");
+        frame();
+        auto& repeat_preview = editor.preview();
+        const native_keyframe_input repeat_input{win, shell, repeat_preview, frame, require};
+        auto* repeat_canvas = repeat_input.widget("designer.preview.canvas");
+        auto* repeat_focus = repeat_input.widget("designer.preview.navigation_debug.focus");
+        const auto expect_focus = [&](std::string_view id, std::string_view message) {
+            const std::string_view text = vgui_widget_get_text(repeat_focus);
+            require(repeat_preview.running() && vgui_get_focus(shell) == repeat_canvas &&
+                text.ends_with(std::string(": ").append(id)), std::string(message) + " (actual: " + std::string(text) + ")");
+        };
+        const auto wait_focus = [&](Uint64 ms, std::string_view id, std::string_view message) {
+            advance_gamepad(ms);
+            expect_focus(id, message);
+        };
+        pad.plug();
+        repeat_input.click(mode);
+        repeat_input.click(debug);
+        expect_focus("first", "enter Run at the first repeat target");
+        constexpr auto dpad_right = SDL_GAMEPAD_BUTTON_DPAD_RIGHT, dpad_left = SDL_GAMEPAD_BUTTON_DPAD_LEFT;
+        constexpr auto left_x = SDL_GAMEPAD_AXIS_LEFTX, left_y = SDL_GAMEPAD_AXIS_LEFTY;
+
+        pad.set_button(dpad_right, true);
+        expect_focus("second", "D-pad did not move on button-down");
+        wait_focus(349, "second", "D-pad repeated before 350 ms");
+        wait_focus(1, "third", "D-pad did not repeat at 350 ms");
+        wait_focus(139, "third", "D-pad repeated before 140 ms");
+        wait_focus(1, "first", "D-pad did not repeat at 140 ms");
+        // Five repeat intervals: catching up would reach Third, not Second.
+        wait_focus(700, "second", "a stalled tick should dispatch exactly one step");
+        frame();
+        expect_focus("second", "a frame without clock advancement replayed a missed interval");
+        pad.set_button(dpad_right, false);
+        wait_focus(350, "second", "D-pad repeated after button-up");
+
+        pad.move_stick(left_x, 16384);
+        expect_focus("third", "left stick did not move on the first threshold crossing");
+        pad.move_stick(left_y, -16384);
+        pad.move_stick(left_x, 8193);
+        wait_focus(349, "third", "left stick repeated early or changed direction on a later axis crossing");
+        wait_focus(1, "first", "left stick did not repeat its first direction at 350 ms");
+        pad.move_stick(left_x, 8192);
+        wait_focus(140, "second", "centering only one axis canceled the held stick");
+        pad.move_stick(left_y, -8192);
+        wait_focus(140, "second", "left stick repeated after both axes recentered");
+        pad.move_stick(left_x, 16384);
+        expect_focus("third", "the recentered stick did not accept a new crossing");
+        wait_focus(200, "third", "new stick crossing reused the old repeat deadline");
+        pad.set_button(dpad_left, true);
+        expect_focus("second", "a newer D-pad direction did not move immediately");
+        wait_focus(349, "second", "a newer direction reused the older stick deadline");
+        wait_focus(1, "first", "the new direction should repeat on its own deadline");
+        pad.set_button(dpad_left, false);
+        wait_focus(350, "first", "releasing the current direction resumed the older held stick");
+        pad.move_stick(left_x, 0);
+
+        pad.set_button(dpad_right, true);
+        expect_focus("second", "move to the A action target");
+        pad.set_button(SDL_GAMEPAD_BUTTON_SOUTH, true);
+        require(status_text().ends_with("repeat.second [second]"), "A did not activate on button-down");
+        // Publish a different real action, then restore focus. Repeated A
+        // would now overwrite this status even if focus did not move.
+        keys.key(SDLK_RIGHT, SDL_SCANCODE_RIGHT);
+        action("repeat.third [third]");
+        keys.key(SDLK_RIGHT, SDL_SCANCODE_RIGHT);
+        keys.key(SDLK_RIGHT, SDL_SCANCODE_RIGHT);
+        expect_focus("second", "restore focus to the A action target");
+        wait_focus(350, "second", "A did not cancel the pending direction");
+        require(status_text().ends_with("repeat.third [third]"), "holding A activated again");
+        pad.set_button(SDL_GAMEPAD_BUTTON_SOUTH, false);
+        require(status_text().ends_with("repeat.third [third]"), "releasing A activated again");
+        pad.set_button(dpad_right, false);
+
+        keys.key(SDLK_LEFT, SDL_SCANCODE_LEFT);
+        action("repeat.open [first]");
+        expect_focus("inside_first", "open the authored Run modal");
+        pad.set_button(dpad_right, true);
+        expect_focus("inside_second", "move inside the authored Run modal");
+        pad.set_button(SDL_GAMEPAD_BUTTON_EAST, true);
+        expect_focus("first", "B did not close the Run modal on button-down");
+        wait_focus(350, "first", "B did not cancel the pending direction");
+        action("repeat.open [first]");
+        wait_focus(350, "inside_first", "holding B dismissed a newly opened Run modal");
+        pad.set_button(SDL_GAMEPAD_BUTTON_EAST, false);
+        expect_focus("inside_first", "releasing B closed the Run modal");
+        pad.set_button(dpad_right, false);
+        pad.tap(SDL_GAMEPAD_BUTTON_EAST);
+        expect_focus("first", "a new press of B did not close the Run modal");
+
+        pad.set_button(dpad_right, true);
+        expect_focus("second", "arm a repeat before the editor overlay");
+        editor.request(command::options);
+        frame();
+        auto* options_panel = vgui_modal_panel(shell);
+        auto* cancel = find_widget(options_panel, "designer.options.cancel", VGUI_BUTTON);
+        require(options_panel && cancel, "the editor Options overlay did not open");
+        pad.set_button(dpad_left, true);
+        require(vgui_modal_panel(shell) == options_panel, "gamepad input disrupted the editor overlay");
+        repeat_input.click(cancel);
+        require(!vgui_modal_active(shell), "the editor Options overlay did not close");
+        // Options releases runtime focus. Restore the canvas and use the
+        // configured initial focus before checking either still-held button.
+        vgui_set_focus(shell, repeat_canvas);
+        keys.key(SDLK_RIGHT, SDL_SCANCODE_RIGHT);
+        expect_focus("first", "restore Run focus after dismissing Options");
+        wait_focus(350, "first", "a held direction replayed after dismissing the editor overlay");
+        pad.set_button(dpad_right, false);
+        pad.set_button(dpad_left, false);
+
+        pad.move_stick(left_x, 16384);
+        expect_focus("second", "arm a stick repeat before leaving Run");
+        repeat_input.click(mode);
+        require(!repeat_preview.running(), "did not leave Run during the held stick");
+        repeat_input.click(mode);
+        expect_focus("first", "re-enter Run with the stick still held");
+        pad.move_stick(left_x, 24000);
+        wait_focus(350, "first", "a held stick replayed after re-entering Run");
+        pad.move_stick(left_x, 0);
+
+        pad.set_button(dpad_right, true);
+        expect_focus("second", "arm a repeat before switching pages");
+        require(editor.open(file), "switch to the other design page");
+        frame();
+        require(editor.open(repeat_file), "switch back to the repeat fixture");
+        frame();
+        vgui_set_focus(shell, repeat_canvas);
+        keys.key(SDLK_RIGHT, SDL_SCANCODE_RIGHT);
+        expect_focus("first", "restore Run focus after switching pages");
+        wait_focus(350, "first", "a held direction replayed after switching pages");
+        pad.set_button(dpad_right, false);
+
+        pad.set_button(dpad_right, true);
+        expect_focus("second", "arm a repeat before the window loses focus");
+        SDL_Event blur{};
+        blur.window.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+        blur.window.windowID = win.id;
+        require(SDL_PushEvent(&blur), "queue the SDL focus-lost event");
+        frame();
+        vgui_set_focus(shell, repeat_canvas);
+        keys.key(SDLK_RIGHT, SDL_SCANCODE_RIGHT);
+        expect_focus("first", "restore Run focus after the focus-lost event");
+        wait_focus(350, "first", "a held direction replayed after the window lost focus");
+        pad.set_button(dpad_right, false);
+
+        pad.set_button(dpad_right, true);
+        expect_focus("second", "arm a repeat before unplugging");
+        pad.unplug();
+        expect_focus("second", "the unplugged gamepad delivered a stale direction");
+        wait_focus(350, "second", "the unplugged gamepad still repeated");
+        require(editor.history().current() == repeat_doc && !editor.history().dirty(), "held navigation changed the design");
+        editor.request(command::close);
+        frame();
+    }
     exercise_navigation_edit(win, shell, editor, frame, sandbox, target.get(), desc, pixels, bgra);
 }
 
@@ -6950,37 +7135,80 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
         std::unique_ptr<SDL_JoystickID[], decltype(&SDL_free)> connected(SDL_GetGamepads(&count), SDL_free);
         if (connected) for (int i = 0; i < count; ++i) open_gamepad(connected[i]);
     }
+    const auto connected_gamepad = [&](SDL_JoystickID id) -> controller* {
+        const auto found = gamepads.find(id);
+        // SDL can queue final input events before GAMEPAD_REMOVED.
+        return found != gamepads.end() && SDL_GamepadConnected(found->second.pad.get()) ? &found->second : nullptr;
+    };
     const auto preview_input_available = [&] {
         return !editor.chooser_open() && !vgui_modal_active(shell.get()) &&
             !vgui_popup_active(shell.get()) && !vgui_context_get_open_menu(shell.get());
     };
+    const auto gamepad_page = [&]() -> vgui_item_id {
+        return SDL_GetKeyboardFocus() == win->window && preview_input_available() &&
+            !vgui_context_has_pointer_capture(shell.get()) ? editor.gamepad_page() : 0;
+    };
+    // Use the runtime SDL backend's cadence. The native smoke drives only
+    // this clock explicitly so drawing time cannot affect timing assertions.
+    constexpr Uint64 gamepad_initial_delay = 350, gamepad_repeat_interval = 140;
+    Uint64 smoke_gamepad_time = 0;
+    const auto gamepad_now = [&] { return smoke == native_smoke::navigation ? smoke_gamepad_time : SDL_GetTicks(); };
+    struct direction_repeat {
+        SDL_JoystickID controller;
+        SDL_GamepadButton direction;
+        bool stick;
+        vgui_item_id page;
+        Uint64 due;
+    };
+    std::optional<direction_repeat> repeat;
+    const auto cancel_inactive_repeat = [&] {
+        if (repeat && gamepad_page() != repeat->page) repeat.reset();
+    };
     const auto route_gamepad_press = [&](const SDL_Event& e) {
-        if (SDL_GetKeyboardFocus() == win->window && preview_input_available() &&
-            !vgui_context_has_pointer_capture(shell.get())) {
-            vgui_cursor unused = VGUI_CURSOR_NULL;
-            editor.preview_event(e, unused);
+        vgui_cursor unused = VGUI_CURSOR_NULL;
+        return editor.preview_event(e, unused);
+    };
+    const auto direction_press = [](SDL_JoystickID id, SDL_GamepadButton direction) {
+        SDL_Event press{};
+        press.gbutton.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+        press.gbutton.which = id;
+        press.gbutton.button = static_cast<Uint8>(direction);
+        press.gbutton.down = true;
+        return press;
+    };
+    const auto press = [&](const SDL_Event& e, bool stick) {
+        const auto page = gamepad_page();
+        if (!page || !route_gamepad_press(e)) return;
+        const auto button = static_cast<SDL_GamepadButton>(e.gbutton.button);
+        if (button >= SDL_GAMEPAD_BUTTON_DPAD_UP && button <= SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
+            // Only the latest accepted direction repeats, even with mixed inputs.
+            repeat = direction_repeat{e.gbutton.which, button, stick, page, gamepad_now() + gamepad_initial_delay};
+        } else {
+            repeat.reset(); // A/B can change the Run focus scope; neither repeats.
         }
     };
-    const auto dispatch = [&](const SDL_Event& e) {
+    const auto dispatch_event = [&](const SDL_Event& e) {
         // Controller events carry an instance ID, not a window ID. Never
         // forward them as shell input.
         if (e.type >= SDL_EVENT_JOYSTICK_AXIS_MOTION && e.type < SDL_EVENT_FINGER_DOWN) {
             if (e.type == SDL_EVENT_GAMEPAD_ADDED) open_gamepad(e.gdevice.which);
-            else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) gamepads.erase(e.gdevice.which);
-            else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && gamepads.contains(e.gbutton.which)) route_gamepad_press(e);
-            else if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
-                auto pad = gamepads.find(e.gaxis.which);
-                if (pad == gamepads.end()) return;
+            else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) {
+                gamepads.erase(e.gdevice.which);
+                if (repeat && repeat->controller == e.gdevice.which) repeat.reset();
+            } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                if (connected_gamepad(e.gbutton.which)) press(e, false);
+            } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+                if (repeat && !repeat->stick && repeat->controller == e.gbutton.which &&
+                    repeat->direction == e.gbutton.button) repeat.reset();
+            } else if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+                auto* pad = connected_gamepad(e.gaxis.which);
+                if (!pad) return;
                 // Advance the latch even when the preview cannot take input.
                 // A stick held across a dialog or mode switch must not replay.
-                if (const auto direction = pad->second.move_stick(e.gaxis)) {
-                    SDL_Event press{};
-                    press.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
-                    press.gbutton.which = e.gaxis.which;
-                    press.gbutton.button = static_cast<Uint8>(*direction);
-                    press.gbutton.down = true;
-                    route_gamepad_press(press);
-                }
+                if (const auto direction = pad->move_stick(e.gaxis))
+                    press(direction_press(e.gaxis.which, *direction), true);
+                else if (!pad->stick_latched && repeat && repeat->stick &&
+                    repeat->controller == e.gaxis.which) repeat.reset();
             }
             return;
         }
@@ -7005,6 +7233,14 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
             return;
         }
         if (!editor.chooser_open() || focus_lost) app.process_event(&e);
+    };
+    const auto dispatch = [&](const SDL_Event& e) {
+        if ((e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WINDOW_HIDDEN ||
+             e.type == SDL_EVENT_WINDOW_MINIMIZED) && e.window.windowID == win->id) repeat.reset();
+        cancel_inactive_repeat();
+        dispatch_event(e);
+        // Observe an interruption even if a later event in this batch restores input.
+        cancel_inactive_repeat();
     };
     auto last = SDL_GetTicks();
     int submitted_windows = 0;
@@ -7038,6 +7274,15 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
             (width != last_width || height != last_height))
             vgui_context_set_size(shell.get(), width, height);
         editor.refresh();
+        cancel_inactive_repeat();
+        if (repeat) {
+            if (const auto now = gamepad_now(); now >= repeat->due) {
+                if (connected_gamepad(repeat->controller) &&
+                    route_gamepad_press(direction_press(repeat->controller, repeat->direction)))
+                    repeat->due = now + gamepad_repeat_interval; // Never catch up after a stall.
+                else repeat.reset();
+            }
+        }
         const auto now = SDL_GetTicks();
         const float elapsed = float(now - last) / 1000.0f;
         const auto dt = std::clamp(elapsed, 0.0f, 0.05f);
@@ -7059,8 +7304,11 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
                 }, picker->sandbox);
                 std::puts("ui_designer_game_data: typed overrides, validation, cancellation, and page isolation passed");
             } else if (smoke == native_smoke::navigation) {
-                exercise_navigation(app.vgctx, cb.get(), *win, shell.get(), editor, advance, picker->sandbox);
-                std::puts("ui_designer_navigation: Run focus, D-pad and left-stick navigation, overrides, fallback hints, "
+                exercise_navigation(app.vgctx, cb.get(), *win, shell.get(), editor, advance, [&](Uint64 ms) {
+                    smoke_gamepad_time += ms;
+                    advance();
+                }, picker->sandbox);
+                std::puts("ui_designer_navigation: Run focus, D-pad and left-stick repeat, overrides, fallback hints, "
                     "debug pixels, locating nodes in the outline, and Design incoming link pixels, link editing, "
                     "initial focus editing, and Run from Selection with authored fallback passed");
             } else {
@@ -7081,7 +7329,12 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
             if (!editor.quitting() && submitted_windows == 0) {
                 SDL_Event e;
                 // A worker can post a chooser result without waking SDL, so keep the wait bounded.
-                if (SDL_WaitEventTimeout(&e, editor.chooser_open() ? 16 : 50)) dispatch(e);
+                int wait_ms = editor.chooser_open() ? 16 : 50;
+                if (repeat) {
+                    const auto now = gamepad_now();
+                    wait_ms = repeat->due <= now ? 0 : static_cast<int>(std::min<Uint64>(wait_ms, repeat->due - now));
+                }
+                if (SDL_WaitEventTimeout(&e, wait_ms)) dispatch(e);
             }
         };
 #ifdef _WIN32

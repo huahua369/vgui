@@ -4532,12 +4532,17 @@ struct designer_preview::impl {
         return true;
     }
 
-    bool gamepad_event(SDL_GamepadButton button) {
+    SDL_WindowID gamepad_window() const {
         if (!run || !ready || !frame || vgui_get_focus(shell) != canvas || !canvas_visible() ||
-            pressed || pan_button || edit_release) return false;
-        const auto window = SDL_GetWindowID(SDL_GetKeyboardFocus());
-        if (!window || (run_window && run_window != window)) return false;
+            pressed || pan_button || edit_release) return 0;
+        auto* focused = SDL_GetKeyboardFocus();
+        const auto window = focused ? SDL_GetWindowID(focused) : 0;
+        return !run_window || run_window == window ? window : 0;
+    }
 
+    bool gamepad_event(SDL_GamepadButton button) {
+        const auto window = gamepad_window();
+        if (!window) return false;
         switch (button) {
         case SDL_GAMEPAD_BUTTON_DPAD_UP: vgui_focus_navigate(ui.get(), VGUI_NAV_UP); break;
         case SDL_GAMEPAD_BUTTON_DPAD_DOWN: vgui_focus_navigate(ui.get(), VGUI_NAV_DOWN); break;
@@ -4629,6 +4634,7 @@ void designer_preview::sync(const document& doc, uint64_t rev, const std::filesy
 void designer_preview::set_render_context(vgpu_ctx_t* ctx) { p_->set_renderer(ctx); }
 void designer_preview::render(float dt) { p_->render(dt); }
 bool designer_preview::handle_event(const SDL_Event& e, vgui_cursor& cursor) { return p_->event(e, cursor); }
+bool designer_preview::accepts_gamepad_input() const { return p_->gamepad_window() != 0; }
 void designer_preview::set_navigation_editor(std::function<void(std::uint64_t, set_property)> commit) {
     p_->commit_navigation = std::move(commit);
     p_->update_toolbar();
