@@ -5,6 +5,7 @@
 
 #include <vgui/backend/vgui_render_target.h>
 #include <vgui/editor/color_picker.h>
+#include <SDL3/SDL_clipboard.h>
 #include <glm/vec4.hpp>
 
 // One private decoder in this TU, using the project's existing stb dependency.
@@ -1896,7 +1897,7 @@ struct designer_preview::impl {
     vgui_widget* simulation_button = nullptr;
     vgui_widget *navigation_debug_button = nullptr, *navigation_debug_panel = nullptr;
     vgui_widget *navigation_debug_gamepad_bar = nullptr, *navigation_debug_gamepad_text = nullptr, *navigation_debug_gamepad = nullptr;
-    vgui_widget *gamepad_older = nullptr, *gamepad_live = nullptr, *gamepad_newer = nullptr;
+    vgui_widget *gamepad_older = nullptr, *gamepad_live = nullptr, *gamepad_newer = nullptr, *gamepad_copy = nullptr;
     struct navigation_debug_entry {
         vgui_widget* button = nullptr;
         std::string node;
@@ -1916,6 +1917,8 @@ struct designer_preview::impl {
     static constexpr std::size_t gamepad_history_limit = 32;
     std::deque<gamepad_trace> gamepad_history;
     std::optional<std::size_t> gamepad_history_index; // No index: follow the newest record.
+    std::function<bool(const char*)> clipboard_writer;
+    vgui_toast_id gamepad_copy_toast = 0;
     bool navigation_debug_open = false, navigation_debug_refresh = true;
     vgui_widget* navigation_debug_press = nullptr;
     // Cache runtime-pixel bounds, not borrowed widgets. The draw callback
@@ -2225,6 +2228,7 @@ struct designer_preview::impl {
         gamepad_older = button(navigation_debug_gamepad_bar, "designer.preview.navigation_debug.gamepad.older");
         gamepad_live = button(navigation_debug_gamepad_bar, "designer.preview.navigation_debug.gamepad.live");
         gamepad_newer = button(navigation_debug_gamepad_bar, "designer.preview.navigation_debug.gamepad.newer");
+        gamepad_copy = button(navigation_debug_gamepad_bar, "designer.preview.navigation_debug.gamepad.copy");
         vgui_widget_set_text(gamepad_older, "‹");
         vgui_widget_set_text(gamepad_newer, "›");
         // Keep the arrows in place when "Live 32/32" becomes a bare index.
@@ -2245,6 +2249,7 @@ struct designer_preview::impl {
     ~impl() {
         if (focus_listener) vgui_context_remove_focus_listener(shell, focus_listener);
         if (runtime_focus_listener) vgui_context_remove_focus_listener(ui.get(), runtime_focus_listener);
+        if (gamepad_copy_toast) vgui_toast_dismiss(shell, gamepad_copy_toast);
         close_viewport_dialog();
         simulation_editor.close();
         blur();
@@ -2298,6 +2303,10 @@ struct designer_preview::impl {
         history_hint(gamepad_older, "preview.navigation_debug.gamepad.older", "Older input", "上一条输入");
         history_hint(gamepad_live, "preview.navigation_debug.gamepad.resume", "Follow the newest input", "回到最新输入并实时跟随");
         history_hint(gamepad_newer, "preview.navigation_debug.gamepad.newer", "Newer input", "下一条输入");
+        vgui_widget_set_text(gamepad_copy,
+            viewport_text(strings, "preview.navigation_debug.gamepad.copy", "Copy History", "复制记录"));
+        history_hint(gamepad_copy, "preview.navigation_debug.gamepad.copy_tip",
+            "Copy the retained gamepad input history to the clipboard", "将保留的手柄输入记录复制到剪贴板");
         vgui_widget_set_text(navigation_edit_button,
             viewport_text(strings, "preview.navigation_edit.button", "Navigation Links", "导航连线"));
         vgui_widget_set_tooltip(navigation_edit_button, viewport_text(strings, "preview.navigation_edit.tooltip",
@@ -2374,7 +2383,7 @@ struct designer_preview::impl {
     }
 
     bool is_gamepad_history_button(const vgui_widget* w) const {
-        return w == gamepad_older || w == gamepad_live || w == gamepad_newer;
+        return w == gamepad_older || w == gamepad_live || w == gamepad_newer || w == gamepad_copy;
     }
 
     const gamepad_trace* displayed_gamepad_trace() const {
@@ -2385,6 +2394,7 @@ struct designer_preview::impl {
     void reset_gamepad_history() {
         gamepad_history.clear();
         gamepad_history_index.reset();
+        if (gamepad_copy_toast) vgui_toast_dismiss(shell, std::exchange(gamepad_copy_toast, 0));
     }
 
     void record_gamepad(gamepad_trace trace) {
@@ -2433,7 +2443,8 @@ struct designer_preview::impl {
         return "";
     }
 
-    void append_navigation_rejection(std::string& tooltip, std::string_view rejected, vgui_navigation_rejection reason) const {
+    void append_navigation_rejection(std::string& tooltip, std::string_view rejected, vgui_navigation_rejection reason,
+                                    std::string_view indent = {}) const {
         const auto tr = [&](std::string_view key, const char* en, const char* zh) {
             return viewport_text(strings, key, en, zh);
         };
@@ -2453,14 +2464,54 @@ struct designer_preview::impl {
         }
         if (!message) return;
         if (rejected.empty()) rejected = tr("preview.navigation_debug.internal", "Internal control", "内部控件");
-        tooltip.append("\n").append(tr("preview.navigation_debug.skipped", "Skipped explicit target:", "跳过显式目标："))
+        tooltip.append("\n").append(indent).append(tr("preview.navigation_debug.skipped", "Skipped explicit target:", "跳过显式目标："))
             .append(" ").append(rejected).append(" (").append(message).append(")");
+    }
+
+    void append_gamepad_trace(std::string& text, const gamepad_trace& trace) const {
+        const auto tr = [&](std::string_view key, const char* en, const char* zh) {
+            return viewport_text(strings, key, en, zh);
+        };
+        const auto& [input, before, after, changed, path, result] = trace;
+        if (const auto direction = gamepad_direction(input.button)) {
+            text.append(input.stick ? tr("preview.navigation_debug.gamepad.stick", "Left stick", "左摇杆") :
+                tr("preview.navigation_debug.gamepad.dpad", "D-pad", "十字键")).append(" ").append(navigation_direction_text(*direction));
+        } else text += input.button == SDL_GAMEPAD_BUTTON_SOUTH ? "A" : "B";
+        if (input.repeat) text.append(" [").append(tr("preview.navigation_debug.gamepad.repeat", "Repeat", "连发")).append("]");
+        const auto name = [&](const std::optional<std::string>& id) {
+            if (!id) return tr("preview.navigation_debug.none", "None", "无");
+            return id->empty() ? tr("preview.navigation_debug.internal", "Internal control", "内部控件") : id->c_str();
+        };
+        text.append("  |  ").append(tr("preview.navigation_debug.focus", "Focus", "焦点")).append(": ").append(name(before));
+        if (changed) text.append(" → ").append(name(after));
+        else text.append(" [").append(tr("preview.navigation_debug.gamepad.unchanged", "Unchanged", "未变化")).append("]");
+        if (const auto* source = navigation_path_text(path)) text.append(" [").append(source).append("]");
+    }
+
+    void copy_gamepad_history() {
+        std::string text(viewport_text(strings, "preview.navigation_debug.gamepad.copy_title", "Gamepad input history", "手柄输入记录"));
+        std::size_t number = 0;
+        for (const auto& trace : gamepad_history) {
+            text.append("\n").append(std::to_string(++number)).append(". ");
+            append_gamepad_trace(text, trace);
+            append_navigation_rejection(text, trace.result.rejected_id, trace.result.reason, "   ");
+        }
+        const bool copied = clipboard_writer ? clipboard_writer(text.c_str()) : SDL_SetClipboardText(text.c_str());
+        if (gamepad_copy_toast) vgui_toast_dismiss(shell, gamepad_copy_toast);
+        vgui_toast_options options;
+        vgui_toast_options_default(&options);
+        options.level = copied ? VGUI_TOAST_SUCCESS : VGUI_TOAST_ERROR;
+        const auto* message = copied ?
+            viewport_text(strings, "preview.navigation_debug.gamepad.copied", "Gamepad history copied", "已复制手柄记录") :
+            viewport_text(strings, "preview.navigation_debug.gamepad.copy_failed", "Could not copy gamepad history", "无法复制手柄记录");
+        gamepad_copy_toast = vgui_toast_show(shell, message, &options);
     }
 
     void refresh_gamepad_debug() {
         const bool history_visible = run && navigation_debug_open && gamepad_history.size() > 1;
         for (auto* w : {gamepad_older, gamepad_live, gamepad_newer}) vgui_widget_set_visible(w, history_visible);
         const auto* trace = displayed_gamepad_trace();
+        vgui_widget_set_visible(gamepad_copy, run && navigation_debug_open && trace);
         refresh_gamepad_locators(trace);
         if (!run || !navigation_debug_open) return;
         const auto tr = [&](std::string_view key, const char* en, const char* zh) {
@@ -2479,23 +2530,8 @@ struct designer_preview::impl {
         const auto* none = tr("preview.navigation_debug.none", "None", "无");
         std::string text(gamepad_history_index ? tr("preview.navigation_debug.gamepad.history", "Gamepad history: ", "手柄历史：") :
             tr("preview.navigation_debug.gamepad", "Last gamepad input: ", "最近手柄输入："));
-        if (!trace) text += none;
-        else {
-            const auto& [input, before, after, changed, path, result] = *trace;
-            if (const auto direction = gamepad_direction(input.button)) {
-                text.append(input.stick ? tr("preview.navigation_debug.gamepad.stick", "Left stick", "左摇杆") :
-                    tr("preview.navigation_debug.gamepad.dpad", "D-pad", "十字键")).append(" ").append(navigation_direction_text(*direction));
-            } else text += input.button == SDL_GAMEPAD_BUTTON_SOUTH ? "A" : "B";
-            if (input.repeat) text.append(" [").append(tr("preview.navigation_debug.gamepad.repeat", "Repeat", "连发")).append("]");
-            const auto name = [&](const std::optional<std::string>& id) {
-                if (!id) return none;
-                return id->empty() ? tr("preview.navigation_debug.internal", "Internal control", "内部控件") : id->c_str();
-            };
-            text.append("  |  ").append(tr("preview.navigation_debug.focus", "Focus", "焦点")).append(": ").append(name(before));
-            if (changed) text.append(" → ").append(name(after));
-            else text.append(" [").append(tr("preview.navigation_debug.gamepad.unchanged", "Unchanged", "未变化")).append("]");
-            if (const auto* source = navigation_path_text(path)) text.append(" [").append(source).append("]");
-        }
+        if (trace) append_gamepad_trace(text, *trace);
+        else text += none;
         if (text != vgui_widget_get_text(navigation_debug_gamepad))
             vgui_widget_set_text(navigation_debug_gamepad, text.c_str());
         if (trace) append_navigation_rejection(text, trace->result.rejected_id, trace->result.reason);
@@ -2805,7 +2841,7 @@ struct designer_preview::impl {
         for (const auto& entry : navigation_debug_targets) vgui_widget_set_background(entry.button, inactive);
         vgui_widget_set_background(navigation_debug_destination.button, inactive);
         vgui_widget_set_background(navigation_debug_rejected.button, inactive);
-        for (auto* w : {gamepad_older, gamepad_live, gamepad_newer}) vgui_widget_set_background(w, inactive);
+        for (auto* w : {gamepad_older, gamepad_live, gamepad_newer, gamepad_copy}) vgui_widget_set_background(w, inactive);
         if ((vgui_widget_get_checked(navigation_debug_button) != 0) != navigation_debug_open)
             vgui_widget_set_checked(navigation_debug_button, navigation_debug_open);
         navigation_debug_refresh = true;
@@ -3031,10 +3067,15 @@ struct designer_preview::impl {
             return;
         }
         if (self.is_gamepad_history_button(w)) {
-            if (!self.run || !self.navigation_debug_open || self.gamepad_history.size() < 2 ||
-                !vgui_widget_get_enabled(w) || !((event->type == VGUI_EVENT_CLICK && event->button == 1) ||
+            if (!self.run || !self.navigation_debug_open || self.gamepad_history.empty() ||
+                !vgui_widget_get_visible(w) || !vgui_widget_get_enabled(w) ||
+                !((event->type == VGUI_EVENT_CLICK && event->button == 1) ||
                     (event->type == VGUI_EVENT_KEY_DOWN && event->mods == VGUI_MOD_NONE &&
                         (event->key == VGUI_KEY_ENTER || event->key == ' ')))) return;
+            if (w == self.gamepad_copy) {
+                self.copy_gamepad_history();
+                return;
+            }
             const auto newest = self.gamepad_history.size() - 1;
             const auto index = self.gamepad_history_index.value_or(newest);
             if (w == self.gamepad_older && index > 0) self.gamepad_history_index = index - 1;
@@ -4896,6 +4937,9 @@ void designer_preview::set_outline_locator(std::function<void(std::string)> loca
     p_->locate_node = std::move(locate);
     p_->navigation_debug_refresh = true;
     if (p_->panel) p_->refresh_gamepad_locators(p_->displayed_gamepad_trace());
+}
+void designer_preview::set_clipboard_writer(std::function<bool(const char*)> write) {
+    p_->clipboard_writer = std::move(write);
 }
 std::optional<canvas_control_drop> designer_preview::control_drop_at(const document& doc, std::uint64_t rev,
     const type_descriptor& type, float x, float y) const {

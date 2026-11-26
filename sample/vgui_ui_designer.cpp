@@ -4603,6 +4603,30 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         expect_locator(destination_locator, english ? "Locate Destination" : "定位落点", destination);
         expect_locator(rejected_locator, english ? "Locate Skipped" : "定位跳过项", rejected);
     };
+    const auto expect_copy = [&](ui::designer_preview& page, bool visible, bool english = false) {
+        auto* bar = find_widget(page.widget(), "designer.preview.navigation_debug.gamepad.bar", VGUI_PANEL);
+        auto* button = find_widget(page.widget(), "designer.preview.navigation_debug.gamepad.copy", VGUI_BUTTON);
+        require(bar && button && vgui_widget_get_parent(button) == bar &&
+            bool(vgui_widget_get_visible(button)) == visible, "missing Copy History button or unexpected visibility");
+        if (visible)
+            require(vgui_widget_get_enabled(button) && std::string_view(vgui_widget_get_text(button)) ==
+                (english ? "Copy History" : "复制记录"), "unexpected Copy History caption or enabled state");
+        return button;
+    };
+    struct clipboard_spy {
+        std::string text;
+        int writes = 0;
+        bool succeeds = true;
+    };
+    const auto spy_on_clipboard = [](ui::designer_preview& page) {
+        auto spy = std::make_shared<clipboard_spy>();
+        page.set_clipboard_writer([spy](const char* text) {
+            ++spy->writes;
+            spy->text = text;
+            return spy->succeeds;
+        });
+        return spy;
+    };
     const auto expect_gamepad_label = [&](vgui_widget* label, std::string_view expected,
                                           std::string_view tooltip_suffix = {}) {
         require(label && vgui_widget_get_visible(label), "the gamepad debug label is missing or hidden");
@@ -4642,9 +4666,35 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     };
     require(!vgui_widget_get_visible(debug_control("", VGUI_BUTTON)) && !strip_visible(),
         "focus debug should be hidden in Design");
+    expect_copy(preview, false);
     auto* dock = find_widget(vgui_root(shell), "designer.dock", VGUI_DOCK);
     auto* tree = find_widget(vgui_root(shell), "designer.outliner", VGUI_TREE);
     require(dock && tree, "missing dock or outline for navigation locate");
+    const auto copy_history = [&](const native_keyframe_input& mouse, clipboard_spy& spy, bool english = false) {
+        auto* button = expect_copy(mouse.preview, true, english);
+        const auto text = [&](const char* id) { return std::string(vgui_widget_get_text(mouse.widget(id))); };
+        constexpr auto focus_id = "designer.preview.navigation_debug.focus";
+        constexpr auto live_id = "designer.preview.navigation_debug.gamepad.live";
+        const auto focus = text(focus_id), position = text(live_id), record = text(gamepad_row);
+        const auto status = std::string(status_text()), selection = std::string(editor.selection());
+        const auto cursor = vgui_tree_get_cursor(tree);
+        const auto revision = editor.history().revision();
+        const auto writes = spy.writes;
+        auto* canvas = mouse.widget("designer.preview.canvas");
+        require(vgui_get_focus(shell) == canvas, "Copy History test requires shell focus on the Run canvas");
+        mouse.click(button);
+        require(spy.writes == writes + 1, "Copy History did not write exactly once");
+        require(mouse.preview.running() && vgui_get_focus(shell) == canvas && text(focus_id) == focus &&
+            text(live_id) == position && text(gamepad_row) == record && status_text() == status &&
+            editor.selection() == selection && vgui_tree_get_cursor(tree) == cursor &&
+            editor.history().revision() == revision, "Copy History changed Run focus, history, action, selection, or design");
+        const auto* announcement = english ?
+            (spy.succeeds ? "Gamepad history copied" : "Could not copy gamepad history") :
+            (spy.succeeds ? "已复制手柄记录" : "无法复制手柄记录");
+        require(std::string_view(vgui_context_get_a11y_announcement(shell)) == announcement,
+            "Copy History did not announce the expected clipboard result");
+        return std::string_view(spy.text);
+    };
     const auto structure = vgui_dock_find(dock, "structure"), controls = vgui_dock_find(dock, "controls");
     const auto group_row = vgui_tree_get_child(tree, vgui_tree_get_root(tree, 0), 2);
     const auto far_row = vgui_tree_get_child(tree, group_row, 0);
@@ -4672,6 +4722,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     auto* toggle = debug_control("", VGUI_BUTTON);
     require(vgui_widget_get_visible(toggle) && vgui_widget_get_enabled(toggle) && !strip_visible(),
         "Run should start with the focus debug toggle available and the strip closed");
+    expect_copy(preview, false);
     const auto center = [&](vgui_widget* w) {
         const auto r = input.rect(w);
         return glm::vec2{r.x + r.width / 2, r.y + r.height / 2};
@@ -4752,6 +4803,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     require(strip_visible() && vgui_get_focus(shell) == canvas && focus_is("start"),
         "opening focus debug did not preserve the configured focus and keyboard routing");
     expect_gamepad_locators(preview);
+    expect_copy(preview, false);
     pad.move_stick(SDL_GAMEPAD_AXIS_LEFTX, 24000);
     require(focus_is("start"), "a stick held from Design moved focus after entering Run");
     pad.move_stick(SDL_GAMEPAD_AXIS_LEFTX, 0);
@@ -4819,6 +4871,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         "D-pad Right did not follow the explicit link or update the debug strip");
     expect_gamepad_label(gamepad, "最近手柄输入：十字键 右  |  焦点: start → far [显式]");
     expect_gamepad_locators(preview, "far");
+    expect_copy(preview, true);
     pad.tap(SDL_GAMEPAD_BUTTON_SOUTH);
     require(status_text().ends_with("nav.far [far]"), "A did not activate the focused far button");
     const auto press = center(toggle), release = center(mode_button);
@@ -4967,6 +5020,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     require(!strip_visible() && vgui_widget_get_visible(toggle) && vgui_widget_get_enabled(toggle) &&
         vgui_get_focus(shell) == canvas, "closing focus debug did not leave the canvas and toggle available");
     expect_gamepad_locators(preview);
+    expect_copy(preview, false);
     require(preview.snapshot() != nullptr, "missing preview after closing focus debug");
     const auto closed = preview.snapshot()->serial;
     keys.key(SDLK_LEFT, SDL_SCANCODE_LEFT);
@@ -4993,6 +5047,14 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     input.click(input.widget("designer.preview.navigation_debug.gamepad.older"));
     expect_gamepad_label(gamepad, "手柄历史：十字键 右  |  焦点: start → near [自动回退]", skipped_far);
     expect_gamepad_locators(preview, "near", "far");
+    const auto clipboard = spy_on_clipboard(preview);
+    const auto copied = copy_history(input, *clipboard);
+    require(copied.starts_with("手柄输入记录\n1. ") &&
+        copied.contains(". 十字键 右  |  焦点: start → near [自动回退]\n   跳过显式目标： far (已禁用)\n") &&
+        copied.ends_with(". 十字键 上  |  焦点: near [未变化] [无法回退]\n   跳过显式目标： far (已禁用)"),
+        "copied history omitted a fallback or blocked move with its indented rejection");
+    require(vgui_tree_is_selected(tree, far_row) && vgui_dock_get_active(dock, VGUI_DOCK_LEFT) == structure,
+        "Copy History changed the Outline selection");
     input.click(input.widget("designer.preview.navigation_debug.gamepad.live"));
     expect_gamepad_label(gamepad, blocked_gamepad_up, skipped_far);
     require(keeps_focus("start"), "browsing a historical fallback changed Run focus");
@@ -5001,10 +5063,17 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     expect_gamepad_label(gamepad, "Last gamepad input: D-pad Up  |  Focus: near [Unchanged] [No fallback]",
         "\nSkipped explicit target: far (Disabled)");
     expect_gamepad_locators(preview, {}, "far", true);
+    vgui_set_focus(shell, canvas); // The language menu can take shell focus.
+    const auto copied_english = copy_history(input, *clipboard, true);
+    require(copied_english.starts_with("Gamepad input history\n1. ") &&
+        copied_english.contains(". D-pad Right  |  Focus: start → near [Auto fallback]\n   Skipped explicit target: far (Disabled)\n") &&
+        copied_english.ends_with(". D-pad Up  |  Focus: near [Unchanged] [No fallback]\n   Skipped explicit target: far (Disabled)"),
+        "Copy History did not render earlier inputs and rejections in the current language");
     keys.activate(keys.activate(keys.open(4), 0), 0);
     input.click(mode);
     require(!preview.running() && !vgui_widget_get_visible(debug_control("", VGUI_BUTTON)) && !strip_visible(),
         "returning to Design must hide an open focus debug strip and its toggle");
+    expect_copy(preview, false);
     pad.unplug();
     unchanged("navigating, toggling focus debug, locating nodes, or simulating availability changed the design");
 
@@ -5033,6 +5102,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         require(ui::write_document(repeat_file, repeat_doc) && editor.open(repeat_file), "open the held gamepad fixture");
         frame();
         auto& repeat_preview = editor.preview();
+        const auto repeat_clipboard = spy_on_clipboard(repeat_preview);
         const native_keyframe_input repeat_input{win, shell, repeat_preview, frame, require};
         auto* repeat_canvas = repeat_input.widget("designer.preview.canvas");
         auto* repeat_focus = repeat_input.widget("designer.preview.navigation_debug.focus");
@@ -5276,6 +5346,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         repeat_input.click(mode);
         expect_focus("first", "restore Run focus after the language menu");
         expect_history_hidden();
+        expect_copy(repeat_preview, false);
         pad.plug();
         pad.set_button(dpad_right, true);
         expect_gamepad(right_to_second);
@@ -5311,6 +5382,19 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         expect_gamepad_locators(repeat_preview, "second");
         click_history(repeat_input.widget("designer.preview.navigation_debug.gamepad.destination"));
         require(editor.selection() == "second", "the history locator did not select the displayed destination");
+        constexpr auto three_records = "手柄输入记录\n"
+            "1. 十字键 右  |  焦点: first → second [显式]\n"
+            "2. 十字键 右 [连发]  |  焦点: second → third [显式]\n"
+            "3. A  |  焦点: third [未变化]";
+        const auto toast_count = vgui_toast_count(shell);
+        repeat_clipboard->succeeds = false;
+        require(copy_history(repeat_input, *repeat_clipboard) == three_records,
+            "failed Copy History attempt did not submit the complete chronological three-record text");
+        require(vgui_toast_count(shell) == toast_count + 1, "failed Copy History did not show a toast");
+        repeat_clipboard->succeeds = true;
+        require(copy_history(repeat_input, *repeat_clipboard) == three_records,
+            "Copy History retry while browsing did not submit the same complete text");
+        require(vgui_toast_count(shell) == toast_count + 1, "Copy History retry did not replace the failure toast");
         click_history(newer);
         expect_history("2/3", true, true);
         expect_gamepad(past_repeat);
@@ -5334,6 +5418,12 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         expect_history("1/32", false, true);
         expect_gamepad(past_repeat);
         expect_gamepad_locators(repeat_preview, "third");
+        std::string retained = "手柄输入记录\n"
+            "1. 十字键 右 [连发]  |  焦点: second → third [显式]\n"
+            "2. A  |  焦点: third [未变化]";
+        for (int i = 3; i <= 32; ++i) retained += "\n" + std::to_string(i) + ". B  |  焦点: third [未变化]";
+        require(copy_history(repeat_input, *repeat_clipboard) == retained,
+            "Copy History did not export exactly the 32 retained records after eviction");
         click_history(live);
         expect_history("实时 32/32", true, false);
         expect_gamepad("最近手柄输入：B  |  焦点: third [未变化]");
@@ -7561,7 +7651,7 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
                     advance();
                 }, picker->sandbox);
                 std::puts("ui_designer_navigation: Run focus, D-pad and left-stick repeat, recent gamepad input, focus transitions and navigation reasons, "
-                    "bounded gamepad history, historical destination and skipped-target locators, overrides, fallback hints, "
+                    "bounded gamepad history and clipboard reports, historical destination and skipped-target locators, overrides, fallback hints, "
                     "debug pixels, locating nodes in the outline, and Design incoming link pixels, link editing, "
                     "initial focus editing, and Run from Selection with authored fallback passed");
             } else {

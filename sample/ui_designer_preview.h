@@ -108,6 +108,9 @@ public:
     vgui_widget* widget() const;
     void set_control_drop_target(const vgui_drop_target&);
     void set_outline_locator(std::function<void(std::string)> locate);
+    // Optional host override; an empty writer uses SDL's system clipboard.
+    // Called synchronously; the supplied UTF-8 text is borrowed for the call.
+    void set_clipboard_writer(std::function<bool(const char*)> write);
     // The result borrows the mounted snapshot; use before the next sync/render.
     std::optional<canvas_control_drop> control_drop_at(const document&, std::uint64_t revision,
         const type_descriptor&, float x, float y) const;
