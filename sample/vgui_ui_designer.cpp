@@ -4990,6 +4990,12 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         "locating the skipped disabled node did not reveal Far in the outline");
     expect_gamepad_label(gamepad, blocked_gamepad_up, skipped_far);
     expect_gamepad_locators(preview, {}, "far");
+    input.click(input.widget("designer.preview.navigation_debug.gamepad.older"));
+    expect_gamepad_label(gamepad, "手柄历史：十字键 右  |  焦点: start → near [自动回退]", skipped_far);
+    expect_gamepad_locators(preview, "near", "far");
+    input.click(input.widget("designer.preview.navigation_debug.gamepad.live"));
+    expect_gamepad_label(gamepad, blocked_gamepad_up, skipped_far);
+    require(keeps_focus("start"), "browsing a historical fallback changed Run focus");
     action("nav.start [start]");
     keys.activate(keys.activate(keys.open(4), 0), 1);
     expect_gamepad_label(gamepad, "Last gamepad input: D-pad Up  |  Focus: near [Unchanged] [No fallback]",
@@ -5037,6 +5043,29 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
             require(label == repeat_gamepad, "the gamepad debug label changed");
             expect_gamepad_label(label, expected);
         };
+        const auto history_button = [&](std::string_view suffix) {
+            const auto id = std::string(gamepad_row).append(suffix);
+            auto* w = find_widget(repeat_preview.widget(), id, VGUI_BUTTON);
+            require(w != nullptr, id);
+            return w;
+        };
+        auto* older = history_button(".older");
+        auto* live = history_button(".live");
+        auto* newer = history_button(".newer");
+        const auto expect_history_hidden = [&] {
+            require(!vgui_widget_get_visible(older) && !vgui_widget_get_visible(live) && !vgui_widget_get_visible(newer),
+                "gamepad history controls should be hidden");
+        };
+        const auto expect_history = [&](std::string_view position, bool has_older, bool browsing) {
+            require(vgui_widget_get_visible(older) && vgui_widget_get_visible(live) && vgui_widget_get_visible(newer),
+                "gamepad history controls should be visible");
+            const std::string_view actual = vgui_widget_get_text(live);
+            require(actual == position, "expected gamepad history position: " + std::string(position) +
+                " (actual: " + std::string(actual) + ")");
+            require(bool(vgui_widget_get_enabled(older)) == has_older &&
+                bool(vgui_widget_get_enabled(live)) == browsing && bool(vgui_widget_get_enabled(newer)) == browsing,
+                "gamepad history buttons have the wrong enabled state at " + std::string(position));
+        };
         const auto expect_focus = [&](std::string_view id, std::string_view message) {
             const std::string_view text = vgui_widget_get_text(repeat_focus);
             require(repeat_preview.running() && vgui_get_focus(shell) == repeat_canvas &&
@@ -5053,6 +5082,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         expect_focus("first", "enter Run at the first repeat target");
         constexpr auto no_gamepad = "最近手柄输入：无";
         expect_gamepad(no_gamepad);
+        expect_history_hidden();
         constexpr auto dpad_right = SDL_GAMEPAD_BUTTON_DPAD_RIGHT, dpad_left = SDL_GAMEPAD_BUTTON_DPAD_LEFT;
         constexpr auto left_x = SDL_GAMEPAD_AXIS_LEFTX, left_y = SDL_GAMEPAD_AXIS_LEFTY;
 
@@ -5060,6 +5090,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         expect_focus("second", "D-pad did not move on button-down");
         constexpr auto right_to_second = "最近手柄输入：十字键 右  |  焦点: first → second [显式]";
         expect_gamepad(right_to_second);
+        expect_history_hidden();
         wait_focus(349, "second", "D-pad repeated before 350 ms");
         wait_focus(1, "third", "D-pad did not repeat at 350 ms");
         wait_focus(139, "third", "D-pad repeated before 140 ms");
@@ -5207,6 +5238,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         expect_focus("first", "a fresh direction should restore the authored initial focus after switching pages");
         expect_gamepad("最近手柄输入：十字键 右  |  焦点: 无 → first [初始焦点]");
         expect_gamepad_locators(repeat_preview, "first");
+        expect_history_hidden();
 
         pad.set_button(dpad_right, true);
         expect_focus("second", "arm a repeat before the window loses focus");
@@ -5237,6 +5269,84 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         repeat_input.click(mode);
         expect_gamepad("Last gamepad input: None");
         expect_gamepad_locators(repeat_preview);
+        keys.activate(keys.activate(keys.open(4), 0), 0);
+
+        // Two accepted inputs in the new Run session: one press and one repeat.
+        repeat_input.click(mode);
+        repeat_input.click(mode);
+        expect_focus("first", "restore Run focus after the language menu");
+        expect_history_hidden();
+        pad.plug();
+        pad.set_button(dpad_right, true);
+        expect_gamepad(right_to_second);
+        expect_history_hidden();
+        wait_focus(350, "third", "repeat for the second history entry");
+        pad.set_button(dpad_right, false);
+        expect_history("实时 2/2", true, false);
+        expect_gamepad("最近手柄输入：十字键 右 [连发]  |  焦点: second → third [显式]");
+        expect_gamepad_locators(repeat_preview, "third");
+        const auto click_history = [&](vgui_widget* button) {
+            const auto status = std::string(status_text());
+            repeat_input.click(button);
+            expect_focus("third", "browsing history changed Run focus");
+            require(status_text() == status, "browsing history changed the action status");
+        };
+        constexpr auto past_press = "手柄历史：十字键 右  |  焦点: first → second [显式]";
+        constexpr auto past_repeat = "手柄历史：十字键 右 [连发]  |  焦点: second → third [显式]";
+        click_history(older);
+        expect_history("1/2", false, true);
+        expect_gamepad(past_press);
+        expect_gamepad_locators(repeat_preview, "second");
+        repeat_input.click(debug);
+        expect_history_hidden();
+        repeat_input.click(debug);
+        expect_history("1/2", false, true);
+
+        // The new action still runs, but it must not replace the chosen trace or its locator.
+        pad.tap(SDL_GAMEPAD_BUTTON_SOUTH);
+        constexpr auto latest_a = "最近手柄输入：A  |  焦点: third [未变化]";
+        require(status_text().ends_with("repeat.third [third]"), "the preview stopped accepting gamepad input while browsing");
+        expect_history("1/3", false, true);
+        expect_gamepad(past_press);
+        expect_gamepad_locators(repeat_preview, "second");
+        click_history(repeat_input.widget("designer.preview.navigation_debug.gamepad.destination"));
+        require(editor.selection() == "second", "the history locator did not select the displayed destination");
+        click_history(newer);
+        expect_history("2/3", true, true);
+        expect_gamepad(past_repeat);
+        expect_gamepad_locators(repeat_preview, "third");
+        click_history(newer);
+        expect_history("实时 3/3", true, false);
+        expect_gamepad(latest_a);
+        expect_gamepad_locators(repeat_preview);
+        click_history(older);
+        click_history(live);
+        expect_history("实时 3/3", true, false);
+        expect_gamepad(latest_a);
+
+        // Identical no-ops occupy separate slots. Only eviction moves the chosen trace.
+        click_history(older);
+        click_history(older);
+        for (int count = 3; count < 32; ++count) pad.tap(SDL_GAMEPAD_BUTTON_EAST);
+        expect_history("1/32", false, true);
+        expect_gamepad(past_press);
+        pad.tap(SDL_GAMEPAD_BUTTON_EAST);
+        expect_history("1/32", false, true);
+        expect_gamepad(past_repeat);
+        expect_gamepad_locators(repeat_preview, "third");
+        click_history(live);
+        expect_history("实时 32/32", true, false);
+        expect_gamepad("最近手柄输入：B  |  焦点: third [未变化]");
+        pad.unplug();
+
+        keys.activate(keys.activate(keys.open(4), 0), 1);
+        expect_history("Live 32/32", true, false);
+        expect_gamepad("Last gamepad input: B  |  Focus: third [Unchanged]");
+        repeat_input.click(mode);
+        expect_history_hidden();
+        repeat_input.click(mode);
+        expect_gamepad("Last gamepad input: None");
+        expect_history_hidden();
         keys.activate(keys.activate(keys.open(4), 0), 0);
         require(editor.history().current() == repeat_doc && !editor.history().dirty(), "held navigation changed the design");
         editor.request(command::close);
@@ -7451,7 +7561,7 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
                     advance();
                 }, picker->sandbox);
                 std::puts("ui_designer_navigation: Run focus, D-pad and left-stick repeat, recent gamepad input, focus transitions and navigation reasons, "
-                    "historical destination and skipped-target locators, overrides, fallback hints, "
+                    "bounded gamepad history, historical destination and skipped-target locators, overrides, fallback hints, "
                     "debug pixels, locating nodes in the outline, and Design incoming link pixels, link editing, "
                     "initial focus editing, and Run from Selection with authored fallback passed");
             } else {

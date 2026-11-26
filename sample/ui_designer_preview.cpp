@@ -28,6 +28,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <limits>
 #include <numbers>
@@ -1895,6 +1896,7 @@ struct designer_preview::impl {
     vgui_widget* simulation_button = nullptr;
     vgui_widget *navigation_debug_button = nullptr, *navigation_debug_panel = nullptr;
     vgui_widget *navigation_debug_gamepad_bar = nullptr, *navigation_debug_gamepad_text = nullptr, *navigation_debug_gamepad = nullptr;
+    vgui_widget *gamepad_older = nullptr, *gamepad_live = nullptr, *gamepad_newer = nullptr;
     struct navigation_debug_entry {
         vgui_widget* button = nullptr;
         std::string node;
@@ -1911,7 +1913,9 @@ struct designer_preview::impl {
         navigation_path path;
         vgui_navigation_result result;
     };
-    std::optional<gamepad_trace> last_gamepad;
+    static constexpr std::size_t gamepad_history_limit = 32;
+    std::deque<gamepad_trace> gamepad_history;
+    std::optional<std::size_t> gamepad_history_index; // No index: follow the newest record.
     bool navigation_debug_open = false, navigation_debug_refresh = true;
     vgui_widget* navigation_debug_press = nullptr;
     // Cache runtime-pixel bounds, not borrowed widgets. The draw callback
@@ -2218,6 +2222,14 @@ struct designer_preview::impl {
         vgui_widget_on_event(navigation_debug_gamepad, toolbar_event, this);
         navigation_debug_destination = debug_entry(navigation_debug_gamepad_bar, "designer.preview.navigation_debug.gamepad.destination");
         navigation_debug_rejected = debug_entry(navigation_debug_gamepad_bar, "designer.preview.navigation_debug.gamepad.rejected");
+        gamepad_older = button(navigation_debug_gamepad_bar, "designer.preview.navigation_debug.gamepad.older");
+        gamepad_live = button(navigation_debug_gamepad_bar, "designer.preview.navigation_debug.gamepad.live");
+        gamepad_newer = button(navigation_debug_gamepad_bar, "designer.preview.navigation_debug.gamepad.newer");
+        vgui_widget_set_text(gamepad_older, "‹");
+        vgui_widget_set_text(gamepad_newer, "›");
+        // Keep the arrows in place when "Live 32/32" becomes a bare index.
+        vgui_widget_set_min_size(gamepad_live, 88, 0);
+        vgui_widget_set_tooltip_when_disabled(gamepad_live, 1);
         status = vgui_widget_add(panel, VGUI_LABEL, nullptr);
         vgui_widget_set_id(status, "designer.preview.status");
         vgui_widget_set_size(status, 0, 22);
@@ -2277,7 +2289,15 @@ struct designer_preview::impl {
         vgui_widget_set_text(navigation_debug_button,
             viewport_text(strings, "preview.navigation_debug.button", "Focus Debug", "焦点调试"));
         vgui_widget_set_tooltip(navigation_debug_button, viewport_text(strings, "preview.navigation_debug.tooltip",
-            "Show current focus, directional targets and the last gamepad input", "显示当前焦点、四向目标和最近一次手柄输入"));
+            "Show current focus, directional targets and recent gamepad history", "显示当前焦点、四向目标和近期手柄记录"));
+        const auto history_hint = [&](vgui_widget* w, std::string_view key, const char* en, const char* zh) {
+            const auto* text = viewport_text(strings, key, en, zh);
+            vgui_widget_set_a11y_name(w, text);
+            vgui_widget_set_tooltip(w, text);
+        };
+        history_hint(gamepad_older, "preview.navigation_debug.gamepad.older", "Older input", "上一条输入");
+        history_hint(gamepad_live, "preview.navigation_debug.gamepad.resume", "Follow the newest input", "回到最新输入并实时跟随");
+        history_hint(gamepad_newer, "preview.navigation_debug.gamepad.newer", "Newer input", "下一条输入");
         vgui_widget_set_text(navigation_edit_button,
             viewport_text(strings, "preview.navigation_edit.button", "Navigation Links", "导航连线"));
         vgui_widget_set_tooltip(navigation_edit_button, viewport_text(strings, "preview.navigation_edit.tooltip",
@@ -2353,6 +2373,30 @@ struct designer_preview::impl {
             w == navigation_debug_gamepad_text || w == navigation_debug_gamepad;
     }
 
+    bool is_gamepad_history_button(const vgui_widget* w) const {
+        return w == gamepad_older || w == gamepad_live || w == gamepad_newer;
+    }
+
+    const gamepad_trace* displayed_gamepad_trace() const {
+        if (gamepad_history.empty()) return nullptr;
+        return &gamepad_history[gamepad_history_index.value_or(gamepad_history.size() - 1)];
+    }
+
+    void reset_gamepad_history() {
+        gamepad_history.clear();
+        gamepad_history_index.reset();
+    }
+
+    void record_gamepad(gamepad_trace trace) {
+        gamepad_history.push_back(std::move(trace));
+        if (gamepad_history.size() > gamepad_history_limit) {
+            gamepad_history.pop_front();
+            // Keep the same entry selected unless it was just evicted.
+            if (gamepad_history_index && *gamepad_history_index > 0) --*gamepad_history_index;
+        }
+        if (navigation_debug_open) refresh_gamepad_debug();
+    }
+
     const char* debug_node_id(vgui_widget* widget) const {
         if (!widget) return nullptr;
         const auto* id = vgui_widget_get_id(widget);
@@ -2414,15 +2458,30 @@ struct designer_preview::impl {
     }
 
     void refresh_gamepad_debug() {
+        const bool history_visible = run && navigation_debug_open && gamepad_history.size() > 1;
+        for (auto* w : {gamepad_older, gamepad_live, gamepad_newer}) vgui_widget_set_visible(w, history_visible);
+        const auto* trace = displayed_gamepad_trace();
+        refresh_gamepad_locators(trace);
         if (!run || !navigation_debug_open) return;
         const auto tr = [&](std::string_view key, const char* en, const char* zh) {
             return viewport_text(strings, key, en, zh);
         };
+        if (history_visible) {
+            const auto index = gamepad_history_index.value_or(gamepad_history.size() - 1);
+            vgui_widget_set_enabled(gamepad_older, index > 0);
+            vgui_widget_set_enabled(gamepad_live, gamepad_history_index.has_value());
+            vgui_widget_set_enabled(gamepad_newer, index + 1 < gamepad_history.size());
+            std::string position;
+            if (!gamepad_history_index) position = std::string(tr("preview.navigation_debug.gamepad.live", "Live", "实时")) + " ";
+            position += std::to_string(index + 1) + "/" + std::to_string(gamepad_history.size());
+            vgui_widget_set_text(gamepad_live, position.c_str());
+        }
         const auto* none = tr("preview.navigation_debug.none", "None", "无");
-        std::string text(tr("preview.navigation_debug.gamepad", "Last gamepad input: ", "最近手柄输入："));
-        if (!last_gamepad) text += none;
+        std::string text(gamepad_history_index ? tr("preview.navigation_debug.gamepad.history", "Gamepad history: ", "手柄历史：") :
+            tr("preview.navigation_debug.gamepad", "Last gamepad input: ", "最近手柄输入："));
+        if (!trace) text += none;
         else {
-            const auto& [input, before, after, changed, path, result] = *last_gamepad;
+            const auto& [input, before, after, changed, path, result] = *trace;
             if (const auto direction = gamepad_direction(input.button)) {
                 text.append(input.stick ? tr("preview.navigation_debug.gamepad.stick", "Left stick", "左摇杆") :
                     tr("preview.navigation_debug.gamepad.dpad", "D-pad", "十字键")).append(" ").append(navigation_direction_text(*direction));
@@ -2439,12 +2498,12 @@ struct designer_preview::impl {
         }
         if (text != vgui_widget_get_text(navigation_debug_gamepad))
             vgui_widget_set_text(navigation_debug_gamepad, text.c_str());
-        if (last_gamepad) append_navigation_rejection(text, last_gamepad->result.rejected_id, last_gamepad->result.reason);
+        if (trace) append_navigation_rejection(text, trace->result.rejected_id, trace->result.reason);
         if (text != vgui_widget_get_tooltip(navigation_debug_gamepad))
             vgui_widget_set_tooltip(navigation_debug_gamepad, text.c_str());
     }
 
-    void refresh_gamepad_locators() {
+    void refresh_gamepad_locators(const gamepad_trace* trace) {
         const auto set = [&](navigation_debug_entry& entry, std::string_view id, const char* caption) {
             const bool visible = run && navigation_debug_open && is_mounted && !remount && locate_node &&
                 !id.empty() && mounted->widget(id);
@@ -2460,7 +2519,6 @@ struct designer_preview::impl {
             if (tooltip != vgui_widget_get_tooltip(entry.button))
                 vgui_widget_set_tooltip(entry.button, tooltip.c_str());
         };
-        const auto* trace = last_gamepad ? &*last_gamepad : nullptr;
         set(navigation_debug_destination, trace && trace->changed && trace->after ? std::string_view(*trace->after) : std::string_view{},
             viewport_text(strings, "preview.navigation_debug.gamepad.locate_destination", "Locate Destination", "定位落点"));
         set(navigation_debug_rejected, trace ? std::string_view(trace->result.rejected_id) : std::string_view{},
@@ -2742,12 +2800,12 @@ struct designer_preview::impl {
         vgui_widget_set_visible(navigation_debug_gamepad_bar, run && navigation_debug_open);
         vgui_widget_set_visible(navigation_debug_gamepad, run && navigation_debug_open);
         refresh_gamepad_debug();
-        refresh_gamepad_locators();
         vgui_widget_set_background(navigation_debug_button, navigation_debug_open ? active : inactive);
         vgui_widget_set_background(navigation_debug_focus.button, inactive);
         for (const auto& entry : navigation_debug_targets) vgui_widget_set_background(entry.button, inactive);
         vgui_widget_set_background(navigation_debug_destination.button, inactive);
         vgui_widget_set_background(navigation_debug_rejected.button, inactive);
+        for (auto* w : {gamepad_older, gamepad_live, gamepad_newer}) vgui_widget_set_background(w, inactive);
         if ((vgui_widget_get_checked(navigation_debug_button) != 0) != navigation_debug_open)
             vgui_widget_set_checked(navigation_debug_button, navigation_debug_open);
         navigation_debug_refresh = true;
@@ -2972,6 +3030,22 @@ struct designer_preview::impl {
             }
             return;
         }
+        if (self.is_gamepad_history_button(w)) {
+            if (!self.run || !self.navigation_debug_open || self.gamepad_history.size() < 2 ||
+                !vgui_widget_get_enabled(w) || !((event->type == VGUI_EVENT_CLICK && event->button == 1) ||
+                    (event->type == VGUI_EVENT_KEY_DOWN && event->mods == VGUI_MOD_NONE &&
+                        (event->key == VGUI_KEY_ENTER || event->key == ' ')))) return;
+            const auto newest = self.gamepad_history.size() - 1;
+            const auto index = self.gamepad_history_index.value_or(newest);
+            if (w == self.gamepad_older && index > 0) self.gamepad_history_index = index - 1;
+            else if (w == self.gamepad_live) self.gamepad_history_index.reset();
+            else if (w == self.gamepad_newer && index < newest) {
+                if (index + 1 == newest) self.gamepad_history_index.reset();
+                else self.gamepad_history_index = index + 1;
+            }
+            self.refresh_gamepad_debug();
+            return;
+        }
         if (const auto* entry = self.debug_locator(w)) {
             const bool activate = (event->type == VGUI_EVENT_CLICK && event->button == 1) ||
                 (event->type == VGUI_EVENT_KEY_DOWN && event->mods == VGUI_MOD_NONE &&
@@ -3089,7 +3163,7 @@ struct designer_preview::impl {
         hand_tool = view.hand_tool;
         navigation_debug_open = view.navigation_debug_open;
         navigation_edit_open = view.navigation_edit_open;
-        last_gamepad.reset();
+        reset_gamepad_history();
         run = view.running;
         run_entry_request.reset(); // Switching to a cached page must not grab shell focus.
         simulation = view.simulation;
@@ -3156,7 +3230,7 @@ struct designer_preview::impl {
         simulation_editor.close();
         blur();
         run = value;
-        last_gamepad.reset();
+        reset_gamepad_history();
         if (run) run_entry_request = run_entry{std::move(start), modal};
         else run_entry_request.reset();
         playback = {};
@@ -3725,7 +3799,7 @@ struct designer_preview::impl {
         if (same_document && root == abs_root) return;
         simulation_editor.close();
         blur();
-        last_gamepad.reset();
+        reset_gamepad_history();
         has_document = true;
         remount = false;
         revision = rev;
@@ -4559,7 +4633,8 @@ struct designer_preview::impl {
         }
         if (left_down && run && !pressed && !pan_button && vgui_get_focus(shell) == canvas) {
             auto* hit = vgui_hit_test(shell, p.x, p.y);
-            if (hit && (hit == navigation_debug_button || is_navigation_debug_surface(hit) || debug_locator(hit))) {
+            if (hit && (hit == navigation_debug_button || is_navigation_debug_surface(hit) ||
+                    is_gamepad_history_button(hit) || debug_locator(hit))) {
                 cancel_pointer();
                 navigation_debug_press = hit;
                 return false; // Preserve the Run context while handling the shell click.
@@ -4723,9 +4798,7 @@ struct designer_preview::impl {
         auto* focus_after = vgui_get_focus(ui.get());
         auto after = focus_id(focus_after);
         const bool changed = before_identity != reinterpret_cast<std::uintptr_t>(focus_after) || before != after;
-        last_gamepad = gamepad_trace{input, std::move(before), std::move(after), changed, path, std::move(result)};
-        refresh_gamepad_debug(); // Shell text only; no change to the Run texture.
-        if (navigation_debug_open) refresh_gamepad_locators();
+        record_gamepad({input, std::move(before), std::move(after), changed, path, std::move(result)});
         run_window = window;
         update_ime(window);
         notify_action();
@@ -4822,7 +4895,7 @@ void designer_preview::set_control_drop_target(const vgui_drop_target& target) {
 void designer_preview::set_outline_locator(std::function<void(std::string)> locate) {
     p_->locate_node = std::move(locate);
     p_->navigation_debug_refresh = true;
-    if (p_->panel) p_->refresh_gamepad_locators();
+    if (p_->panel) p_->refresh_gamepad_locators(p_->displayed_gamepad_trace());
 }
 std::optional<canvas_control_drop> designer_preview::control_drop_at(const document& doc, std::uint64_t rev,
     const type_descriptor& type, float x, float y) const {
