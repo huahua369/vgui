@@ -140,6 +140,8 @@
   "preview.navigation_debug.gamepad.unchanged": "未变化",
   "preview.navigation_debug.gamepad.initial": "初始焦点",
   "preview.navigation_debug.gamepad.no_target": "无目标",
+  "preview.navigation_debug.gamepad.locate_destination": "定位落点",
+  "preview.navigation_debug.gamepad.locate_rejected": "定位跳过项",
   "preview.navigation_debug.focus": "焦点",
   "preview.navigation_debug.up": "上",
   "preview.navigation_debug.down": "下",

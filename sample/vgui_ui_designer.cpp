@@ -4557,8 +4557,8 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     const auto& history = editor.history();
     const auto revision = history.revision();
     const auto unchanged = [&](std::string_view message) {
-        require(history.revision() == revision && history.current() == doc && !history.dirty() && !history.can_undo(),
-            message);
+        require(history.revision() == revision && history.current() == doc && history.committed() == doc &&
+            !history.dirty() && !history.can_undo() && !history.can_redo(), message);
     };
     const native_keyframe_input input{win, shell, preview, frame, require};
     const ui::native_menu_input keys(win, shell, frame);
@@ -4575,12 +4575,42 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     constexpr auto mode = "designer.preview.mode";
     constexpr auto debug = "designer.preview.navigation_debug";
     constexpr auto gamepad_row = "designer.preview.navigation_debug.gamepad";
+    constexpr auto destination_locator = ".gamepad.destination", rejected_locator = ".gamepad.rejected";
     const auto debug_control = [&](std::string_view suffix, vgui_widget_kind kind) {
         return find_widget(preview.widget(), std::string(debug).append(suffix), kind);
+    };
+    auto* strip = debug_control(".panel", VGUI_PANEL);
+    require(strip != nullptr, "missing focus debug strip");
+    const auto strip_visible = [&] { return vgui_widget_get_visible(strip); };
+    const auto expect_gamepad_locators = [&](ui::designer_preview& page, std::string_view destination = {},
+                                            std::string_view rejected = {}, bool english = false) {
+        const auto control = [&](std::string_view suffix, vgui_widget_kind kind) {
+            return find_widget(page.widget(), std::string(debug).append(suffix), kind);
+        };
+        auto* panel = control(".panel", VGUI_PANEL);
+        auto* bar = control(".gamepad.bar", VGUI_PANEL);
+        require(bar && panel && vgui_widget_get_visible(bar) == vgui_widget_get_visible(panel),
+            "missing gamepad summary bar or visibility did not match the strip");
+        const auto expect_locator = [&](std::string_view suffix, std::string_view caption, std::string_view id) {
+            auto* button = control(suffix, VGUI_BUTTON);
+            require(button && bool(vgui_widget_get_visible(button)) == !id.empty(),
+                std::string(caption) + ": missing button or unexpected visibility");
+            if (!id.empty())
+                require(vgui_widget_get_enabled(button) && vgui_widget_get_text(button) == caption &&
+                    std::string_view(vgui_widget_get_tooltip(button)).contains(id),
+                    std::string(caption) + ": expected an enabled locator for " + std::string(id));
+        };
+        expect_locator(destination_locator, english ? "Locate Destination" : "定位落点", destination);
+        expect_locator(rejected_locator, english ? "Locate Skipped" : "定位跳过项", rejected);
     };
     const auto expect_gamepad_label = [&](vgui_widget* label, std::string_view expected,
                                           std::string_view tooltip_suffix = {}) {
         require(label && vgui_widget_get_visible(label), "the gamepad debug label is missing or hidden");
+        const auto text_box = native_keyframe_input::rect(label);
+        const auto clip_box = native_keyframe_input::rect(vgui_widget_get_parent(label));
+        require(text_box.height > 0 && text_box.y >= clip_box.y - .5f &&
+            text_box.y + text_box.height <= clip_box.y + clip_box.height + .5f,
+            "the summary panel clipped the gamepad label vertically");
         const std::string_view actual = vgui_widget_get_text(label);
         require(actual == expected, std::string("expected gamepad debug text: ") + std::string(expected) +
             " (actual: " + std::string(actual) + ")");
@@ -4589,10 +4619,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         require(actual_tooltip == expected_tooltip, "expected gamepad debug tooltip: " + expected_tooltip +
             " (actual: " + std::string(actual_tooltip) + ")");
     };
-    auto* strip = debug_control(".panel", VGUI_PANEL);
     auto* gamepad = find_widget(preview.widget(), gamepad_row, VGUI_LABEL);
-    require(strip != nullptr, "missing focus debug strip");
-    const auto strip_visible = [&] { return vgui_widget_get_visible(strip); };
     const auto entry = [&](std::string_view suffix) {
         auto* w = debug_control(suffix, VGUI_BUTTON);
         require(w && vgui_widget_get_visible(w), suffix);
@@ -4724,6 +4751,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     input.click(toggle);
     require(strip_visible() && vgui_get_focus(shell) == canvas && focus_is("start"),
         "opening focus debug did not preserve the configured focus and keyboard routing");
+    expect_gamepad_locators(preview);
     pad.move_stick(SDL_GAMEPAD_AXIS_LEFTX, 24000);
     require(focus_is("start"), "a stick held from Design moved focus after entering Run");
     pad.move_stick(SDL_GAMEPAD_AXIS_LEFTX, 0);
@@ -4790,6 +4818,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         entry_text(".left").contains(localized(".explicit", "Explicit")),
         "D-pad Right did not follow the explicit link or update the debug strip");
     expect_gamepad_label(gamepad, "最近手柄输入：十字键 右  |  焦点: start → far [显式]");
+    expect_gamepad_locators(preview, "far");
     pad.tap(SDL_GAMEPAD_BUTTON_SOUTH);
     require(status_text().ends_with("nav.far [far]"), "A did not activate the focused far button");
     const auto press = center(toggle), release = center(mode_button);
@@ -4897,6 +4926,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     pad.move_stick(SDL_GAMEPAD_AXIS_LEFTX, 16384);
     require(focus_is("start"), "a later axis crossing overrode the first direction");
     expect_gamepad_label(gamepad, "最近手柄输入：左摇杆 上  |  焦点: start [未变化] [无目标]");
+    expect_gamepad_locators(preview);
     pad.move_stick(SDL_GAMEPAD_AXIS_LEFTY, 0);
     pad.move_stick(SDL_GAMEPAD_AXIS_LEFTX, 0);
     pad.move_stick(SDL_GAMEPAD_AXIS_LEFTX, 16384);
@@ -4904,10 +4934,22 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     pad.move_stick(SDL_GAMEPAD_AXIS_LEFTX, 0);
     pad.tap(SDL_GAMEPAD_BUTTON_DPAD_LEFT);
     expect_gamepad_label(gamepad, "最近手柄输入：十字键 左  |  焦点: near → start [自动]");
+    expect_gamepad_locators(preview, "start");
     pad.tap(SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
     require(focus_is("near"), "D-pad Right did not follow the automatic fallback in the same Run view");
     constexpr auto skipped_far = "\n跳过显式目标： far (已禁用)";
-    expect_gamepad_label(gamepad, "最近手柄输入：十字键 右  |  焦点: start → near [自动回退]", skipped_far);
+    constexpr auto fallback_gamepad_right = "最近手柄输入：十字键 右  |  焦点: start → near [自动回退]";
+    expect_gamepad_label(gamepad, fallback_gamepad_right, skipped_far);
+    expect_gamepad_locators(preview, "near", "far");
+    action("nav.near [near]");
+    // The button must use the recorded destination, not the new keyboard focus.
+    keys.key(SDLK_LEFT, SDL_SCANCODE_LEFT);
+    locate(".focus", "start", "start");
+    locate(destination_locator, "near", "start");
+    expect_gamepad_label(gamepad, fallback_gamepad_right, skipped_far);
+    expect_gamepad_locators(preview, "near", "far");
+    keys.key(SDLK_RIGHT, SDL_SCANCODE_RIGHT);
+    require(focus_is("near"), "could not restore Near for the blocked Up test");
     // Start shares Near's row, so it cannot serve as a vertical fallback.
     auto* blocked_up = entry(".up");
     const auto blocked_up_hint = tooltip(".up");
@@ -4920,16 +4962,16 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     require(focus_is("near"), "D-pad Up moved focus despite the lack of a fallback");
     constexpr auto blocked_gamepad_up = "最近手柄输入：十字键 上  |  焦点: near [未变化] [无法回退]";
     expect_gamepad_label(gamepad, blocked_gamepad_up, skipped_far);
-    action("nav.near [near]");
+    expect_gamepad_locators(preview, {}, "far");
     input.click(toggle);
     require(!strip_visible() && vgui_widget_get_visible(toggle) && vgui_widget_get_enabled(toggle) &&
         vgui_get_focus(shell) == canvas, "closing focus debug did not leave the canvas and toggle available");
+    expect_gamepad_locators(preview);
     require(preview.snapshot() != nullptr, "missing preview after closing focus debug");
     const auto closed = preview.snapshot()->serial;
     keys.key(SDLK_LEFT, SDL_SCANCODE_LEFT);
     require(preview.snapshot() && preview.snapshot()->serial != closed,
         "closing the strip must not reset the current focus or swallow the next arrow");
-    action("nav.start [start]");
     const auto closed_links = sample_links(); // Same focus and availability as the fallback sample.
     require(closed_links.near_gap.empty() && closed_links.far_gap.empty(),
         "closing focus debug did not remove the navigation lines");
@@ -4937,9 +4979,22 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     // Keyboard Left moved to Start, whose current Up has no rejected explicit target.
     require(entry_text(".up") == unmarked_up, "keyboard movement did not update the current Up candidate");
     expect_gamepad_label(gamepad, blocked_gamepad_up, skipped_far);
+    expect_gamepad_locators(preview, {}, "far");
+    vgui_tree_set_item_expanded(tree, group_row, 0);
+    require(vgui_dock_activate(dock, controls) && vgui_dock_get_active(dock, VGUI_DOCK_LEFT) == controls &&
+        !vgui_tree_get_item_expanded(tree, group_row), "could not hide and collapse Far in the outline");
+    frame();
+    locate(rejected_locator, "far", "start");
+    require(vgui_dock_get_active(dock, VGUI_DOCK_LEFT) == structure && vgui_tree_get_item_expanded(tree, group_row) &&
+        vgui_tree_is_selected(tree, far_row) && vgui_tree_get_cursor(tree) == far_row,
+        "locating the skipped disabled node did not reveal Far in the outline");
+    expect_gamepad_label(gamepad, blocked_gamepad_up, skipped_far);
+    expect_gamepad_locators(preview, {}, "far");
+    action("nav.start [start]");
     keys.activate(keys.activate(keys.open(4), 0), 1);
     expect_gamepad_label(gamepad, "Last gamepad input: D-pad Up  |  Focus: near [Unchanged] [No fallback]",
         "\nSkipped explicit target: far (Disabled)");
+    expect_gamepad_locators(preview, {}, "far", true);
     keys.activate(keys.activate(keys.open(4), 0), 0);
     input.click(mode);
     require(!preview.running() && !vgui_widget_get_visible(debug_control("", VGUI_BUTTON)) && !strip_visible(),
@@ -5044,6 +5099,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         require(status_text().ends_with("repeat.second [second]"), "A did not activate on button-down");
         constexpr auto unchanged_a = "最近手柄输入：A  |  焦点: second [未变化]";
         expect_gamepad(unchanged_a);
+        expect_gamepad_locators(repeat_preview);
         // Publish a different real action, then restore focus. Repeated A
         // would now overwrite this status even if focus did not move.
         keys.key(SDLK_RIGHT, SDL_SCANCODE_RIGHT);
@@ -5067,6 +5123,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         repeat_input.click(debug);
         constexpr auto hidden_b = "最近手柄输入：B  |  焦点: second [未变化]";
         expect_gamepad(hidden_b);
+        expect_gamepad_locators(repeat_preview);
         repeat_input.click(debug);
         repeat_input.click(debug);
         expect_gamepad(hidden_b);
@@ -5076,12 +5133,14 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         require(status_text().ends_with("repeat.open [first]"), "A did not activate the modal opener");
         expect_focus("inside_first", "A did not open the authored Run modal");
         expect_gamepad("最近手柄输入：A  |  焦点: first → inside_first");
+        expect_gamepad_locators(repeat_preview, "inside_first");
         pad.set_button(dpad_right, true);
         expect_focus("inside_second", "move inside the authored Run modal");
         pad.set_button(SDL_GAMEPAD_BUTTON_EAST, true);
         expect_focus("first", "B did not close the Run modal on button-down");
         constexpr auto closed_by_b = "最近手柄输入：B  |  焦点: inside_second → first";
         expect_gamepad(closed_by_b);
+        expect_gamepad_locators(repeat_preview, "first");
         wait_focus(350, "first", "B did not cancel the pending direction");
         const auto board = repeat_preview.artboard_rect_px();
         const auto* layout = repeat_preview.snapshot();
@@ -5147,6 +5206,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         pad.tap(dpad_right);
         expect_focus("first", "a fresh direction should restore the authored initial focus after switching pages");
         expect_gamepad("最近手柄输入：十字键 右  |  焦点: 无 → first [初始焦点]");
+        expect_gamepad_locators(repeat_preview, "first");
 
         pad.set_button(dpad_right, true);
         expect_focus("second", "arm a repeat before the window loses focus");
@@ -5172,9 +5232,11 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         // the existing row from its stored input, rather than resetting it.
         keys.activate(keys.activate(keys.open(4), 0), 1);
         expect_gamepad("Last gamepad input: D-pad Right [Repeat]  |  Focus: second → third [Explicit]");
+        expect_gamepad_locators(repeat_preview, "third", {}, true);
         repeat_input.click(mode);
         repeat_input.click(mode);
         expect_gamepad("Last gamepad input: None");
+        expect_gamepad_locators(repeat_preview);
         keys.activate(keys.activate(keys.open(4), 0), 0);
         require(editor.history().current() == repeat_doc && !editor.history().dirty(), "held navigation changed the design");
         editor.request(command::close);
@@ -7389,7 +7451,7 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
                     advance();
                 }, picker->sandbox);
                 std::puts("ui_designer_navigation: Run focus, D-pad and left-stick repeat, recent gamepad input, focus transitions and navigation reasons, "
-                    "overrides, fallback hints, "
+                    "historical destination and skipped-target locators, overrides, fallback hints, "
                     "debug pixels, locating nodes in the outline, and Design incoming link pixels, link editing, "
                     "initial focus editing, and Run from Selection with authored fallback passed");
             } else {

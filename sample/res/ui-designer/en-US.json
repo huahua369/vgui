@@ -140,6 +140,8 @@
   "preview.navigation_debug.gamepad.unchanged": "Unchanged",
   "preview.navigation_debug.gamepad.initial": "Initial focus",
   "preview.navigation_debug.gamepad.no_target": "No target",
+  "preview.navigation_debug.gamepad.locate_destination": "Locate Destination",
+  "preview.navigation_debug.gamepad.locate_rejected": "Locate Skipped",
   "preview.navigation_debug.focus": "Focus",
   "preview.navigation_debug.up": "Up",
   "preview.navigation_debug.down": "Down",
