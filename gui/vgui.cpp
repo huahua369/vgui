@@ -9237,6 +9237,15 @@ vgui_navigation_probe vgui_navigation_inspect(vgui_context* ctx, vgui_nav_direct
 	return probe;
 }
 
+bool vgui_navigation_step(vgui_context* ctx, vgui_nav_direction dir, vgui_navigation_result* result)
+{
+	vgui_navigation_probe probe;
+	auto* target = vgui_focus_resolve_target(ctx, dir, result ? &probe.authored : nullptr, result ? &probe : nullptr);
+	if (result)
+		*result = {probe.rejected ? probe.rejected->id : std::string{}, probe.reason, probe.authored != 0};
+	return vgui_navigation_move(ctx, target);
+}
+
 //----------------------------------------------------------------------------
 // input
 //----------------------------------------------------------------------------
@@ -23009,7 +23018,7 @@ extern "C" {
 
 	int vgui_focus_navigate(vgui_context* ctx, vgui_nav_direction dir)
 	{
-		return vgui_navigation_move(ctx, vgui_focus_resolve_target(ctx, dir, nullptr));
+		return vgui_navigation_step(ctx, dir);
 	}
 
 	vgui_widget* vgui_focus_peek(vgui_context* ctx, vgui_nav_direction dir, int* authored)

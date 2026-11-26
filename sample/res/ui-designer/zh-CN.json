@@ -138,6 +138,8 @@
   "preview.navigation_debug.gamepad.stick": "左摇杆",
   "preview.navigation_debug.gamepad.repeat": "连发",
   "preview.navigation_debug.gamepad.unchanged": "未变化",
+  "preview.navigation_debug.gamepad.initial": "初始焦点",
+  "preview.navigation_debug.gamepad.no_target": "无目标",
   "preview.navigation_debug.focus": "焦点",
   "preview.navigation_debug.up": "上",
   "preview.navigation_debug.down": "下",

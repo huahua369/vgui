@@ -360,6 +360,15 @@ struct vgui_navigation_probe {
 };
 vgui_navigation_probe vgui_navigation_inspect(vgui_context* ctx, vgui_nav_direction dir);
 
+// Optional diagnostics from the actual navigation step. Owns the rejected ID
+// because focus callbacks can change or destroy widgets before the step returns.
+struct vgui_navigation_result {
+	std::string rejected_id;
+	vgui_navigation_rejection reason = vgui_navigation_rejection::none;
+	bool authored = false; // Includes an authored start when there was no focus.
+};
+bool vgui_navigation_step(vgui_context* ctx, vgui_nav_direction dir, vgui_navigation_result* result = nullptr);
+
 // Bytes per pixel for a vgui_texture_format.  Returns 0 for an unknown format
 // (used by vgui_texture_desc_valid to reject it).  Shared so editor helpers and
 // backends compute strides consistently instead of hard-coding 4.

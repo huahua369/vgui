@@ -81,6 +81,14 @@ void test_authored_navigation() {
         check(vgui_focus_peek(ctx.get(), dir, &authored) == probe.target && authored == probe.authored,
             "public navigation peek agrees with inspection");
         check(vgui_focus_navigate(ctx.get(), dir) && focus() == expected.target && paint() > before, message);
+        set_focus(from);
+        const auto step_before = paint();
+        vgui_navigation_result result;
+        check(vgui_navigation_step(ctx.get(), dir, &result) && focus() == expected.target && paint() > step_before,
+            "traced navigation moves and repaints like public navigation");
+        check(result.authored == (expected.authored != 0) && result.reason == expected.reason &&
+            result.rejected_id == (expected.rejected ? vgui_widget_get_id(expected.rejected) : ""),
+            std::string(message) + ": executed navigation diagnostics");
     };
     check(!rt.focus_default() && rt.mount(doc, 1, {}, &error), "mount authored navigation");
     check(!rt.focus_default() && !rt.layout({0, 110, 1}) && !rt.focus_default() && !focus(),
@@ -163,6 +171,11 @@ void test_authored_navigation() {
     set_focus(nullptr);
     check(!rt.focus_default() && !focus(), "the authored default cannot focus behind a modal");
     expect_move(VGUI_NAV_RIGHT, {.target = modal_button}, "directional start is scoped to the active modal root");
+    vgui_navigation_result no_move{.rejected_id = "old", .reason = rejection::hidden, .authored = true};
+    const auto before_failed_step = paint();
+    check(!vgui_navigation_step(ctx.get(), VGUI_NAV_RIGHT, &no_move) && focus() == modal_button &&
+        paint() == before_failed_step && no_move.rejected_id.empty() && no_move.reason == rejection::none &&
+        !no_move.authored, "a traced direction without a candidate neither moves nor retains a previous result");
     vgui_modal_close(ctx.get(), VGUI_MODAL_RESULT_CANCEL);
 
     check(doc == original, "runtime navigation cannot mutate the design");
