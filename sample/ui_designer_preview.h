@@ -4,6 +4,8 @@
 #include "ui_designer_locale.h"
 #include "ui_designer_gradient_timeline.h"
 
+#include <SDL3/SDL_gamepad.h>
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -49,6 +51,12 @@ struct canvas_control_drop {
     pixel_rect hint; // Clipped shell-pixel bounds for the drag overlay.
 };
 
+struct preview_gamepad_input {
+    SDL_GamepadButton button;
+    bool stick = false;
+    bool repeat = false;
+};
+
 using icon_source_rect = std::array<int, 4>; // X, Y, width, height in original image pixels.
 inline constexpr const char* icon_source_fields[] = {
     "icon_source_x", "icon_source_y", "icon_source_width", "icon_source_height"
@@ -85,9 +93,10 @@ public:
     void render(float dt);
     // Raw SDL events in window points, before shell shortcut/input dispatch.
     // Do not forward consumed events. Apply any non-null cursor they request.
-    // DPI is read from the event's SDL window. Route gamepad button presses
-    // only to the active preview for the foreground window.
+    // DPI is read from the event's SDL window.
     bool handle_event(const SDL_Event&, vgui_cursor& cursor);
+    // Route interpreted gamepad presses only to the active foreground preview.
+    bool handle_gamepad(preview_gamepad_input);
     // Check the canvas input gate without moving focus or dispatching an event.
     bool accepts_gamepad_input() const;
     void set_navigation_editor(std::function<void(std::uint64_t, set_property)> commit);

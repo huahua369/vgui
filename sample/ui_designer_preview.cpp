@@ -1883,13 +1883,20 @@ struct designer_preview::impl {
     vgui_widget *viewport_button = nullptr, *viewport_dialog = nullptr, *viewport_error = nullptr;
     std::array<vgui_widget*, 7> viewport_fields{};
     vgui_widget* simulation_button = nullptr;
-    vgui_widget *navigation_debug_button = nullptr, *navigation_debug_panel = nullptr;
+    vgui_widget *navigation_debug_button = nullptr, *navigation_debug_panel = nullptr, *navigation_debug_gamepad = nullptr;
     struct navigation_debug_entry {
         vgui_widget* button = nullptr;
         std::string node;
     };
     navigation_debug_entry navigation_debug_focus;
     std::array<navigation_debug_entry, navigation_directions.size()> navigation_debug_targets{};
+    struct gamepad_trace {
+        preview_gamepad_input input;
+        // No value means no focus; an empty ID means a private runtime control.
+        std::optional<std::string> before, after;
+        bool changed;
+    };
+    std::optional<gamepad_trace> last_gamepad;
     bool navigation_debug_open = false, navigation_debug_refresh = true;
     vgui_widget* navigation_debug_press = nullptr;
     // Cache runtime-pixel bounds, not borrowed widgets. The draw callback
@@ -2167,6 +2174,13 @@ struct designer_preview::impl {
             debug_entry("designer.preview.navigation_debug.down"),
             debug_entry("designer.preview.navigation_debug.left"),
             debug_entry("designer.preview.navigation_debug.right")};
+        navigation_debug_gamepad = vgui_widget_add(panel, VGUI_LABEL, nullptr);
+        vgui_widget_set_id(navigation_debug_gamepad, "designer.preview.navigation_debug.gamepad");
+        vgui_widget_set_size(navigation_debug_gamepad, 0, 24);
+        vgui_widget_set_padding(navigation_debug_gamepad, 8, 0, 8, 0);
+        vgui_widget_set_text_align(navigation_debug_gamepad, 0, .5f);
+        vgui_widget_set_background(navigation_debug_gamepad, 0xFF303846);
+        vgui_widget_on_event(navigation_debug_gamepad, toolbar_event, this);
         status = vgui_widget_add(panel, VGUI_LABEL, nullptr);
         vgui_widget_set_id(status, "designer.preview.status");
         vgui_widget_set_size(status, 0, 22);
@@ -2226,7 +2240,7 @@ struct designer_preview::impl {
         vgui_widget_set_text(navigation_debug_button,
             viewport_text(strings, "preview.navigation_debug.button", "Focus Debug", "焦点调试"));
         vgui_widget_set_tooltip(navigation_debug_button, viewport_text(strings, "preview.navigation_debug.tooltip",
-            "Show the current focus and actual directional targets", "显示当前焦点和四个方向的实际目标"));
+            "Show current focus, directional targets and the last gamepad input", "显示当前焦点、四向目标和最近一次手柄输入"));
         vgui_widget_set_text(navigation_edit_button,
             viewport_text(strings, "preview.navigation_edit.button", "Navigation Links", "导航连线"));
         vgui_widget_set_tooltip(navigation_edit_button, viewport_text(strings, "preview.navigation_edit.tooltip",
@@ -2295,16 +2309,53 @@ struct designer_preview::impl {
         return item == navigation_debug_targets.end() ? nullptr : &*item;
     }
 
+    const char* debug_node_id(vgui_widget* widget) const {
+        if (!widget) return nullptr;
+        const auto* id = vgui_widget_get_id(widget);
+        return id && *id && mounted->widget(id) == widget ? id : nullptr;
+    }
+
+    void refresh_gamepad_debug() {
+        if (!run || !navigation_debug_open) return;
+        const auto tr = [&](std::string_view key, const char* en, const char* zh) {
+            return viewport_text(strings, key, en, zh);
+        };
+        const auto* none = tr("preview.navigation_debug.none", "None", "无");
+        std::string text(tr("preview.navigation_debug.gamepad", "Last gamepad input: ", "最近手柄输入："));
+        if (!last_gamepad) text += none;
+        else {
+            const auto& [input, before, after, changed] = *last_gamepad;
+            const char* direction = nullptr;
+            switch (input.button) {
+            case SDL_GAMEPAD_BUTTON_DPAD_UP: direction = tr("preview.navigation_debug.up", "Up", "上"); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: direction = tr("preview.navigation_debug.down", "Down", "下"); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_LEFT: direction = tr("preview.navigation_debug.left", "Left", "左"); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: direction = tr("preview.navigation_debug.right", "Right", "右"); break;
+            default: break;
+            }
+            if (direction) {
+                text.append(input.stick ? tr("preview.navigation_debug.gamepad.stick", "Left stick", "左摇杆") :
+                    tr("preview.navigation_debug.gamepad.dpad", "D-pad", "十字键")).append(" ").append(direction);
+            } else text += input.button == SDL_GAMEPAD_BUTTON_SOUTH ? "A" : "B";
+            if (input.repeat) text.append(" [").append(tr("preview.navigation_debug.gamepad.repeat", "Repeat", "连发")).append("]");
+            const auto name = [&](const std::optional<std::string>& id) {
+                if (!id) return none;
+                return id->empty() ? tr("preview.navigation_debug.internal", "Internal control", "内部控件") : id->c_str();
+            };
+            text.append("  |  ").append(tr("preview.navigation_debug.focus", "Focus", "焦点")).append(": ").append(name(before));
+            if (changed) text.append(" → ").append(name(after));
+            else text.append(" [").append(tr("preview.navigation_debug.gamepad.unchanged", "Unchanged", "未变化")).append("]");
+        }
+        if (text == vgui_widget_get_text(navigation_debug_gamepad)) return;
+        vgui_widget_set_text(navigation_debug_gamepad, text.c_str());
+        vgui_widget_set_tooltip(navigation_debug_gamepad, text.c_str());
+    }
+
     void refresh_navigation_debug(bool laid_out) {
         navigation_debug_refresh = false;
         if (!navigation_debug_panel || !run || !navigation_debug_open) return;
         const auto tr = [&](std::string_view key, const char* en, const char* zh) {
             return viewport_text(strings, key, en, zh);
-        };
-        const auto node_id = [&](vgui_widget* widget) -> const char* {
-            if (!widget) return nullptr;
-            const auto* id = vgui_widget_get_id(widget);
-            return id && *id && mounted->widget(id) == widget ? id : nullptr;
         };
         const auto name = [&](vgui_widget* widget, const char* id) {
             if (id) return id;
@@ -2333,7 +2384,7 @@ struct designer_preview::impl {
         };
         const auto set_entry = [&](navigation_debug_entry& entry, const char* caption, vgui_widget* widget,
                                     const char* source, vgui_widget* rejected, const char* reason) {
-            const auto* id = node_id(widget);
+            const auto* id = debug_node_id(widget);
             entry.node = id ? id : "";
             const bool can_locate = id && bool(locate_node);
             vgui_widget_set_enabled(entry.button, can_locate);
@@ -2343,14 +2394,14 @@ struct designer_preview::impl {
             vgui_widget_set_text(entry.button, text.c_str());
             if (rejected && reason) text.append("\n")
                 .append(tr("preview.navigation_debug.skipped", "Skipped explicit target:", "跳过显式目标："))
-                .append(" ").append(name(rejected, node_id(rejected))).append(" (").append(reason).append(")");
+                .append(" ").append(name(rejected, debug_node_id(rejected))).append(" (").append(reason).append(")");
             if (can_locate) text.append("\n").append(tr("preview.navigation_debug.locate",
                 "Click to locate in the Outline", "点击在大纲中定位"));
             if (text != vgui_widget_get_tooltip(entry.button))
                 vgui_widget_set_tooltip(entry.button, text.c_str());
         };
         auto* focus = laid_out ? vgui_get_focus(ui.get()) : nullptr;
-        const auto* focus_id = node_id(focus);
+        const auto* focus_id = debug_node_id(focus);
         navigation_focus_bounds = bounds(focus_id);
         set_entry(navigation_debug_focus, tr("preview.navigation_debug.focus", "Focus", "焦点"),
             focus, nullptr, nullptr, nullptr);
@@ -2359,7 +2410,7 @@ struct designer_preview::impl {
             tr("preview.navigation_debug.right", "Right", "右")};
         for (std::size_t i = 0; i < navigation_directions.size(); ++i) {
             const auto probe = laid_out ? vgui_navigation_inspect(ui.get(), navigation_directions[i]) : vgui_navigation_probe{};
-            navigation_targets[i] = {bounds(node_id(probe.target)), probe.authored != 0};
+            navigation_targets[i] = {bounds(debug_node_id(probe.target)), probe.authored != 0};
             const auto* source = probe.rejected ? (probe.target ?
                 tr("preview.navigation_debug.fallback", "Auto fallback", "自动回退") :
                 tr("preview.navigation_debug.no_fallback", "No fallback", "无法回退")) :
@@ -2380,6 +2431,7 @@ struct designer_preview::impl {
         vgui_widget_set_background(toolbar, bar);
         vgui_widget_set_background(transport, bar);
         vgui_widget_set_background(navigation_debug_panel, bar);
+        vgui_widget_set_background(navigation_debug_gamepad, bar);
         vgui_widget_set_background(navigation_modal_bar, bar);
         update_toolbar();
         mark_canvas(); // Shell paint only; the page texture and live input are unchanged.
@@ -2593,6 +2645,8 @@ struct designer_preview::impl {
         update_navigation_modal_buttons();
         vgui_widget_set_enabled(navigation_debug_button, is_mounted && !remount);
         vgui_widget_set_visible(navigation_debug_panel, run && navigation_debug_open);
+        vgui_widget_set_visible(navigation_debug_gamepad, run && navigation_debug_open);
+        refresh_gamepad_debug();
         vgui_widget_set_background(navigation_debug_button, navigation_debug_open ? active : inactive);
         vgui_widget_set_background(navigation_debug_focus.button, inactive);
         for (const auto& entry : navigation_debug_targets) vgui_widget_set_background(entry.button, inactive);
@@ -2937,6 +2991,7 @@ struct designer_preview::impl {
         hand_tool = view.hand_tool;
         navigation_debug_open = view.navigation_debug_open;
         navigation_edit_open = view.navigation_edit_open;
+        last_gamepad.reset();
         run = view.running;
         run_entry_request.reset(); // Switching to a cached page must not grab shell focus.
         simulation = view.simulation;
@@ -3003,6 +3058,7 @@ struct designer_preview::impl {
         simulation_editor.close();
         blur();
         run = value;
+        last_gamepad.reset();
         if (run) run_entry_request = run_entry{std::move(start), modal};
         else run_entry_request.reset();
         playback = {};
@@ -3025,9 +3081,9 @@ struct designer_preview::impl {
         auto& self = *static_cast<impl*>(user);
         if (old != next) self.cancel_canvas_edit();
         const auto* press = self.navigation_debug_press;
-        // A press on the strip background (e.g. over a disabled entry) clears
-        // shell focus instead of moving it to a button.
-        const bool debug_press = press && (next == press || (!next && press == self.navigation_debug_panel));
+        // The strip background and read-only gamepad row aren't focusable.
+        const bool debug_press = press && (next == press ||
+            (!next && (press == self.navigation_debug_panel || press == self.navigation_debug_gamepad)));
         if (old == self.canvas && next != self.canvas && !debug_press) self.blur(false);
     }
 
@@ -3572,6 +3628,7 @@ struct designer_preview::impl {
         if (same_document && root == abs_root) return;
         simulation_editor.close();
         blur();
+        last_gamepad.reset();
         has_document = true;
         remount = false;
         revision = rev;
@@ -4325,8 +4382,6 @@ struct designer_preview::impl {
         case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
         case SDL_EVENT_TEXT_INPUT: case SDL_EVENT_TEXT_EDITING:
             return key_event(e);
-        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-            return gamepad_event(static_cast<SDL_GamepadButton>(e.gbutton.button));
         default: break;
         }
 
@@ -4407,7 +4462,8 @@ struct designer_preview::impl {
         }
         if (left_down && run && !pressed && !pan_button && vgui_get_focus(shell) == canvas) {
             auto* hit = vgui_hit_test(shell, p.x, p.y);
-            if (hit && (hit == navigation_debug_button || hit == navigation_debug_panel || debug_locator(hit))) {
+            if (hit && (hit == navigation_debug_button || hit == navigation_debug_panel ||
+                    hit == navigation_debug_gamepad || debug_locator(hit))) {
                 cancel_pointer();
                 navigation_debug_press = hit;
                 return false; // Preserve the Run context while handling the shell click.
@@ -4540,10 +4596,20 @@ struct designer_preview::impl {
         return !run_window || run_window == window ? window : 0;
     }
 
-    bool gamepad_event(SDL_GamepadButton button) {
+    bool gamepad_event(preview_gamepad_input input) {
         const auto window = gamepad_window();
         if (!window) return false;
-        switch (button) {
+        const auto focus_id = [&](vgui_widget* widget) -> std::optional<std::string> {
+            if (const auto* id = debug_node_id(widget)) return std::string(id);
+            if (widget) return std::string{};
+            return std::nullopt;
+        };
+        auto* focus_before = vgui_get_focus(ui.get());
+        auto before = focus_id(focus_before);
+        // A modal or popup can destroy an internal widget; don't use its
+        // pointer after input dispatch, even for the identity comparison.
+        const auto before_identity = reinterpret_cast<std::uintptr_t>(focus_before);
+        switch (input.button) {
         case SDL_GAMEPAD_BUTTON_DPAD_UP: vgui_focus_navigate(ui.get(), VGUI_NAV_UP); break;
         case SDL_GAMEPAD_BUTTON_DPAD_DOWN: vgui_focus_navigate(ui.get(), VGUI_NAV_DOWN); break;
         case SDL_GAMEPAD_BUTTON_DPAD_LEFT: vgui_focus_navigate(ui.get(), VGUI_NAV_LEFT); break;
@@ -4557,6 +4623,11 @@ struct designer_preview::impl {
         // Keep successive presses in the right focus scope even if SDL
         // delivers them in one batch (e.g. A opens a dialog, then B closes it).
         mounted->service_modals();
+        auto* focus_after = vgui_get_focus(ui.get());
+        auto after = focus_id(focus_after);
+        const bool changed = before_identity != reinterpret_cast<std::uintptr_t>(focus_after) || before != after;
+        last_gamepad = gamepad_trace{input, std::move(before), std::move(after), changed};
+        refresh_gamepad_debug(); // Shell text only; no change to the Run texture.
         run_window = window;
         update_ime(window);
         notify_action();
@@ -4634,6 +4705,7 @@ void designer_preview::sync(const document& doc, uint64_t rev, const std::filesy
 void designer_preview::set_render_context(vgpu_ctx_t* ctx) { p_->set_renderer(ctx); }
 void designer_preview::render(float dt) { p_->render(dt); }
 bool designer_preview::handle_event(const SDL_Event& e, vgui_cursor& cursor) { return p_->event(e, cursor); }
+bool designer_preview::handle_gamepad(preview_gamepad_input input) { return p_->gamepad_event(input); }
 bool designer_preview::accepts_gamepad_input() const { return p_->gamepad_window() != 0; }
 void designer_preview::set_navigation_editor(std::function<void(std::uint64_t, set_property)> commit) {
     p_->commit_navigation = std::move(commit);
