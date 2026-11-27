@@ -1901,6 +1901,7 @@ struct designer_preview::impl {
     vgui_widget *gamepad_pause = nullptr, *gamepad_list = nullptr;
     vgui_widget *gamepad_history_popup = nullptr, *gamepad_history_title = nullptr, *gamepad_history_rows = nullptr;
     vgui_widget* gamepad_history_skipped_only = nullptr;
+    vgui_widget *gamepad_history_detail_view = nullptr, *gamepad_history_detail = nullptr;
     vgui_widget* gamepad_history_return_focus = nullptr;
     std::vector<std::size_t> gamepad_history_visible_indices;
     struct navigation_debug_entry {
@@ -2534,14 +2535,31 @@ struct designer_preview::impl {
         if (reason != VGUI_POPUP_CLOSE_EXPLICIT) self.restore_gamepad_history_focus(focus);
     }
 
-    static void gamepad_history_pick(vgui_widget*, const vgui_event* event, void* user) {
+    void refresh_gamepad_history_detail(std::optional<std::size_t> index) {
+        std::string text;
+        if (index) {
+            append_gamepad_history_row(text, *index);
+            const auto& result = gamepad_history[*index].result;
+            append_navigation_rejection(text, result.rejected_id, result.reason);
+        }
+        vgui_widget_set_text(gamepad_history_detail, text.c_str());
+        vgui_widget_set_visible(gamepad_history_detail_view, index.has_value());
+        vgui_panel_set_scroll(gamepad_history_detail_view, 0, 0);
+    }
+
+    static void gamepad_history_pick(vgui_widget* list, const vgui_event* event, void* user) {
         auto& self = *static_cast<impl*>(user);
-        if (!((event->type == VGUI_EVENT_CLICK && event->button == 1) || event->type == VGUI_EVENT_SUBMIT) ||
-            !self.gamepad_history_picker_open() || !event->item || event->index < 0) return;
+        if (!event->item || event->index < 0) return;
         // Visible row positions are not history positions when filtered.
         const auto row = static_cast<std::size_t>(event->index);
         if (row >= self.gamepad_history_visible_indices.size()) return;
         const auto index = self.gamepad_history_visible_indices[row];
+        if (event->type == VGUI_EVENT_VALUE_CHANGED) {
+            if (vgui_list_is_selected(list, event->item)) self.refresh_gamepad_history_detail(index);
+            return; // Highlighting a row previews its details without committing the jump.
+        }
+        if (!self.gamepad_history_picker_open() ||
+            !((event->type == VGUI_EVENT_CLICK && event->button == 1) || event->type == VGUI_EVENT_SUBMIT)) return;
         if (index + 1 == self.gamepad_history.size()) self.gamepad_history_index.reset();
         else self.gamepad_history_index = index;
         auto* focus = std::exchange(self.gamepad_history_return_focus, nullptr);
@@ -2575,7 +2593,10 @@ struct designer_preview::impl {
         if (skipped_only) heading += "/" + std::to_string(count);
         vgui_widget_set_text(gamepad_history_title, heading.c_str());
         if (!selected) selected = vgui_list_get_item_at(gamepad_history_rows, 0);
-        if (!selected) return;
+        if (!selected) {
+            refresh_gamepad_history_detail(std::nullopt);
+            return;
+        }
         vgui_list_select(gamepad_history_rows, selected, 1);
         vgui_list_set_cursor(gamepad_history_rows, selected);
         if (gamepad_history_picker_open()) vgui_list_scroll_to_item(gamepad_history_rows, selected, VGUI_SCROLL_ALIGN_NEAREST);
@@ -2613,6 +2634,22 @@ struct designer_preview::impl {
             vgui_widget_set_grow(gamepad_history_rows, 1);
             vgui_list_set_selection_mode(gamepad_history_rows, VGUI_SELECTION_SINGLE);
             vgui_widget_on_event(gamepad_history_rows, gamepad_history_pick, this);
+            gamepad_history_detail_view = vgui_widget_add(gamepad_history_popup, VGUI_PANEL, nullptr);
+            vgui_widget_set_id(gamepad_history_detail_view, "designer.preview.navigation_debug.gamepad.history_detail_view");
+            vgui_widget_set_layout(gamepad_history_detail_view, VGUI_LAYOUT_COLUMN);
+            vgui_widget_set_align_items(gamepad_history_detail_view, VGUI_ALIGN_START);
+            vgui_widget_set_padding(gamepad_history_detail_view, 6, 4, 6, 12);
+            vgui_widget_set_size(gamepad_history_detail_view, 0, 56);
+            vgui_panel_set_scrollable(gamepad_history_detail_view, 1, 0);
+            gamepad_history_detail = vgui_widget_add(gamepad_history_detail_view, VGUI_LABEL, nullptr);
+            vgui_widget_set_id(gamepad_history_detail, "designer.preview.navigation_debug.gamepad.history_detail");
+            vgui_widget_set_text_align(gamepad_history_detail, 0, 0);
+            const auto refocus_rows = [](vgui_widget*, const vgui_event* event, void* user) {
+                auto& self = *static_cast<impl*>(user);
+                if (event->type == VGUI_EVENT_MOUSE_DOWN) vgui_set_focus(self.shell, self.gamepad_history_rows);
+            };
+            vgui_widget_on_event(gamepad_history_detail_view, refocus_rows, this);
+            vgui_widget_on_event(gamepad_history_detail, refocus_rows, this);
         }
         vgui_widget_set_checked(gamepad_history_skipped_only, 0);
         fill_gamepad_history_picker();
@@ -2620,13 +2657,15 @@ struct designer_preview::impl {
         vgui_context_get_theme(shell, &palette);
         vgui_widget_set_background(gamepad_history_popup, palette.panel_bg);
         vgui_widget_set_border(gamepad_history_popup, palette.panel_border, 1);
+        vgui_widget_set_background(gamepad_history_detail_view, palette.list_bg ? palette.list_bg : palette.panel_bg);
+        vgui_widget_set_border(gamepad_history_detail_view, palette.list_border ? palette.list_border : palette.panel_border, 1);
         int width = 0, height = 0;
         vgui_context_get_size(shell, &width, &height);
         const auto scale = vgui_context_get_ui_scale(shell);
         const auto popup_width = std::max(1.f, std::min(580.f * scale, width - 16.f));
-        const auto popup_height = std::max(1.f, std::min((44.f + 28.f * std::min(gamepad_history.size(), std::size_t{9})) * scale,
+        const auto popup_height = std::max(1.f, std::min((104.f + 28.f * std::min(gamepad_history.size(), std::size_t{9})) * scale,
             height - 16.f));
-        vgui_widget_set_size(gamepad_history_popup, popup_width, popup_height);
+        vgui_widget_set_size(gamepad_history_popup, popup_width / scale, popup_height / scale);
         const auto anchor = rect(gamepad_list);
         auto* focus = vgui_get_focus(shell);
         if (!vgui_popup_open_anchored(shell, gamepad_history_popup,

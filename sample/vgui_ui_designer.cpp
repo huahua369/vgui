@@ -4706,6 +4706,21 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
             "unexpected skipped-target filter state, caption, or history title");
         return filter;
     };
+    const auto expect_history_detail = [&](const native_keyframe_input& mouse, std::string_view row,
+                                          std::string_view skipped = {}) {
+        auto* view = mouse.picker_widget("designer.preview.navigation_debug.gamepad.history_detail_view", VGUI_PANEL);
+        auto* label = mouse.picker_widget("designer.preview.navigation_debug.gamepad.history_detail", VGUI_LABEL);
+        require(vgui_widget_get_parent(label) == view && !vgui_widget_get_focusable(label),
+            "history detail should be a read-only label inside its view");
+        require(bool(vgui_widget_get_visible(view)) == !row.empty() && (row.empty() || vgui_widget_get_visible(label)),
+            "history detail view visibility did not match the presence of a highlighted row");
+        const auto expected = std::string(row).append(skipped);
+        const std::string_view actual = vgui_widget_get_text(label);
+        require(actual == expected, "expected history detail: " + expected + " (actual: " + std::string(actual) + ")");
+    };
+    const auto history_row_text = [](vgui_widget* rows, int index) {
+        return std::string_view(vgui_list_get_item_text(rows, vgui_list_get_item_at(rows, index)));
+    };
     const auto history_row_point = [&](vgui_widget* rows, int index) {
         const auto r = native_keyframe_input::rect(rows);
         const auto item = vgui_list_get_item_at(rows, index);
@@ -5087,13 +5102,14 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         const int count = vgui_list_get_count(rows);
         require(count >= 5, "missing the disabled-Far fixture's final five records");
         const auto total = std::to_string(count), filtered = "3/" + total, fallback_position = std::to_string(count - 1) + "/" + total;
-        const auto row = [&](int index) { return std::string_view(vgui_list_get_item_text(rows, vgui_list_get_item_at(rows, index))); };
+        const auto row = [&](int index) { return history_row_text(rows, index); };
         // Last five: ordinary no-target Up, stick fallback Right, automatic Left, D-pad fallback Right, blocked Up.
         const std::string stick(row(count - 4)), fallback(row(count - 2)), blocked(row(count - 1));
-        const auto expect_selected = [&](int index) {
+        const auto expect_selected = [&](int index, std::string_view skipped = {}) {
             const auto item = vgui_list_get_item_at(rows, index);
             require(item && vgui_list_get_cursor(rows) == item && vgui_list_get_selected_count(rows) == 1 &&
-                vgui_list_get_selected(rows, 0) == item, "filter selected the wrong history row");
+                vgui_list_get_selected(rows, 0) == item, "history popup highlighted the wrong row");
+            expect_history_detail(input, row(index), skipped);
         };
         const auto check_filter = [&](int index) {
             input.click(expect_history_filter(input, total));
@@ -5101,18 +5117,20 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
             require(vgui_get_focus(shell) == filter && vgui_list_get_count(rows) == 3 &&
                 row(0) == stick && row(1) == fallback && row(2) == blocked,
                 "filter lost checkbox focus or changed the rejected rows, numbering, or timing");
-            expect_selected(index);
+            expect_selected(index, skipped_far);
         };
         const auto status = std::string(status_text());
         const auto expect_position = [&](std::string_view position) {
             require(entry_text(".gamepad.live") == position && status_text() == status,
                 "the history filter changed the compact position or action status");
         };
+        expect_selected(count - 2, skipped_far);
         check_filter(1); // Preserve the eligible displayed fallback, not the first filtered row.
         const auto blocked_point = history_row_point(rows, 2);
         input.button(true, blocked_point);
         frame();
         require(vgui_popup_active(shell), "a filtered history row committed before mouse release");
+        expect_selected(2, skipped_far);
         expect_position(fallback_position);
         expect_gamepad_label(gamepad, past_fallback, skipped_far);
         expect_gamepad_locators(preview, "near", "far");
@@ -5138,8 +5156,27 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         check_filter(0);
         keys.key(SDLK_TAB, SDL_SCANCODE_TAB);
         require(vgui_get_focus(shell) == rows, "Tab did not move from the filter to the history list");
+        auto* detail_view = input.picker_widget("designer.preview.navigation_debug.gamepad.history_detail_view", VGUI_PANEL);
+        vgui_widget_set_max_size(detail_view, 200, 0); // Exercise overflow without changing the recorded IDs.
+        frame();
+        const auto detail_center = center(detail_view);
+        input.motion(detail_center, detail_center, 0);
+        SDL_Event scroll{};
+        scroll.type = SDL_EVENT_MOUSE_WHEEL;
+        scroll.wheel.windowID = win.id;
+        scroll.wheel.x = -1;
+        scroll.wheel.mouse_x = detail_center.x / win.pixel_ratio();
+        scroll.wheel.mouse_y = detail_center.y / win.pixel_ratio();
+        input.push(scroll);
+        frame();
+        float detail_scroll = 0;
+        vgui_panel_get_scroll(detail_view, &detail_scroll, nullptr);
+        require(detail_scroll > 0 && vgui_get_focus(shell) == rows, "long history detail did not scroll independently of the list");
         keys.key(SDLK_DOWN, SDL_SCANCODE_DOWN);
-        expect_selected(1);
+        expect_selected(1, skipped_far);
+        vgui_panel_get_scroll(detail_view, &detail_scroll, nullptr);
+        require(detail_scroll == 0, "highlighting a new row did not return detail scrolling to the start");
+        vgui_widget_set_max_size(detail_view, 0, 0);
         expect_position(automatic_position);
         keys.key(SDLK_RETURN, SDL_SCANCODE_RETURN);
         require(!vgui_popup_active(shell) && keeps_focus("start"), "Enter on a filtered row did not restore Run focus");
@@ -5162,6 +5199,12 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         copied_english.contains(". [+29 ms] D-pad Right  |  Focus: start → near [Auto fallback]\n   Skipped explicit target: far (Disabled)\n") &&
         copied_english.ends_with(". [+29 ms] D-pad Up  |  Focus: near [Unchanged] [No fallback]\n   Skipped explicit target: far (Disabled)"),
         "Copy History did not render earlier inputs and rejections in the current language");
+    input.click("designer.preview.navigation_debug.gamepad.list");
+    auto* english_history = input.picker_widget("designer.preview.navigation_debug.gamepad.history_rows", VGUI_LIST);
+    expect_history_detail(input, history_row_text(english_history, vgui_list_get_count(english_history) - 1),
+        "\nSkipped explicit target: far (Disabled)");
+    keys.key(SDLK_ESCAPE, SDL_SCANCODE_ESCAPE);
+    require(!vgui_popup_active(shell) && vgui_get_focus(shell) == canvas, "English detail popup did not return to the Run canvas");
     keys.activate(keys.activate(keys.open(4), 0), 0);
     input.click(mode);
     require(!preview.running() && !vgui_widget_get_visible(debug_control("", VGUI_BUTTON)) && !strip_visible(),
@@ -5559,6 +5602,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         keys.key(SDLK_DOWN, SDL_SCANCODE_DOWN);
         require(vgui_popup_active(shell) && vgui_list_get_cursor(rows) == vgui_list_get_item_at(rows, 1),
             "Down did not move the history cursor without closing the popup");
+        expect_history_detail(repeat_input, history_row_text(rows, 1));
         expect_history("1/3", false, true);
         keys.key(SDLK_ESCAPE, SDL_SCANCODE_ESCAPE);
         expect_history_close("third", chooser_status);
@@ -5623,8 +5667,9 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         expect_gamepad("Gamepad recording paused: B  |  Focus: third [Unchanged]");
         const auto english_paused_status = std::string(status_text());
         auto* english_rows = open_history(32, 31, true);
-        require(std::string_view(vgui_list_get_item_text(english_rows, vgui_list_get_item_at(english_rows, 31))) ==
-            "32. [+350 ms] B  |  Focus: third [Unchanged]", "history popup row was not localized like the report");
+        constexpr auto english_last_row = "32. [+350 ms] B  |  Focus: third [Unchanged]";
+        require(history_row_text(english_rows, 31) == english_last_row, "history popup row was not localized like the report");
+        expect_history_detail(repeat_input, english_last_row);
         keys.key(SDLK_HOME, SDL_SCANCODE_HOME);
         require(vgui_popup_active(shell) && vgui_list_get_cursor(english_rows) == vgui_list_get_item_at(english_rows, 0),
             "Home did not move the history cursor without closing the popup");
@@ -5640,6 +5685,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         require(vgui_get_focus(shell) == filter && vgui_list_get_count(empty_rows) == 0 &&
             vgui_list_get_cursor(empty_rows) == 0 && vgui_list_get_selected_count(empty_rows) == 0,
             "filtered history without rejections should have no rows, cursor, or selection");
+        expect_history_detail(repeat_input, {});
         keys.key(SDLK_TAB, SDL_SCANCODE_TAB);
         auto* empty_focus = vgui_get_focus(shell);
         require(vgui_popup_active(shell) && empty_focus == empty_rows,
@@ -7976,7 +8022,7 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
                     advance();
                 }, picker->sandbox);
                 std::puts("ui_designer_navigation: Run focus, D-pad and left-stick repeat, recent gamepad input, focus transitions and navigation reasons, "
-                    "pausable gamepad recording, relative dispatch times, bounded history and direct record selection, skipped-target filtering, clipboard reports, historical destination and skipped-target locators, overrides, fallback hints, "
+                    "pausable gamepad recording, relative dispatch times, bounded history and direct record selection, skipped-target filtering, selected-row details, clipboard reports, historical destination and skipped-target locators, overrides, fallback hints, "
                     "debug pixels, locating nodes in the outline, and Design incoming link pixels, link editing, "
                     "initial focus editing, and Run from Selection with authored fallback passed");
             } else {
