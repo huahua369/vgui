@@ -5122,6 +5122,13 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         auto* older = history_button(".older");
         auto* live = history_button(".live");
         auto* newer = history_button(".newer");
+        auto* list_button = history_button(".list");
+        const auto expect_list = [&](bool visible, bool english = false) {
+            require(bool(vgui_widget_get_visible(list_button)) == visible, "unexpected history List visibility");
+            if (visible) require(vgui_widget_get_enabled(list_button) &&
+                std::string_view(vgui_widget_get_text(list_button)) == (english ? "List" : "列表"),
+                "unexpected history List caption or enabled state");
+        };
         const auto expect_history_hidden = [&] {
             require(!vgui_widget_get_visible(older) && !vgui_widget_get_visible(live) && !vgui_widget_get_visible(newer),
                 "gamepad history controls should be hidden");
@@ -5162,6 +5169,45 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
             require(repeat_preview.running() && vgui_get_focus(shell) == repeat_canvas &&
                 text.ends_with(std::string(": ").append(id)), std::string(message) + " (actual: " + std::string(text) + ")");
         };
+        const auto history_row_point = [&](vgui_widget* rows, int index) {
+            const auto r = repeat_input.rect(rows);
+            const auto item = vgui_list_get_item_at(rows, index);
+            // Use the public hit test so this works with scrolling and different DPI/row heights.
+            for (float y = 2; item && y + 2 < r.height; y += 2)
+                if (vgui_list_item_at_point(rows, r.width / 2, y - 1) == item &&
+                    vgui_list_item_at_point(rows, r.width / 2, y + 1) == item) return glm::vec2{r.x + r.width / 2, r.y + y};
+            require(false, "expected a visible gamepad history row");
+            return glm::vec2{};
+        };
+        const auto open_history = [&](int count, int index, bool english = false) {
+            expect_list(true, english);
+            require(!vgui_popup_active(shell) && vgui_get_focus(shell) == repeat_canvas, "expected Run canvas before opening List");
+            repeat_input.click(list_button);
+            auto* popup = vgui_popup_content(shell);
+            require(popup && find_widget(popup, "designer.preview.navigation_debug.gamepad.history_popup", VGUI_PANEL) == popup,
+                "List did not open the history popup");
+            auto* rows = repeat_input.picker_widget("designer.preview.navigation_debug.gamepad.history_rows", VGUI_LIST);
+            require(repeat_input.rect(rows).width >= repeat_input.rect(popup).width - 24 * vgui_context_get_ui_scale(shell),
+                "the history list does not fill the popup width");
+            const auto selected = vgui_list_get_item_at(rows, index);
+            require(vgui_get_focus(shell) == rows && vgui_list_get_count(rows) == count && selected &&
+                vgui_list_get_cursor(rows) == selected && vgui_list_get_selected_count(rows) == 1 &&
+                vgui_list_get_selected(rows, 0) == selected, "history popup opened with the wrong rows, focus, or selection");
+            history_row_point(rows, index);
+            return rows;
+        };
+        const auto expect_history_close = [&](std::string_view focus, std::string_view status) {
+            require(!vgui_popup_active(shell) && status_text() == status, "the history popup stayed open or changed the action status");
+            expect_focus(focus, "closing the history popup disturbed Run focus");
+        };
+        const auto expect_rows = [&](vgui_widget* rows, std::string_view report) {
+            std::string actual;
+            for (int index = 0; index < vgui_list_get_count(rows); ++index) {
+                actual += '\n';
+                actual += vgui_list_get_item_text(rows, vgui_list_get_item_at(rows, index));
+            }
+            require(actual == report.substr(report.find('\n')), "gamepad history rows differ from the chronological report");
+        };
         const auto wait_focus = [&](Uint64 ms, std::string_view id, std::string_view message) {
             advance_gamepad(ms);
             expect_focus(id, message);
@@ -5176,6 +5222,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         constexpr auto no_gamepad = "最近手柄输入：无";
         expect_gamepad(no_gamepad);
         expect_history_hidden();
+        expect_list(false);
         constexpr auto dpad_right = SDL_GAMEPAD_BUTTON_DPAD_RIGHT, dpad_left = SDL_GAMEPAD_BUTTON_DPAD_LEFT;
         constexpr auto left_x = SDL_GAMEPAD_AXIS_LEFTX, left_y = SDL_GAMEPAD_AXIS_LEFTY;
 
@@ -5184,6 +5231,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         constexpr auto right_to_second = "最近手柄输入：十字键 右  |  焦点: first → second [显式]";
         expect_gamepad(right_to_second);
         expect_history_hidden();
+        expect_list(true);
         wait_focus(349, "second", "D-pad repeated before 350 ms");
         wait_focus(1, "third", "D-pad did not repeat at 350 ms");
         wait_focus(139, "third", "D-pad repeated before 140 ms");
@@ -5243,6 +5291,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
 
         repeat_input.click(debug);
         require(!vgui_widget_get_visible(repeat_gamepad), "closing focus debug left the gamepad label visible");
+        expect_list(false);
         pad.tap(SDL_GAMEPAD_BUTTON_EAST);
         repeat_input.click(debug);
         constexpr auto hidden_b = "最近手柄输入：B  |  焦点: second [未变化]";
@@ -5418,7 +5467,28 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         require(copy_history(repeat_input, *repeat_clipboard) == three_records,
             "Copy History retry while browsing did not submit the same complete text");
         require(vgui_toast_count(shell) == toast_count + 1, "Copy History retry did not replace the failure toast");
-        click_history(newer);
+        const auto chooser_status = std::string(status_text());
+        auto* rows = open_history(3, 0);
+        expect_rows(rows, three_records);
+        pad.tap(dpad_left);
+        pad.tap(SDL_GAMEPAD_BUTTON_SOUTH);
+        keys.key(SDLK_DOWN, SDL_SCANCODE_DOWN);
+        require(vgui_popup_active(shell) && vgui_list_get_cursor(rows) == vgui_list_get_item_at(rows, 1),
+            "Down did not move the history cursor without closing the popup");
+        expect_history("1/3", false, true);
+        keys.key(SDLK_ESCAPE, SDL_SCANCODE_ESCAPE);
+        expect_history_close("third", chooser_status);
+        expect_gamepad(past_press);
+        expect_gamepad_locators(repeat_preview, "second");
+
+        const auto second_row = history_row_point(open_history(3, 0), 1);
+        repeat_input.button(true, second_row);
+        frame();
+        require(vgui_popup_active(shell), "history row committed on mouse-down instead of release");
+        expect_history("1/3", false, true);
+        repeat_input.button(false, second_row);
+        frame();
+        expect_history_close("third", chooser_status);
         expect_history("2/3", true, true);
         expect_gamepad(past_repeat);
         expect_gamepad_locators(repeat_preview, "third");
@@ -5447,6 +5517,9 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         for (int i = 3; i <= 32; ++i) retained += "\n" + std::to_string(i) + ". B  |  焦点: third [未变化]";
         require(copy_history(repeat_input, *repeat_clipboard) == retained,
             "Copy History did not export exactly the 32 retained records after eviction");
+        expect_rows(open_history(32, 0), retained);
+        keys.key(SDLK_ESCAPE, SDL_SCANCODE_ESCAPE);
+        expect_history_close("third", chooser_status);
         click_history(live);
         expect_history("实时 32/32", true, false);
         expect_gamepad("最近手柄输入：B  |  焦点: third [未变化]");
@@ -5455,11 +5528,33 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         keys.activate(keys.activate(keys.open(4), 0), 1);
         expect_history("Live 32/32", true, false);
         expect_gamepad("Last gamepad input: B  |  Focus: third [Unchanged]");
-        vgui_set_focus(shell, repeat_canvas); // The language menu can take shell focus.
+        // The language menu takes shell focus and blurs the private Run context.
+        vgui_set_focus(shell, repeat_canvas);
+        keys.key(SDLK_LEFT, SDL_SCANCODE_LEFT);
+        expect_focus("first", "restore the initial Run focus after the language menu");
+        keys.key(SDLK_LEFT, SDL_SCANCODE_LEFT);
+        expect_focus("third", "restore the fixture's Run focus before outside dismissal");
         toggle_pause(true, true);
         expect_history("Paused 32/32", true, false);
         expect_gamepad("Gamepad recording paused: B  |  Focus: third [Unchanged]");
-        repeat_input.click(mode);
+        const auto english_paused_status = std::string(status_text());
+        auto* english_rows = open_history(32, 31, true);
+        require(std::string_view(vgui_list_get_item_text(english_rows, vgui_list_get_item_at(english_rows, 31))) ==
+            "32. B  |  Focus: third [Unchanged]", "history popup row was not localized like the report");
+        keys.key(SDLK_HOME, SDL_SCANCODE_HOME);
+        require(vgui_popup_active(shell) && vgui_list_get_cursor(english_rows) == vgui_list_get_item_at(english_rows, 0),
+            "Home did not move the history cursor without closing the popup");
+        repeat_input.button(true, {4, 4}); // Outside the popup's window margin.
+        repeat_input.button(false, {4, 4});
+        frame();
+        expect_history_close("third", english_paused_status);
+        expect_history("Paused 32/32", true, false);
+        expect_pause(true, true, true);
+        open_history(32, 31, true);
+        repeat_preview.set_running(false);
+        frame();
+        require(!vgui_popup_active(shell) && vgui_get_focus(shell) != repeat_canvas, "clearing Run left the List open or restored canvas focus");
+        expect_list(false);
         expect_pause(false);
         expect_history_hidden();
         repeat_input.click(mode);
@@ -5514,7 +5609,12 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         expect_history("1/2", false, true);
         expect_gamepad(past_press);
 
-        repeat_input.click(live);
+        const auto paused_status = std::string(status_text());
+        open_history(2, 0);
+        keys.key(SDLK_END, SDL_SCANCODE_END);
+        expect_history("1/2", false, true);
+        keys.key(SDLK_RETURN, SDL_SCANCODE_RETURN);
+        expect_history_close("first", paused_status);
         expect_history("已暂停 2/2", true, false);
         expect_gamepad("手柄记录已暂停：十字键 右 [连发]  |  焦点: second → third [显式]");
         expect_gamepad_locators(repeat_preview, "third");
@@ -5539,8 +5639,10 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
             "resuming did not capture exactly the new press without replaying skipped inputs");
 
         toggle_pause(true);
+        open_history(3, 0);
         require(editor.open(file), "switch away from a paused Run page");
         frame();
+        require(!vgui_popup_active(shell) && vgui_get_focus(shell) != repeat_canvas, "switching pages left the List open or restored outgoing focus");
         require(editor.open(repeat_file), "switch back to the paused Run page");
         frame();
         expect_pause(true);
@@ -7764,7 +7866,7 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
                     advance();
                 }, picker->sandbox);
                 std::puts("ui_designer_navigation: Run focus, D-pad and left-stick repeat, recent gamepad input, focus transitions and navigation reasons, "
-                    "pausable gamepad recording, bounded history and clipboard reports, historical destination and skipped-target locators, overrides, fallback hints, "
+                    "pausable gamepad recording, bounded history and direct record selection, clipboard reports, historical destination and skipped-target locators, overrides, fallback hints, "
                     "debug pixels, locating nodes in the outline, and Design incoming link pixels, link editing, "
                     "initial focus editing, and Run from Selection with authored fallback passed");
             } else {

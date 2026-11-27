@@ -139,6 +139,8 @@
   "preview.navigation_debug.gamepad.newer": "下一条输入",
   "preview.navigation_debug.gamepad.live": "实时",
   "preview.navigation_debug.gamepad.resume": "回到最新输入并实时跟随",
+  "preview.navigation_debug.gamepad.list": "列表",
+  "preview.navigation_debug.gamepad.list_tip": "选择一条输入记录（回车查看，Esc 取消）",
   "preview.navigation_debug.gamepad.copy": "复制记录",
   "preview.navigation_debug.gamepad.copy_tip": "将保留的手柄输入记录复制到剪贴板",
   "preview.navigation_debug.gamepad.copy_title": "手柄输入记录",

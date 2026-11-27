@@ -139,6 +139,8 @@
   "preview.navigation_debug.gamepad.newer": "Newer input",
   "preview.navigation_debug.gamepad.live": "Live",
   "preview.navigation_debug.gamepad.resume": "Follow the newest input",
+  "preview.navigation_debug.gamepad.list": "List",
+  "preview.navigation_debug.gamepad.list_tip": "Choose a recorded input (Enter to view, Esc to cancel)",
   "preview.navigation_debug.gamepad.copy": "Copy History",
   "preview.navigation_debug.gamepad.copy_tip": "Copy the retained gamepad input history to the clipboard",
   "preview.navigation_debug.gamepad.copy_title": "Gamepad input history",
