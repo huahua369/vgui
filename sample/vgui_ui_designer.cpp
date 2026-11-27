@@ -5136,6 +5136,27 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
                 bool(vgui_widget_get_enabled(live)) == browsing && bool(vgui_widget_get_enabled(newer)) == browsing,
                 "gamepad history buttons have the wrong enabled state at " + std::string(position));
         };
+        auto* pause = history_button(".pause");
+        const auto expect_pause = [&](bool visible, bool paused = false, bool english = false) {
+            require(bool(vgui_widget_get_visible(pause)) == visible, "unexpected recording toggle visibility");
+            if (visible) {
+                const auto* caption = paused ? (english ? "Resume Recording" : "继续记录") :
+                    (english ? "Pause Recording" : "暂停记录");
+                require(vgui_widget_get_enabled(pause) && bool(vgui_widget_get_checked(pause)) == paused &&
+                    std::string_view(vgui_widget_get_text(pause)) == caption,
+                    "unexpected recording toggle caption, checked state, or enabled state");
+            }
+        };
+        const auto toggle_pause = [&](bool paused, bool english = false) {
+            expect_pause(true, !paused, english);
+            const auto focus = std::string(vgui_widget_get_text(repeat_focus)), status = std::string(status_text());
+            require(vgui_get_focus(shell) == repeat_canvas, "recording toggle test requires Run canvas focus");
+            repeat_input.click(pause);
+            require(repeat_preview.running() && vgui_get_focus(shell) == repeat_canvas &&
+                vgui_widget_get_text(repeat_focus) == focus && status_text() == status,
+                "toggling recording changed Run focus or action status");
+            expect_pause(true, paused, english);
+        };
         const auto expect_focus = [&](std::string_view id, std::string_view message) {
             const std::string_view text = vgui_widget_get_text(repeat_focus);
             require(repeat_preview.running() && vgui_get_focus(shell) == repeat_canvas &&
@@ -5145,9 +5166,11 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
             advance_gamepad(ms);
             expect_focus(id, message);
         };
+        expect_pause(false);
         pad.plug();
         repeat_input.click(mode);
         require(!vgui_widget_get_visible(repeat_gamepad), "gamepad debug should start hidden in Run");
+        expect_pause(false);
         repeat_input.click(debug);
         expect_focus("first", "enter Run at the first repeat target");
         constexpr auto no_gamepad = "最近手柄输入：无";
@@ -5432,12 +5455,102 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         keys.activate(keys.activate(keys.open(4), 0), 1);
         expect_history("Live 32/32", true, false);
         expect_gamepad("Last gamepad input: B  |  Focus: third [Unchanged]");
+        vgui_set_focus(shell, repeat_canvas); // The language menu can take shell focus.
+        toggle_pause(true, true);
+        expect_history("Paused 32/32", true, false);
+        expect_gamepad("Gamepad recording paused: B  |  Focus: third [Unchanged]");
         repeat_input.click(mode);
+        expect_pause(false);
         expect_history_hidden();
         repeat_input.click(mode);
         expect_gamepad("Last gamepad input: None");
+        expect_pause(true, false, true);
         expect_history_hidden();
         keys.activate(keys.activate(keys.open(4), 0), 0);
+
+        // A paused recording must not intercept live gameplay, even with no trace yet.
+        repeat_input.click(mode);
+        repeat_input.click(mode);
+        pad.plug();
+        toggle_pause(true);
+        expect_gamepad("手柄记录已暂停：无");
+        pad.tap(dpad_right);
+        expect_focus("second", "pausing an empty capture swallowed a D-pad press");
+        expect_gamepad("手柄记录已暂停：无");
+        expect_history_hidden();
+        expect_copy(repeat_preview, false);
+        toggle_pause(false);
+        expect_gamepad(no_gamepad);
+
+        keys.key(SDLK_LEFT, SDL_SCANCODE_LEFT);
+        pad.set_button(dpad_right, true);
+        wait_focus(350, "third", "capture a press and repeat before pausing");
+        pad.set_button(dpad_right, false);
+        click_history(older);
+        toggle_pause(true);
+        expect_history("1/2", false, true);
+        expect_gamepad(past_press);
+        expect_gamepad_locators(repeat_preview, "second");
+
+        repeat_input.click(debug);
+        expect_pause(false);
+        pad.tap(dpad_left);
+        repeat_input.click(debug);
+        expect_pause(true, true);
+        expect_focus("second", "pausing while debug was closed swallowed a D-pad press");
+        expect_history("1/2", false, true);
+        expect_gamepad(past_press);
+        // Shell clicks cancel pending repeats while they hold pointer capture.
+        pad.set_button(dpad_right, true);
+        expect_focus("third", "pausing swallowed a new D-pad press");
+        wait_focus(349, "third", "pausing changed the initial repeat delay");
+        wait_focus(1, "first", "pausing swallowed a held direction repeat");
+        pad.set_button(dpad_right, false);
+        pad.tap(SDL_GAMEPAD_BUTTON_SOUTH);
+        require(status_text().ends_with("repeat.open [first]"), "pausing swallowed the gamepad action");
+        expect_focus("inside_first", "A did not open the Run modal while paused");
+        pad.tap(SDL_GAMEPAD_BUTTON_EAST);
+        expect_focus("first", "B did not dismiss the Run modal while paused");
+        expect_history("1/2", false, true);
+        expect_gamepad(past_press);
+
+        repeat_input.click(live);
+        expect_history("已暂停 2/2", true, false);
+        expect_gamepad("手柄记录已暂停：十字键 右 [连发]  |  焦点: second → third [显式]");
+        expect_gamepad_locators(repeat_preview, "third");
+        repeat_input.click(repeat_input.widget("designer.preview.navigation_debug.gamepad.destination"));
+        require(editor.selection() == "third", "locator while paused did not select the recorded destination");
+        expect_focus("first", "locator while paused changed Run focus");
+        constexpr auto two_records = "手柄输入记录\n"
+            "1. 十字键 右  |  焦点: first → second [显式]\n"
+            "2. 十字键 右 [连发]  |  焦点: second → third [显式]";
+        require(copy_history(repeat_input, *repeat_clipboard) == two_records,
+            "Copy History while paused included skipped inputs or lost captured ones");
+        repeat_input.click(older);
+        toggle_pause(false);
+        expect_history("1/2", false, true);
+        expect_gamepad(past_press);
+        wait_focus(350, "first", "resuming replayed a direction from the paused interval");
+        pad.tap(dpad_left);
+        expect_focus("third", "a fresh direction did not move after resuming");
+        expect_history("1/3", false, true);
+        require(copy_history(repeat_input, *repeat_clipboard) == std::string(two_records) +
+            "\n3. 十字键 左  |  焦点: first → third [显式]",
+            "resuming did not capture exactly the new press without replaying skipped inputs");
+
+        toggle_pause(true);
+        require(editor.open(file), "switch away from a paused Run page");
+        frame();
+        require(editor.open(repeat_file), "switch back to the paused Run page");
+        frame();
+        expect_pause(true);
+        expect_gamepad(no_gamepad);
+        expect_history_hidden();
+        expect_copy(repeat_preview, false);
+        vgui_set_focus(shell, repeat_canvas);
+        pad.tap(dpad_right);
+        expect_gamepad("最近手柄输入：十字键 右  |  焦点: 无 → first [初始焦点]");
+        pad.unplug();
         require(editor.history().current() == repeat_doc && !editor.history().dirty(), "held navigation changed the design");
         editor.request(command::close);
         frame();
@@ -7651,7 +7764,7 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
                     advance();
                 }, picker->sandbox);
                 std::puts("ui_designer_navigation: Run focus, D-pad and left-stick repeat, recent gamepad input, focus transitions and navigation reasons, "
-                    "bounded gamepad history and clipboard reports, historical destination and skipped-target locators, overrides, fallback hints, "
+                    "pausable gamepad recording, bounded history and clipboard reports, historical destination and skipped-target locators, overrides, fallback hints, "
                     "debug pixels, locating nodes in the outline, and Design incoming link pixels, link editing, "
                     "initial focus editing, and Run from Selection with authored fallback passed");
             } else {

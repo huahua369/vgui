@@ -1898,6 +1898,7 @@ struct designer_preview::impl {
     vgui_widget *navigation_debug_button = nullptr, *navigation_debug_panel = nullptr;
     vgui_widget *navigation_debug_gamepad_bar = nullptr, *navigation_debug_gamepad_text = nullptr, *navigation_debug_gamepad = nullptr;
     vgui_widget *gamepad_older = nullptr, *gamepad_live = nullptr, *gamepad_newer = nullptr, *gamepad_copy = nullptr;
+    vgui_widget* gamepad_pause = nullptr;
     struct navigation_debug_entry {
         vgui_widget* button = nullptr;
         std::string node;
@@ -1917,6 +1918,7 @@ struct designer_preview::impl {
     static constexpr std::size_t gamepad_history_limit = 32;
     std::deque<gamepad_trace> gamepad_history;
     std::optional<std::size_t> gamepad_history_index; // No index: follow the newest record.
+    bool gamepad_recording_paused = false;
     std::function<bool(const char*)> clipboard_writer;
     vgui_toast_id gamepad_copy_toast = 0;
     bool navigation_debug_open = false, navigation_debug_refresh = true;
@@ -2229,6 +2231,8 @@ struct designer_preview::impl {
         gamepad_live = button(navigation_debug_gamepad_bar, "designer.preview.navigation_debug.gamepad.live");
         gamepad_newer = button(navigation_debug_gamepad_bar, "designer.preview.navigation_debug.gamepad.newer");
         gamepad_copy = button(navigation_debug_gamepad_bar, "designer.preview.navigation_debug.gamepad.copy");
+        gamepad_pause = button(navigation_debug_gamepad_bar, "designer.preview.navigation_debug.gamepad.pause");
+        vgui_widget_set_a11y_role(gamepad_pause, VGUI_A11Y_ROLE_TOGGLE);
         vgui_widget_set_text(gamepad_older, "‹");
         vgui_widget_set_text(gamepad_newer, "›");
         // Keep the arrows in place when "Live 32/32" becomes a bare index.
@@ -2383,7 +2387,7 @@ struct designer_preview::impl {
     }
 
     bool is_gamepad_history_button(const vgui_widget* w) const {
-        return w == gamepad_older || w == gamepad_live || w == gamepad_newer || w == gamepad_copy;
+        return w == gamepad_older || w == gamepad_live || w == gamepad_newer || w == gamepad_copy || w == gamepad_pause;
     }
 
     const gamepad_trace* displayed_gamepad_trace() const {
@@ -2394,6 +2398,7 @@ struct designer_preview::impl {
     void reset_gamepad_history() {
         gamepad_history.clear();
         gamepad_history_index.reset();
+        gamepad_recording_paused = false;
         if (gamepad_copy_toast) vgui_toast_dismiss(shell, std::exchange(gamepad_copy_toast, 0));
     }
 
@@ -2508,28 +2513,50 @@ struct designer_preview::impl {
     }
 
     void refresh_gamepad_debug() {
-        const bool history_visible = run && navigation_debug_open && gamepad_history.size() > 1;
+        const bool debug_visible = run && navigation_debug_open;
+        const bool history_visible = debug_visible && gamepad_history.size() > 1;
         for (auto* w : {gamepad_older, gamepad_live, gamepad_newer}) vgui_widget_set_visible(w, history_visible);
         const auto* trace = displayed_gamepad_trace();
-        vgui_widget_set_visible(gamepad_copy, run && navigation_debug_open && trace);
+        vgui_widget_set_visible(gamepad_copy, debug_visible && trace);
+        vgui_widget_set_visible(gamepad_pause, debug_visible);
         refresh_gamepad_locators(trace);
-        if (!run || !navigation_debug_open) return;
+        if (!debug_visible) return;
         const auto tr = [&](std::string_view key, const char* en, const char* zh) {
             return viewport_text(strings, key, en, zh);
         };
+        const bool paused = gamepad_recording_paused;
+        vgui_widget_set_background(gamepad_pause, theme == designer_theme::light ?
+            (paused ? 0xFFFFE7B3 : 0xFFEEF4FC) : (paused ? 0xFF695129 : 0xFF394454));
+        const auto* pause_caption = paused ?
+            tr("preview.navigation_debug.gamepad.record_resume", "Resume Recording", "继续记录") :
+            tr("preview.navigation_debug.gamepad.record_pause", "Pause Recording", "暂停记录");
+        if (std::string_view(vgui_widget_get_text(gamepad_pause)) != pause_caption)
+            vgui_widget_set_text(gamepad_pause, pause_caption);
+        const auto* pause_tip = paused ?
+            tr("preview.navigation_debug.gamepad.record_resume_tip", "Record new inputs without replaying missed ones",
+                "从下一次输入继续记录，不补记暂停期间的输入") :
+            tr("preview.navigation_debug.gamepad.record_pause_tip", "Keep existing records; gamepad input still works",
+                "保留已有记录，手柄仍可操作运行预览");
+        if (std::string_view(vgui_widget_get_tooltip(gamepad_pause)) != pause_tip)
+            vgui_widget_set_tooltip(gamepad_pause, pause_tip);
+        if ((vgui_widget_get_checked(gamepad_pause) != 0) != paused)
+            vgui_widget_set_checked(gamepad_pause, paused);
         if (history_visible) {
             const auto index = gamepad_history_index.value_or(gamepad_history.size() - 1);
             vgui_widget_set_enabled(gamepad_older, index > 0);
             vgui_widget_set_enabled(gamepad_live, gamepad_history_index.has_value());
             vgui_widget_set_enabled(gamepad_newer, index + 1 < gamepad_history.size());
             std::string position;
-            if (!gamepad_history_index) position = std::string(tr("preview.navigation_debug.gamepad.live", "Live", "实时")) + " ";
+            if (!gamepad_history_index) position = std::string(paused ?
+                tr("preview.navigation_debug.gamepad.paused", "Paused", "已暂停") :
+                tr("preview.navigation_debug.gamepad.live", "Live", "实时")) + " ";
             position += std::to_string(index + 1) + "/" + std::to_string(gamepad_history.size());
             vgui_widget_set_text(gamepad_live, position.c_str());
         }
         const auto* none = tr("preview.navigation_debug.none", "None", "无");
         std::string text(gamepad_history_index ? tr("preview.navigation_debug.gamepad.history", "Gamepad history: ", "手柄历史：") :
-            tr("preview.navigation_debug.gamepad", "Last gamepad input: ", "最近手柄输入："));
+            paused ? tr("preview.navigation_debug.gamepad.paused_summary", "Gamepad recording paused: ", "手柄记录已暂停：") :
+                tr("preview.navigation_debug.gamepad", "Last gamepad input: ", "最近手柄输入："));
         if (trace) append_gamepad_trace(text, *trace);
         else text += none;
         if (text != vgui_widget_get_text(navigation_debug_gamepad))
@@ -3067,11 +3094,17 @@ struct designer_preview::impl {
             return;
         }
         if (self.is_gamepad_history_button(w)) {
-            if (!self.run || !self.navigation_debug_open || self.gamepad_history.empty() ||
+            if (!self.run || !self.navigation_debug_open ||
                 !vgui_widget_get_visible(w) || !vgui_widget_get_enabled(w) ||
                 !((event->type == VGUI_EVENT_CLICK && event->button == 1) ||
                     (event->type == VGUI_EVENT_KEY_DOWN && event->mods == VGUI_MOD_NONE &&
                         (event->key == VGUI_KEY_ENTER || event->key == ' ')))) return;
+            if (w == self.gamepad_pause) {
+                self.gamepad_recording_paused = !self.gamepad_recording_paused;
+                self.refresh_gamepad_debug();
+                return;
+            }
+            if (self.gamepad_history.empty()) return;
             if (w == self.gamepad_copy) {
                 self.copy_gamepad_history();
                 return;
@@ -4816,7 +4849,8 @@ struct designer_preview::impl {
             if (widget) return std::string{};
             return std::nullopt;
         };
-        auto* focus_before = vgui_get_focus(ui.get());
+        const bool recording = !gamepad_recording_paused;
+        auto* focus_before = recording ? vgui_get_focus(ui.get()) : nullptr;
         auto before = focus_id(focus_before);
         // A modal or popup can destroy an internal widget; don't use its
         // pointer after input dispatch, even for the identity comparison.
@@ -4824,8 +4858,8 @@ struct designer_preview::impl {
         auto path = navigation_path::action;
         vgui_navigation_result result;
         if (const auto direction = gamepad_direction(input.button)) {
-            const bool moved = vgui_navigation_step(ui.get(), *direction, &result);
-            path = classify_navigation(moved, result.authored, result.reason, !before);
+            const bool moved = vgui_navigation_step(ui.get(), *direction, recording ? &result : nullptr);
+            if (recording) path = classify_navigation(moved, result.authored, result.reason, !before);
         } else switch (input.button) {
         case SDL_GAMEPAD_BUTTON_SOUTH: vgui_input_key(ui.get(), VGUI_KEY_ENTER, 1, 0); break;
         case SDL_GAMEPAD_BUTTON_EAST:
@@ -4836,10 +4870,12 @@ struct designer_preview::impl {
         // Keep successive presses in the right focus scope even if SDL
         // delivers them in one batch (e.g. A opens a dialog, then B closes it).
         mounted->service_modals();
-        auto* focus_after = vgui_get_focus(ui.get());
-        auto after = focus_id(focus_after);
-        const bool changed = before_identity != reinterpret_cast<std::uintptr_t>(focus_after) || before != after;
-        record_gamepad({input, std::move(before), std::move(after), changed, path, std::move(result)});
+        if (recording) {
+            auto* focus_after = vgui_get_focus(ui.get());
+            auto after = focus_id(focus_after);
+            const bool changed = before_identity != reinterpret_cast<std::uintptr_t>(focus_after) || before != after;
+            record_gamepad({input, std::move(before), std::move(after), changed, path, std::move(result)});
+        }
         run_window = window;
         update_ime(window);
         notify_action();
