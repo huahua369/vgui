@@ -1919,6 +1919,7 @@ struct designer_preview::impl {
     };
     static constexpr std::size_t gamepad_history_limit = 32;
     std::deque<gamepad_trace> gamepad_history;
+    std::optional<std::uint64_t> gamepad_history_start_ms;
     std::optional<std::size_t> gamepad_history_index; // No index: follow the newest record.
     bool gamepad_recording_paused = false;
     std::function<bool(const char*)> clipboard_writer;
@@ -2406,12 +2407,15 @@ struct designer_preview::impl {
 
     void reset_gamepad_history() {
         gamepad_history.clear();
+        gamepad_history_start_ms.reset();
         gamepad_history_index.reset();
         gamepad_recording_paused = false;
         if (gamepad_copy_toast) vgui_toast_dismiss(shell, std::exchange(gamepad_copy_toast, 0));
     }
 
     void record_gamepad(gamepad_trace trace) {
+        // Keep the first captured time even after its row is evicted.
+        if (!gamepad_history_start_ms) gamepad_history_start_ms = trace.input.dispatched_ms;
         gamepad_history.push_back(std::move(trace));
         if (gamepad_history.size() > gamepad_history_limit) {
             gamepad_history.pop_front();
@@ -2502,6 +2506,13 @@ struct designer_preview::impl {
         if (const auto* source = navigation_path_text(path)) text.append(" [").append(source).append("]");
     }
 
+    void append_gamepad_history_row(std::string& text, std::size_t index) const {
+        const auto& trace = gamepad_history[index];
+        const auto elapsed = trace.input.dispatched_ms - *gamepad_history_start_ms;
+        text.append(std::to_string(index + 1)).append(". [+").append(std::to_string(elapsed)).append(" ms] ");
+        append_gamepad_trace(text, trace);
+    }
+
     bool gamepad_history_picker_open() const {
         return gamepad_history_popup && vgui_popup_content(shell) == gamepad_history_popup;
     }
@@ -2545,8 +2556,8 @@ struct designer_preview::impl {
         vgui_item_id selected = 0;
         const auto current = gamepad_history_index.value_or(count - 1);
         for (std::size_t index = 0; index < count; ++index) {
-            auto text = std::to_string(index + 1) + ". ";
-            append_gamepad_trace(text, gamepad_history[index]);
+            std::string text;
+            append_gamepad_history_row(text, index);
             const auto id = vgui_list_add_item(gamepad_history_rows, text.c_str(), nullptr);
             if (index == current) selected = id;
         }
@@ -2600,11 +2611,11 @@ struct designer_preview::impl {
 
     void copy_gamepad_history() {
         std::string text(viewport_text(strings, "preview.navigation_debug.gamepad.copy_title", "Gamepad input history", "手柄输入记录"));
-        std::size_t number = 0;
-        for (const auto& trace : gamepad_history) {
-            text.append("\n").append(std::to_string(++number)).append(". ");
-            append_gamepad_trace(text, trace);
-            append_navigation_rejection(text, trace.result.rejected_id, trace.result.reason, "   ");
+        for (std::size_t index = 0; index < gamepad_history.size(); ++index) {
+            text += '\n';
+            append_gamepad_history_row(text, index);
+            const auto& result = gamepad_history[index].result;
+            append_navigation_rejection(text, result.rejected_id, result.reason, "   ");
         }
         const bool copied = clipboard_writer ? clipboard_writer(text.c_str()) : SDL_SetClipboardText(text.c_str());
         if (gamepad_copy_toast) vgui_toast_dismiss(shell, gamepad_copy_toast);

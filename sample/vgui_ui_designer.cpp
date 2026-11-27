@@ -5049,9 +5049,9 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     expect_gamepad_locators(preview, "near", "far");
     const auto clipboard = spy_on_clipboard(preview);
     const auto copied = copy_history(input, *clipboard);
-    require(copied.starts_with("手柄输入记录\n1. ") &&
-        copied.contains(". 十字键 右  |  焦点: start → near [自动回退]\n   跳过显式目标： far (已禁用)\n") &&
-        copied.ends_with(". 十字键 上  |  焦点: near [未变化] [无法回退]\n   跳过显式目标： far (已禁用)"),
+    require(copied.starts_with("手柄输入记录\n1. [+0 ms] ") &&
+        copied.contains(". [+0 ms] 十字键 右  |  焦点: start → near [自动回退]\n   跳过显式目标： far (已禁用)\n") &&
+        copied.ends_with(". [+0 ms] 十字键 上  |  焦点: near [未变化] [无法回退]\n   跳过显式目标： far (已禁用)"),
         "copied history omitted a fallback or blocked move with its indented rejection");
     require(vgui_tree_is_selected(tree, far_row) && vgui_dock_get_active(dock, VGUI_DOCK_LEFT) == structure,
         "Copy History changed the Outline selection");
@@ -5065,9 +5065,9 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     expect_gamepad_locators(preview, {}, "far", true);
     vgui_set_focus(shell, canvas); // The language menu can take shell focus.
     const auto copied_english = copy_history(input, *clipboard, true);
-    require(copied_english.starts_with("Gamepad input history\n1. ") &&
-        copied_english.contains(". D-pad Right  |  Focus: start → near [Auto fallback]\n   Skipped explicit target: far (Disabled)\n") &&
-        copied_english.ends_with(". D-pad Up  |  Focus: near [Unchanged] [No fallback]\n   Skipped explicit target: far (Disabled)"),
+    require(copied_english.starts_with("Gamepad input history\n1. [+0 ms] ") &&
+        copied_english.contains(". [+0 ms] D-pad Right  |  Focus: start → near [Auto fallback]\n   Skipped explicit target: far (Disabled)\n") &&
+        copied_english.ends_with(". [+0 ms] D-pad Up  |  Focus: near [Unchanged] [No fallback]\n   Skipped explicit target: far (Disabled)"),
         "Copy History did not render earlier inputs and rejections in the current language");
     keys.activate(keys.activate(keys.open(4), 0), 0);
     input.click(mode);
@@ -5454,10 +5454,11 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         expect_gamepad_locators(repeat_preview, "second");
         click_history(repeat_input.widget("designer.preview.navigation_debug.gamepad.destination"));
         require(editor.selection() == "second", "the history locator did not select the displayed destination");
+        // The report should start at zero after restarting Run, despite earlier recorded inputs.
         constexpr auto three_records = "手柄输入记录\n"
-            "1. 十字键 右  |  焦点: first → second [显式]\n"
-            "2. 十字键 右 [连发]  |  焦点: second → third [显式]\n"
-            "3. A  |  焦点: third [未变化]";
+            "1. [+0 ms] 十字键 右  |  焦点: first → second [显式]\n"
+            "2. [+350 ms] 十字键 右 [连发]  |  焦点: second → third [显式]\n"
+            "3. [+350 ms] A  |  焦点: third [未变化]";
         const auto toast_count = vgui_toast_count(shell);
         repeat_clipboard->succeeds = false;
         require(copy_history(repeat_input, *repeat_clipboard) == three_records,
@@ -5512,9 +5513,9 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         expect_gamepad(past_repeat);
         expect_gamepad_locators(repeat_preview, "third");
         std::string retained = "手柄输入记录\n"
-            "1. 十字键 右 [连发]  |  焦点: second → third [显式]\n"
-            "2. A  |  焦点: third [未变化]";
-        for (int i = 3; i <= 32; ++i) retained += "\n" + std::to_string(i) + ". B  |  焦点: third [未变化]";
+            "1. [+350 ms] 十字键 右 [连发]  |  焦点: second → third [显式]\n"
+            "2. [+350 ms] A  |  焦点: third [未变化]";
+        for (int i = 3; i <= 32; ++i) retained += "\n" + std::to_string(i) + ". [+350 ms] B  |  焦点: third [未变化]";
         require(copy_history(repeat_input, *repeat_clipboard) == retained,
             "Copy History did not export exactly the 32 retained records after eviction");
         expect_rows(open_history(32, 0), retained);
@@ -5540,7 +5541,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         const auto english_paused_status = std::string(status_text());
         auto* english_rows = open_history(32, 31, true);
         require(std::string_view(vgui_list_get_item_text(english_rows, vgui_list_get_item_at(english_rows, 31))) ==
-            "32. B  |  Focus: third [Unchanged]", "history popup row was not localized like the report");
+            "32. [+350 ms] B  |  Focus: third [Unchanged]", "history popup row was not localized like the report");
         keys.key(SDLK_HOME, SDL_SCANCODE_HOME);
         require(vgui_popup_active(shell) && vgui_list_get_cursor(english_rows) == vgui_list_get_item_at(english_rows, 0),
             "Home did not move the history cursor without closing the popup");
@@ -5574,12 +5575,14 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         expect_gamepad("手柄记录已暂停：无");
         expect_history_hidden();
         expect_copy(repeat_preview, false);
+        // The skipped press must not start the clock for the first recorded input.
+        advance_gamepad(100);
         toggle_pause(false);
         expect_gamepad(no_gamepad);
 
         keys.key(SDLK_LEFT, SDL_SCANCODE_LEFT);
         pad.set_button(dpad_right, true);
-        wait_focus(350, "third", "capture a press and repeat before pausing");
+        wait_focus(417, "third", "capture a press and a late repeat before pausing");
         pad.set_button(dpad_right, false);
         click_history(older);
         toggle_pause(true);
@@ -5622,10 +5625,10 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         require(editor.selection() == "third", "locator while paused did not select the recorded destination");
         expect_focus("first", "locator while paused changed Run focus");
         constexpr auto two_records = "手柄输入记录\n"
-            "1. 十字键 右  |  焦点: first → second [显式]\n"
-            "2. 十字键 右 [连发]  |  焦点: second → third [显式]";
+            "1. [+0 ms] 十字键 右  |  焦点: first → second [显式]\n"
+            "2. [+417 ms] 十字键 右 [连发]  |  焦点: second → third [显式]";
         require(copy_history(repeat_input, *repeat_clipboard) == two_records,
-            "Copy History while paused included skipped inputs or lost captured ones");
+            "Copy History while paused did not retain the press and actual late repeat time (+417 ms)");
         repeat_input.click(older);
         toggle_pause(false);
         expect_history("1/2", false, true);
@@ -5635,7 +5638,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         expect_focus("third", "a fresh direction did not move after resuming");
         expect_history("1/3", false, true);
         require(copy_history(repeat_input, *repeat_clipboard) == std::string(two_records) +
-            "\n3. 十字键 左  |  焦点: first → third [显式]",
+            "\n3. [+1117 ms] 十字键 左  |  焦点: first → third [显式]",
             "resuming did not capture exactly the new press without replaying skipped inputs");
 
         toggle_pause(true);
@@ -5652,6 +5655,10 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         vgui_set_focus(shell, repeat_canvas);
         pad.tap(dpad_right);
         expect_gamepad("最近手柄输入：十字键 右  |  焦点: 无 → first [初始焦点]");
+        const auto reopened_status = std::string(status_text());
+        expect_rows(open_history(1, 0), "手柄输入记录\n1. [+0 ms] 十字键 右  |  焦点: 无 → first [初始焦点]");
+        keys.key(SDLK_ESCAPE, SDL_SCANCODE_ESCAPE);
+        expect_history_close("first", reopened_status);
         pad.unplug();
         require(editor.history().current() == repeat_doc && !editor.history().dirty(), "held navigation changed the design");
         editor.request(command::close);
@@ -7735,7 +7742,7 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
     };
     const auto press = [&](SDL_JoystickID id, SDL_GamepadButton button, bool stick) {
         const auto page = gamepad_page();
-        if (!page || !editor.preview_gamepad(page, {button, stick})) return;
+        if (!page || !editor.preview_gamepad(page, {.button = button, .stick = stick, .dispatched_ms = gamepad_now()})) return;
         if (button >= SDL_GAMEPAD_BUTTON_DPAD_UP && button <= SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
             // Only the latest accepted direction repeats, even with mixed inputs.
             repeat = direction_repeat{id, button, stick, page, gamepad_now() + gamepad_initial_delay};
@@ -7835,7 +7842,7 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
         if (repeat) {
             if (const auto now = gamepad_now(); now >= repeat->due) {
                 if (connected_gamepad(repeat->controller) &&
-                    editor.preview_gamepad(repeat->page, {repeat->direction, repeat->stick, true}))
+                    editor.preview_gamepad(repeat->page, {repeat->direction, repeat->stick, true, now}))
                     repeat->due = now + gamepad_repeat_interval; // Never catch up after a stall.
                 else repeat.reset();
             }
@@ -7866,7 +7873,7 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
                     advance();
                 }, picker->sandbox);
                 std::puts("ui_designer_navigation: Run focus, D-pad and left-stick repeat, recent gamepad input, focus transitions and navigation reasons, "
-                    "pausable gamepad recording, bounded history and direct record selection, clipboard reports, historical destination and skipped-target locators, overrides, fallback hints, "
+                    "pausable gamepad recording, relative dispatch times, bounded history and direct record selection, clipboard reports, historical destination and skipped-target locators, overrides, fallback hints, "
                     "debug pixels, locating nodes in the outline, and Design incoming link pixels, link editing, "
                     "initial focus editing, and Run from Selection with authored fallback passed");
             } else {

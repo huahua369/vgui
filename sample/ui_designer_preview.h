@@ -55,6 +55,7 @@ struct preview_gamepad_input {
     SDL_GamepadButton button;
     bool stick = false;
     bool repeat = false;
+    std::uint64_t dispatched_ms = 0; // Monotonic clock shared by presses and repeats.
 };
 
 using icon_source_rect = std::array<int, 4>; // X, Y, width, height in original image pixels.
