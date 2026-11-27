@@ -1900,7 +1900,9 @@ struct designer_preview::impl {
     vgui_widget *gamepad_older = nullptr, *gamepad_live = nullptr, *gamepad_newer = nullptr, *gamepad_copy = nullptr;
     vgui_widget *gamepad_pause = nullptr, *gamepad_list = nullptr;
     vgui_widget *gamepad_history_popup = nullptr, *gamepad_history_title = nullptr, *gamepad_history_rows = nullptr;
+    vgui_widget* gamepad_history_skipped_only = nullptr;
     vgui_widget* gamepad_history_return_focus = nullptr;
+    std::vector<std::size_t> gamepad_history_visible_indices;
     struct navigation_debug_entry {
         vgui_widget* button = nullptr;
         std::string node;
@@ -2536,9 +2538,10 @@ struct designer_preview::impl {
         auto& self = *static_cast<impl*>(user);
         if (!((event->type == VGUI_EVENT_CLICK && event->button == 1) || event->type == VGUI_EVENT_SUBMIT) ||
             !self.gamepad_history_picker_open() || !event->item || event->index < 0) return;
-        // The shell popup owns input, so Run cannot append or evict rows here.
-        const auto index = static_cast<std::size_t>(event->index);
-        if (index >= self.gamepad_history.size()) return;
+        // Visible row positions are not history positions when filtered.
+        const auto row = static_cast<std::size_t>(event->index);
+        if (row >= self.gamepad_history_visible_indices.size()) return;
+        const auto index = self.gamepad_history_visible_indices[row];
         if (index + 1 == self.gamepad_history.size()) self.gamepad_history_index.reset();
         else self.gamepad_history_index = index;
         auto* focus = std::exchange(self.gamepad_history_return_focus, nullptr);
@@ -2550,17 +2553,29 @@ struct designer_preview::impl {
     void fill_gamepad_history_picker() {
         const auto* title = viewport_text(strings, "preview.navigation_debug.gamepad.copy_title", "Gamepad input history", "手柄输入记录");
         const auto count = gamepad_history.size();
-        vgui_widget_set_text(gamepad_history_title, (std::string(title) + "  ·  " + std::to_string(count)).c_str());
+        const bool skipped_only = vgui_widget_get_checked(gamepad_history_skipped_only);
+        vgui_widget_set_text(gamepad_history_skipped_only, viewport_text(strings,
+            "preview.navigation_debug.gamepad.skipped_only", "Skipped targets only", "只看跳过目标"));
+        vgui_list_set_empty_text(gamepad_history_rows, viewport_text(strings,
+            "preview.navigation_debug.gamepad.no_skipped", "No skipped explicit targets", "没有跳过显式目标的记录"));
         vgui_widget_set_a11y_name(gamepad_history_rows, title);
         vgui_list_clear(gamepad_history_rows);
+        gamepad_history_visible_indices.clear();
         vgui_item_id selected = 0;
         const auto current = gamepad_history_index.value_or(count - 1);
         for (std::size_t index = 0; index < count; ++index) {
+            if (skipped_only && gamepad_history[index].result.reason == vgui_navigation_rejection::none) continue;
             std::string text;
             append_gamepad_history_row(text, index);
             const auto id = vgui_list_add_item(gamepad_history_rows, text.c_str(), nullptr);
+            gamepad_history_visible_indices.push_back(index);
             if (index == current) selected = id;
         }
+        auto heading = std::string(title) + "  ·  " + std::to_string(gamepad_history_visible_indices.size());
+        if (skipped_only) heading += "/" + std::to_string(count);
+        vgui_widget_set_text(gamepad_history_title, heading.c_str());
+        if (!selected) selected = vgui_list_get_item_at(gamepad_history_rows, 0);
+        if (!selected) return;
         vgui_list_select(gamepad_history_rows, selected, 1);
         vgui_list_set_cursor(gamepad_history_rows, selected);
         if (gamepad_history_picker_open()) vgui_list_scroll_to_item(gamepad_history_rows, selected, VGUI_SCROLL_ALIGN_NEAREST);
@@ -2575,8 +2590,23 @@ struct designer_preview::impl {
             vgui_widget_set_align_items(gamepad_history_popup, VGUI_ALIGN_STRETCH);
             vgui_widget_set_padding(gamepad_history_popup, 8, 8, 8, 8);
             vgui_widget_set_gap(gamepad_history_popup, 4);
-            gamepad_history_title = vgui_widget_add(gamepad_history_popup, VGUI_LABEL, nullptr);
+            auto* header = vgui_widget_add(gamepad_history_popup, VGUI_PANEL, nullptr);
+            vgui_widget_set_layout(header, VGUI_LAYOUT_ROW);
+            vgui_widget_set_align_items(header, VGUI_ALIGN_CENTER);
+            vgui_widget_set_padding(header, 0, 0, 0, 0);
+            vgui_widget_set_gap(header, 8);
+            vgui_widget_set_background(header, 0);
+            vgui_widget_set_border(header, 0, 0);
+            gamepad_history_title = vgui_widget_add(header, VGUI_LABEL, nullptr);
+            vgui_widget_set_id(gamepad_history_title, "designer.preview.navigation_debug.gamepad.history_title");
+            vgui_widget_set_grow(gamepad_history_title, 1);
             vgui_widget_set_text_align(gamepad_history_title, 0, .5f);
+            gamepad_history_skipped_only = vgui_widget_add(header, VGUI_CHECKBOX, nullptr);
+            vgui_widget_set_id(gamepad_history_skipped_only, "designer.preview.navigation_debug.gamepad.history_skipped_only");
+            vgui_widget_on_value(gamepad_history_skipped_only, [](vgui_widget*, float, void* user) {
+                auto& self = *static_cast<impl*>(user);
+                if (self.gamepad_history_picker_open()) self.fill_gamepad_history_picker();
+            }, this);
             gamepad_history_rows = vgui_widget_add(gamepad_history_popup, VGUI_LIST, nullptr);
             vgui_widget_set_id(gamepad_history_rows, "designer.preview.navigation_debug.gamepad.history_rows");
             vgui_widget_set_size(gamepad_history_rows, 0, 0);
@@ -2584,6 +2614,7 @@ struct designer_preview::impl {
             vgui_list_set_selection_mode(gamepad_history_rows, VGUI_SELECTION_SINGLE);
             vgui_widget_on_event(gamepad_history_rows, gamepad_history_pick, this);
         }
+        vgui_widget_set_checked(gamepad_history_skipped_only, 0);
         fill_gamepad_history_picker();
         vgui_theme palette{};
         vgui_context_get_theme(shell, &palette);

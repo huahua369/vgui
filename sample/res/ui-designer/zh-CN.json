@@ -141,6 +141,8 @@
   "preview.navigation_debug.gamepad.resume": "回到最新输入并实时跟随",
   "preview.navigation_debug.gamepad.list": "列表",
   "preview.navigation_debug.gamepad.list_tip": "选择一条输入记录（回车查看，Esc 取消）",
+  "preview.navigation_debug.gamepad.skipped_only": "只看跳过目标",
+  "preview.navigation_debug.gamepad.no_skipped": "没有跳过显式目标的记录",
   "preview.navigation_debug.gamepad.copy": "复制记录",
   "preview.navigation_debug.gamepad.copy_tip": "将保留的手柄输入记录复制到剪贴板",
   "preview.navigation_debug.gamepad.copy_title": "手柄输入记录",
