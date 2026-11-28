@@ -4696,6 +4696,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         return std::string_view(spy.text);
     };
     constexpr auto history_search_id = "designer.preview.navigation_debug.gamepad.history_search";
+    constexpr auto history_filter_id = "designer.preview.navigation_debug.gamepad.history_skipped_only";
     const auto type_history_query = [&](const char* query) {
         SDL_Event text{};
         text.type = SDL_EVENT_TEXT_INPUT;
@@ -4706,7 +4707,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     };
     const auto expect_history_filter = [&](const native_keyframe_input& mouse, std::string_view count,
                                           bool checked = false, bool english = false) {
-        auto* filter = mouse.picker_widget("designer.preview.navigation_debug.gamepad.history_skipped_only", VGUI_CHECKBOX);
+        auto* filter = mouse.picker_widget(history_filter_id, VGUI_CHECKBOX);
         auto* title = mouse.picker_widget("designer.preview.navigation_debug.gamepad.history_title", VGUI_LABEL);
         require(vgui_widget_get_visible(filter) && vgui_widget_get_enabled(filter) &&
             bool(vgui_widget_get_checked(filter)) == checked &&
@@ -4757,7 +4758,9 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         require(vgui_popup_content(shell) == popup && vgui_list_get_count(rows) == count &&
             vgui_list_get_cursor(rows) == highlighted && vgui_list_get_selected_count(rows) == 1 &&
             vgui_list_get_selected(rows, 0) == highlighted && vgui_widget_get_text(detail) == expected,
-            "Copy This Entry closed the popup or changed the highlighted detail");
+            std::string("Copy This Entry changed the popup or highlight (popup: ") +
+            (vgui_popup_content(shell) == popup ? "same" : "changed") + ", SDL focus: " +
+            (SDL_GetKeyboardFocus() == win.window ? "yes" : "no") + ")");
         require(mouse.preview.running() && text(focus_id) == focus && text(live_id) == position &&
             text(gamepad_row) == record && status_text() == status && editor.selection() == selection,
             "Copy This Entry changed Run focus, history, action status, or design selection");
@@ -4771,6 +4774,59 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         keys.key(SDLK_TAB, SDL_SCANCODE_TAB);
         require(vgui_get_focus(shell) == button, "Tab did not wrap from the list to Copy This Entry");
         keys.key(key, scancode);
+    };
+    const auto expect_copy_results = [&](const native_keyframe_input& mouse, bool enabled, bool english = false) {
+        auto* button = mouse.picker_widget("designer.preview.navigation_debug.gamepad.history_copy_results", VGUI_BUTTON);
+        auto* search = mouse.picker_widget(history_search_id, VGUI_EDIT);
+        const auto search_box = native_keyframe_input::rect(search), button_box = native_keyframe_input::rect(button);
+        const float search_y = search_box.y + search_box.height / 2, button_y = button_box.y + button_box.height / 2;
+        require(vgui_widget_get_parent(button) == vgui_widget_get_parent(search) &&
+            vgui_widget_get_visible(button) && bool(vgui_widget_get_enabled(button)) == enabled &&
+            std::string_view(vgui_widget_get_text(button)) == (english ? "Copy Results" : "复制结果") &&
+            search_box.width > 0 && button_box.width > 0 && search_box.x + search_box.width <= button_box.x + .5f &&
+            std::abs(search_y - button_y) <= .5f, "unexpected Copy Results location, caption, or enabled state");
+        return button;
+    };
+    const auto copy_results = [&](const native_keyframe_input& mouse, clipboard_spy& spy, vgui_widget* rows,
+                                  std::string_view expected, const auto& activate, bool english = false) {
+        auto* button = expect_copy_results(mouse, true, english);
+        auto* popup = vgui_popup_content(shell);
+        auto* search = mouse.picker_widget(history_search_id, VGUI_EDIT);
+        auto* filter = mouse.picker_widget(history_filter_id, VGUI_CHECKBOX);
+        auto* detail = mouse.picker_widget("designer.preview.navigation_debug.gamepad.history_detail", VGUI_LABEL);
+        const std::string query = vgui_edit_get_text(search), detail_text = vgui_widget_get_text(detail);
+        const auto checked = vgui_widget_get_checked(filter);
+        const auto count = vgui_list_get_count(rows);
+        const auto highlighted = vgui_list_get_cursor(rows);
+        float scroll_before = 0, scroll_after = 0;
+        vgui_panel_get_scroll(rows, nullptr, &scroll_before);
+        const auto text = [&](const char* id) { return std::string(vgui_widget_get_text(mouse.widget(id))); };
+        constexpr auto focus_id = "designer.preview.navigation_debug.focus";
+        constexpr auto live_id = "designer.preview.navigation_debug.gamepad.live";
+        const auto focus = text(focus_id), position = text(live_id), record = text(gamepad_row);
+        const auto status = std::string(status_text()), selection = std::string(editor.selection());
+        const auto revision = editor.history().revision();
+        const auto writes = spy.writes;
+        vgui_toast_clear(shell);
+        activate(button);
+        vgui_panel_get_scroll(rows, nullptr, &scroll_after);
+        require(spy.writes == writes + 1 && spy.text == expected,
+            "Copy Results did not write the exact chronological filtered report once");
+        require(vgui_popup_content(shell) == popup && vgui_edit_get_text(search) == query &&
+            vgui_widget_get_checked(filter) == checked && vgui_list_get_count(rows) == count &&
+            vgui_list_get_cursor(rows) == highlighted && vgui_list_get_selected_count(rows) == 1 &&
+            vgui_list_get_selected(rows, 0) == highlighted && vgui_widget_get_text(detail) == detail_text,
+            "Copy Results closed the popup or changed the query, filter, or highlighted detail");
+        require(scroll_before == scroll_after, "Copy Results moved the list scroll position");
+        require(mouse.preview.running() && text(focus_id) == focus && text(live_id) == position &&
+            text(gamepad_row) == record && status_text() == status && editor.selection() == selection &&
+            editor.history().revision() == revision,
+            "Copy Results changed Run focus, history, action status, or design selection");
+        const auto* announcement = english ?
+            (spy.succeeds ? "Gamepad results copied" : "Could not copy gamepad results") :
+            (spy.succeeds ? "已复制筛选结果" : "无法复制筛选结果");
+        require(vgui_toast_count(shell) == 1 && std::string_view(vgui_context_get_a11y_announcement(shell)) == announcement,
+            "Copy Results did not show and announce the expected clipboard result");
     };
     const auto history_row_text = [](vgui_widget* rows, int index) {
         return std::string_view(vgui_list_get_item_text(rows, vgui_list_get_item_at(rows, index)));
@@ -5180,7 +5236,13 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
                 "the history popup changed the compact position or action status");
         };
         expect_selected(count - 2, skipped_far);
+        expect_copy_results(input, false);
         check_filter(1); // Preserve the eligible displayed fallback, not the first filtered row.
+        constexpr auto report_rejection = "\n   跳过显式目标： far (已禁用)";
+        const auto results_title = "手柄记录筛选结果  ·  " + filtered;
+        copy_results(input, *clipboard, rows, results_title + "\n" + stick + report_rejection +
+            "\n" + fallback + report_rejection + "\n" + blocked + report_rejection,
+            [&](vgui_widget* button) { input.click(button); });
         copy_entry(input, *clipboard, rows, [&](vgui_widget* button) { input.click(button); });
         const auto blocked_point = history_row_point(rows, 2);
         input.button(true, blocked_point);
@@ -5214,7 +5276,9 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         auto* search = input.picker_widget(history_search_id, VGUI_EDIT);
         require(vgui_get_focus(shell) == search, "Tab did not move from the filter to history search");
         keys.key(SDLK_TAB, SDL_SCANCODE_TAB);
-        require(vgui_get_focus(shell) == rows, "Tab did not move from history search to the list");
+        require(vgui_get_focus(shell) == expect_copy_results(input, true), "Tab did not move from history search to Copy Results");
+        keys.key(SDLK_TAB, SDL_SCANCODE_TAB);
+        require(vgui_get_focus(shell) == rows, "Tab did not move from Copy Results to the list");
         auto* detail_view = input.picker_widget("designer.preview.navigation_debug.gamepad.history_detail_view", VGUI_PANEL);
         vgui_widget_set_max_size(detail_view, 200, 0); // Exercise overflow without changing the recorded IDs.
         frame();
@@ -5268,12 +5332,18 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         keys.key(SDLK_BACKSPACE, SDL_SCANCODE_BACKSPACE);
         expect_history_filter(input, total);
         require(vgui_list_get_count(rows) == count, "deleting the query did not immediately restore all history rows");
+        type_history_query("   ");
+        require(std::string_view(vgui_edit_get_text(search)) == "   ", "history search did not receive the whitespace-only query");
+        expect_history_filter(input, total);
+        expect_copy_results(input, false);
+        vgui_edit_select_all(search);
         type_history_query("十字键 右  |  焦点: STARTX");
         expect_history_filter(input, "0/" + total);
         require(vgui_list_get_count(rows) == 0 && vgui_list_get_cursor(rows) == 0 &&
             vgui_list_get_selected_count(rows) == 0, "an unmatched query retained a history row, cursor, or selection");
         expect_history_detail(input, {});
         expect_copy_entry(input, false);
+        expect_copy_results(input, false);
 
         keys.key(SDLK_BACKSPACE, SDL_SCANCODE_BACKSPACE); // Remove X: authored and fallback D-pad Right now match.
         auto* both_filter = expect_history_filter(input, "2/" + total);
@@ -5284,6 +5354,10 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         require(vgui_list_get_count(rows) == 1 && row(0) == fallback,
             "skipped-only did not intersect the formatted input and focus query");
         expect_selected(0, skipped_far);
+        clipboard->succeeds = false;
+        copy_results(input, *clipboard, rows, "手柄记录筛选结果  ·  1/" + total + "\n" + fallback + report_rejection,
+            [&](vgui_widget* button) { input.click(button); });
+        clipboard->succeeds = true;
         input.click(search);
         keys.key(SDLK_RETURN, SDL_SCANCODE_RETURN);
         require(vgui_popup_active(shell) && vgui_get_focus(shell) == search, "Enter in history search committed a row or moved focus");
@@ -5341,6 +5415,15 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
     require(vgui_list_get_count(english_history) == 1 && history_row_text(english_history, 0) == english_last,
         "search did not use the current language, original ordinal, and relative time");
     expect_history_detail(input, english_last, english_skipped_far);
+    copy_results(input, *clipboard, english_history,
+        "Gamepad history results  ·  1/" + std::to_string(english_count) + "\n" + english_last +
+            "\n   Skipped explicit target: far (Disabled)",
+        [&](vgui_widget* button) {
+            keys.key(SDLK_TAB, SDL_SCANCODE_TAB);
+            require(vgui_get_focus(shell) == button, "Tab did not focus the English Copy Results button");
+            keys.key(SDLK_RETURN, SDL_SCANCODE_RETURN);
+        }, true);
+    vgui_set_focus(shell, english_search); // Keep exercising search's two-step Escape behavior.
     keys.key(SDLK_ESCAPE, SDL_SCANCODE_ESCAPE);
     require(vgui_popup_active(shell) && vgui_get_focus(shell) != english_search,
         "first Escape did not leave search without dismissing the popup");
@@ -5786,7 +5869,17 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
         for (int i = 3; i <= 32; ++i) retained += "\n" + std::to_string(i) + ". [+350 ms] B  |  焦点: third [未变化]";
         require(copy_history(repeat_input, *repeat_clipboard) == retained,
             "Copy History did not export exactly the 32 retained records after eviction");
-        expect_rows(open_history(32, 0), retained);
+        auto* retained_rows = open_history(32, 0);
+        expect_rows(retained_rows, retained);
+        repeat_input.click(repeat_input.picker_widget(history_search_id, VGUI_EDIT));
+        type_history_query("ms]");
+        expect_history_filter(repeat_input, "32/32");
+        vgui_list_scroll_to_item(retained_rows, vgui_list_get_item_at(retained_rows, 31), VGUI_SCROLL_ALIGN_BOTTOM);
+        frame();
+        history_row_point(retained_rows, 31);
+        copy_results(repeat_input, *repeat_clipboard, retained_rows,
+            "手柄记录筛选结果  ·  32/32" + retained.substr(retained.find('\n')),
+            [&](vgui_widget* button) { repeat_input.click(button); });
         keys.key(SDLK_ESCAPE, SDL_SCANCODE_ESCAPE);
         expect_history_close("third", chooser_status);
         click_history(live);
@@ -5832,6 +5925,7 @@ void exercise_navigation(vgpu_ctx_t* gpu, ovg_ctx_cb* cb, os_window& win, vgui_c
             "filtered history without rejections should have no rows, cursor, or selection");
         expect_history_detail(repeat_input, {});
         expect_copy_entry(repeat_input, false, true);
+        expect_copy_results(repeat_input, false, true);
         keys.key(SDLK_TAB, SDL_SCANCODE_TAB);
         require(vgui_get_focus(shell) == repeat_input.picker_widget(history_search_id, VGUI_EDIT),
             "Tab did not focus search with no skipped records");
@@ -8175,7 +8269,7 @@ int run(native_smoke smoke, fs::path open_path, command native_dialog_exit = com
                     advance();
                 }, picker->sandbox);
                 std::puts("ui_designer_navigation: Run focus, D-pad and left-stick repeat, recent gamepad input, focus transitions and navigation reasons, "
-                    "pausable gamepad recording, relative dispatch times, bounded history and direct record selection, history search and skipped-target filtering, selected-row details and copying, clipboard reports, historical destination and skipped-target locators, overrides, fallback hints, "
+                    "pausable gamepad recording, relative dispatch times, bounded history and direct record selection, history search and skipped-target filtering, selected-row details and copying, full and filtered clipboard reports, historical destination and skipped-target locators, overrides, fallback hints, "
                     "debug pixels, locating nodes in the outline, and Design incoming link pixels, link editing, "
                     "initial focus editing, and Run from Selection with authored fallback passed");
             } else {
