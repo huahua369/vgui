@@ -1901,6 +1901,8 @@ struct designer_preview::impl {
     vgui_widget *gamepad_pause = nullptr, *gamepad_list = nullptr;
     vgui_widget *gamepad_history_popup = nullptr, *gamepad_history_title = nullptr, *gamepad_history_rows = nullptr;
     vgui_widget* gamepad_history_skipped_only = nullptr;
+    vgui_widget* gamepad_history_search = nullptr;
+    bool gamepad_history_search_composing = false;
     vgui_widget *gamepad_history_detail_view = nullptr, *gamepad_history_detail = nullptr;
     vgui_widget* gamepad_history_copy_row = nullptr;
     vgui_widget* gamepad_history_return_focus = nullptr;
@@ -2574,27 +2576,45 @@ struct designer_preview::impl {
         const auto* title = viewport_text(strings, "preview.navigation_debug.gamepad.copy_title", "Gamepad input history", "手柄输入记录");
         const auto count = gamepad_history.size();
         const bool skipped_only = vgui_widget_get_checked(gamepad_history_skipped_only);
+        constexpr std::string_view spaces = " \t\r\n";
+        std::string_view query = vgui_edit_get_text(gamepad_history_search);
+        const auto first = query.find_first_not_of(spaces);
+        query = first == std::string_view::npos ? std::string_view{} : query.substr(first, query.find_last_not_of(spaces) - first + 1);
+        const auto* search_label = viewport_text(strings,
+            "preview.navigation_debug.gamepad.search", "Search input, focus ID, or reason…", "搜索输入、焦点 ID 或原因…");
+        vgui_edit_set_placeholder(gamepad_history_search, search_label);
+        vgui_widget_set_a11y_name(gamepad_history_search, search_label);
         vgui_widget_set_text(gamepad_history_skipped_only, viewport_text(strings,
             "preview.navigation_debug.gamepad.skipped_only", "Skipped targets only", "只看跳过目标"));
         vgui_widget_set_text(gamepad_history_copy_row, viewport_text(strings,
             "preview.navigation_debug.gamepad.copy_row", "Copy This Entry", "复制此条"));
-        vgui_list_set_empty_text(gamepad_history_rows, viewport_text(strings,
-            "preview.navigation_debug.gamepad.no_skipped", "No skipped explicit targets", "没有跳过显式目标的记录"));
+        vgui_list_set_empty_text(gamepad_history_rows, query.empty() ? viewport_text(strings,
+            "preview.navigation_debug.gamepad.no_skipped", "No skipped explicit targets", "没有跳过显式目标的记录") :
+            viewport_text(strings, "preview.navigation_debug.gamepad.no_match", "No matching records", "没有匹配的记录"));
         vgui_widget_set_a11y_name(gamepad_history_rows, title);
         vgui_list_clear(gamepad_history_rows);
         gamepad_history_visible_indices.clear();
         vgui_item_id selected = 0;
         const auto current = gamepad_history_index.value_or(count - 1);
         for (std::size_t index = 0; index < count; ++index) {
-            if (skipped_only && gamepad_history[index].result.reason == vgui_navigation_rejection::none) continue;
+            const auto& result = gamepad_history[index].result;
+            if (skipped_only && result.reason == vgui_navigation_rejection::none) continue;
             std::string text;
             append_gamepad_history_row(text, index);
+            if (!query.empty()) {
+                const auto summary_size = text.size();
+                append_navigation_rejection(text, result.rejected_id, result.reason);
+                const auto fold = [](char c) { return c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c; };
+                if (std::search(text.begin(), text.end(), query.begin(), query.end(),
+                    [&](char a, char b) { return fold(a) == fold(b); }) == text.end()) continue;
+                text.resize(summary_size); // Keep the reason in the details area, not the one-line list.
+            }
             const auto id = vgui_list_add_item(gamepad_history_rows, text.c_str(), nullptr);
             gamepad_history_visible_indices.push_back(index);
             if (index == current) selected = id;
         }
         auto heading = std::string(title) + "  ·  " + std::to_string(gamepad_history_visible_indices.size());
-        if (skipped_only) heading += "/" + std::to_string(count);
+        if (skipped_only || !query.empty()) heading += "/" + std::to_string(count);
         vgui_widget_set_text(gamepad_history_title, heading.c_str());
         if (!selected) selected = vgui_list_get_item_at(gamepad_history_rows, 0);
         if (!selected) {
@@ -2643,6 +2663,23 @@ struct designer_preview::impl {
                 auto& self = *static_cast<impl*>(user);
                 if (self.gamepad_history_picker_open()) self.fill_gamepad_history_picker();
             }, this);
+            gamepad_history_search = vgui_widget_add(gamepad_history_popup, VGUI_EDIT, nullptr);
+            vgui_widget_set_id(gamepad_history_search, "designer.preview.navigation_debug.gamepad.history_search");
+            vgui_widget_set_size(gamepad_history_search, 0, 28);
+            vgui_widget_on_text(gamepad_history_search, [](vgui_widget*, const char*, void* user) {
+                auto& self = *static_cast<impl*>(user);
+                if (self.gamepad_history_picker_open()) self.fill_gamepad_history_picker();
+            }, this);
+            vgui_widget_on_event(gamepad_history_search, [](vgui_widget*, const vgui_event* event, void* user) {
+                auto& self = *static_cast<impl*>(user);
+                if (event->type == VGUI_EVENT_EDITING)
+                    self.gamepad_history_search_composing = event->text && *event->text;
+                else if (event->type == VGUI_EVENT_TEXT)
+                    self.gamepad_history_search_composing = false;
+                else if (event->type == VGUI_EVENT_KEY_DOWN && event->key == VGUI_KEY_DOWN && event->mods == VGUI_MOD_NONE &&
+                    !self.gamepad_history_search_composing && !self.gamepad_history_visible_indices.empty())
+                    vgui_set_focus(self.shell, self.gamepad_history_rows);
+            }, this);
             gamepad_history_rows = vgui_widget_add(gamepad_history_popup, VGUI_LIST, nullptr);
             vgui_widget_set_id(gamepad_history_rows, "designer.preview.navigation_debug.gamepad.history_rows");
             vgui_widget_set_size(gamepad_history_rows, 0, 0);
@@ -2667,6 +2704,7 @@ struct designer_preview::impl {
             vgui_widget_on_event(gamepad_history_detail, refocus_rows, this);
         }
         vgui_widget_set_checked(gamepad_history_skipped_only, 0);
+        vgui_edit_set_text(gamepad_history_search, "");
         fill_gamepad_history_picker();
         vgui_theme palette{};
         vgui_context_get_theme(shell, &palette);
@@ -2678,7 +2716,7 @@ struct designer_preview::impl {
         vgui_context_get_size(shell, &width, &height);
         const auto scale = vgui_context_get_ui_scale(shell);
         const auto popup_width = std::max(1.f, std::min(580.f * scale, width - 16.f));
-        const auto popup_height = std::max(1.f, std::min((104.f + 28.f * std::min(gamepad_history.size(), std::size_t{9})) * scale,
+        const auto popup_height = std::max(1.f, std::min((136.f + 28.f * std::min(gamepad_history.size(), std::size_t{9})) * scale,
             height - 16.f));
         vgui_widget_set_size(gamepad_history_popup, popup_width / scale, popup_height / scale);
         const auto anchor = rect(gamepad_list);
@@ -3538,6 +3576,7 @@ struct designer_preview::impl {
 
     static void shell_focus(vgui_context*, vgui_widget* old, vgui_widget* next, void* user) {
         auto& self = *static_cast<impl*>(user);
+        if (old == self.gamepad_history_search) self.gamepad_history_search_composing = false;
         if (old != next) self.cancel_canvas_edit();
         const auto* press = self.navigation_debug_press;
         // The strip backgrounds and read-only summary aren't focusable.

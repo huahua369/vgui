@@ -143,6 +143,8 @@
   "preview.navigation_debug.gamepad.list_tip": "Choose a recorded input (Enter to view, Esc to cancel)",
   "preview.navigation_debug.gamepad.skipped_only": "Skipped targets only",
   "preview.navigation_debug.gamepad.no_skipped": "No skipped explicit targets",
+  "preview.navigation_debug.gamepad.search": "Search input, focus ID, or reason…",
+  "preview.navigation_debug.gamepad.no_match": "No matching records",
   "preview.navigation_debug.gamepad.copy": "Copy History",
   "preview.navigation_debug.gamepad.copy_row": "Copy This Entry",
   "preview.navigation_debug.gamepad.row_copied": "Gamepad entry copied",
