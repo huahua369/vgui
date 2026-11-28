@@ -206,7 +206,7 @@ hud.set_data("player.hp_ratio", std::nullopt); // 回到设计进度
 ## 8. R5 世界空间 UI（已完成）
 
 - [x] **R5-0 屏幕空间名牌（世界锚点投影）**：宿主每帧用与 3D 相机一致的投影矩阵把世界锚点投到屏幕坐标，移动对应的名牌实例并在背面或整个名牌出屏时隐藏。参考实现：`sample/vgui_runtime_hud.cpp`（12 个名牌跟随方块公转，投影参数与 phase0 相机一致：RH_ZO + Y 翻转）。
-- [x] **R5-1 UI→3D 面板**：离屏 UI 纹理贴到世界空间公告牌。phase0 新增 `phase0_renderer_set_billboard(renderer, texture, pos, w, h)`——复用场景片元着色器（p0_vertex 本就带 uv + scene_tex 采样）与 grid 混合管线（alpha 混合、深度测试开/写入关），CPU 侧按相机基（view 矩阵行向量）重建四边形顶点，每帧上传。宿主侧：独立小 UI 上下文渲进专用 FBO（`cycle_target=true`，phase0 采样上一帧内容，一帧延迟无碍）；与主 HUD/模式 B 合并进**一次 `vgpu_render_frame` 多 item 提交**（面板 item 在前）。注意：离屏 rvg 的 `width/height` 必须手动设置（与 FBO 尺寸一致），否则正交映射错位、文字落到视口外。参考实现：`sample/vgui_runtime_hud.cpp`（"ARENA STATUS" 聚合血条/蓝条公告牌）。
+- [x] **R5-1 UI→3D 面板**：离屏 UI 纹理贴到世界空间公告牌。`phase0_renderer_set_billboard(renderer, texture, pos, w, h)` 借用宿主纹理；phase0 使用 grid 混合管线（alpha 混合、深度测试开/写入关），按相机基重建四边形顶点。参考实现：[vgui_runtime_hud.cpp](../sample/vgui_runtime_hud.cpp)（“ARENA STATUS”聚合血条/蓝条公告牌）；离屏录制及提交见下文。
 - [x] **R5-2 世界拾取与选中**：名牌层跳过命中测试，保留正常视觉。宿主根面板收到未命中 HUD 控件的点击后反投影成射线，对实体包围球求交并选中最近命中者；右键清除选中。视觉高亮由名牌模板的显隐绑定控制。原生烟测覆盖拾取和清除。
 
 ### 可复用的实体头顶名牌
@@ -229,6 +229,8 @@ hud.set_data("player.hp_ratio", std::nullopt); // 回到设计进度
 
 `--check-design` 检查两个字段的聚合值、默认值恢复和控件句柄不变；`--smoke` 检查公告牌有录制内容、原有 3D 拾取和两条 HUD 合成路径（未设置 `VGUI_HUD_MODE` 时）。
 
+- [x] **R5-4 公告牌使用持久离屏目标（P1，S）**：按[离屏目标路线图 §3–4](render_target_roadmap.md#3-生命周期与所有权)复用 `vgui_render_target` 管理 256×128 FBO 和录制画布，不再在样例维护两者。宿主仍推进数据和动画，用 `record_context()` 将公告牌放在 HUD 前，所有 vgpu 项保留在**一次** `vgpu_render_frame()` 内；不另调 `submit_context()`，以免拆开共享录制资源与合成顺序。3D 场景仍先独立提交并采样上一帧；仅在首次写入提交后才绑定借用的颜色纹理。新建纹理首次写入前内容未定义，已对照本机 SDL 3.4.14 的头文件及 [SDL 文档](https://wiki.libsdl.org/SDL3/SDL_CreateGPUTexture)（[版本发布于 2026-08-03](https://github.com/libsdl-org/SDL/releases/tag/release-3.4.14)）。退出时先销毁 phase0，再销毁目标、UI 上下文，最后释放借用的绘制回调及 GPU；不改变模式 B 的屏幕 HUD 目标，也不让固定大小的公告牌随窗口重建。验收：`runtime_hud_design`、双路径 40 帧 `--smoke` 及默认/替换模板实拍。
+
 ## 9. R6 持久离屏渲染目标（P0 已完成）
 
 > **实施记录**：新增后端公共 API `include/vgui/backend/vgui_render_target.h` 与实现 `backends/vgui_render_target.cpp`。一个目标拥有一个离屏 `vg_fbo_t`、一个稳定的 `vgui_texture` 和一个私有 `rvg_t`；`record()` 输出可直接并入宿主的一次 `vgpu_render_frame()`，`resize()` 原地更新纹理句柄，`destroy()` 等待 idle 后立即解绑原生纹理。2026-11-14 起离屏目标可选携带 D32 深度附件（`desc.depth` + `native_depth_texture()`），供宿主 3D pass 绑定；详见 [`render_target_roadmap.md`](render_target_roadmap.md) §4.4。
@@ -248,7 +250,7 @@ hud.set_data("player.hp_ratio", std::nullopt); // 回到设计进度
 - R3 批次：R3-2（基准，**先行建立基线**）→ R3-1（子树缓存，L，依赖基线与 ovg 录制/回放 API——已存在未接入）→ R3-3（文档，依赖 R3-2）。
 - R4 批次：R4-1（绑定惯例核查，S，先行）→ R4-2（冷却环/飘字/安全区）→ R4-3（多点触摸，P2 按需）。
 - R6 批次：R6-1（目标生命周期）→ R6-2（录制接口）→ R6-3（帧顺序文档）→ R6-4（离屏测试）→ R6-5（core-only 隔离）。
-- 跨项：R4-2 冷却环与 R5-0 名牌共用 set_accent/set_track；R3-1 缓存对 R4 飘字/动态控件默认不生效（opt-in 语义）；R6 可替代 R1-3/R5-1 中手写的 FBO + native texture 桥。
+- 跨项：R4-2 冷却环与 R5-0 名牌共用 set_accent/set_track；R3-1 缓存对 R4 飘字/动态控件默认不生效（opt-in 语义）；R5-4 已用 R6 替代公告牌的手写 FBO，R1-3 仍演示屏幕 HUD 的手写合成路径。
 
 ## 11. 维护方式
 

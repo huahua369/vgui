@@ -15,9 +15,8 @@
 //                full-screen image in a composite pass (the "UI as engine
 //                texture" path).
 //
-// All vgpu passes of a frame go through ONE vgpu_render_frame call so they
-// share a single submission (SDL3 does not serialize submissions; separate
-// ones would race on the shared vertex buffers).
+// All vgpu passes of a frame go through ONE vgpu_render_frame call, so shared
+// uploads and dependent passes stay ordered inside the same command buffer.
 //
 // The screen HUD is loaded from an editor design or delivery package; the host
 // supplies safe-area insets, simulation values, action handlers and custom
@@ -189,11 +188,9 @@ struct hud_state
 	bool ui_tex_ready = false;
 
 	// R5-1 world panel: its own tiny UI context rendered into an offscreen
-	// FBO; phase0 samples that texture on a world-space billboard.
+	// target; phase0 samples that texture on a world-space billboard.
 	vgui_context* panel_ui = nullptr;
 	std::unique_ptr<ui::runtime> panel_design;
-	rvg_t* vg_panel = nullptr;
-	vg_fbo_t panel_fbo{};
 };
 
 // ---------------------------------------------------------------------------
@@ -1544,12 +1541,15 @@ int main(int argc, char** argv)
 	auto* cb = new_ctx_cb();
 	rvg_t* vg = cb->new_rvg(cb->ac);
 	rvg_t* vg_composite = cb->new_rvg(cb->ac);
-	// R5-1: the world panel's FBO (cycle_target: rewritten every frame and
-	// sampled by phase0 one submission earlier) and the billboard hookup.
-	st.panel_fbo = vgpu_create_fbo(wg->vgctx, kBillboardWidth, kBillboardHeight, nullptr);
-	st.panel_fbo.cycle_target = true;
-	auto* billboard_texture = st.panel_fbo.ctx ? vgpu_fbo_color_texture(&st.panel_fbo) : nullptr;
-	if (!billboard_texture) std::fputs("billboard: could not create its color target\n", stderr);
+	vgui_render_target_desc panel_desc;
+	vgui_render_target_desc_default(&panel_desc);
+	panel_desc.width = kBillboardWidth;
+	panel_desc.height = kBillboardHeight;
+	auto* panel_target = vgui_render_target_create(st.panel_ui, wg->vgctx, cb, &panel_desc);
+	auto* billboard_texture = vgui_render_target_native_texture(panel_target);
+	if (!billboard_texture)
+		std::fprintf(stderr, "billboard: cannot create render target: %s\n",
+			vgui_render_target_last_error(nullptr));
 	// Player camera: slightly above the arena looking at the centre.  The
 	// nameplate projection uses the same parameters.
 	phase0_camera cam;
@@ -1559,10 +1559,6 @@ int main(int argc, char** argv)
 	cam.fov_deg = st.cam_fov;
 	phase0_renderer_set_camera(st.renderer, &cam);
 	const float billboard_pos[3] = { 0.0f, 3.4f, 0.0f };
-	phase0_renderer_set_billboard(st.renderer, billboard_texture, billboard_pos, 3.2f, 1.6f);
-	st.vg_panel = cb->new_rvg(cb->ac);
-	st.vg_panel->width = kBillboardWidth;
-	st.vg_panel->height = kBillboardHeight;
 
 	vg_fbo_t* fbo = &form->fbo;
 	FpsCounter fps;
@@ -1637,35 +1633,29 @@ int main(int argc, char** argv)
 
 		// The engine composites first: scene into the swapchain inside vgpu's
 		// pending command buffer, then the HUD pass(es) with load-op LOAD.
-		// Every vgpu pass of the frame goes through ONE vgpu_render_frame call
-		// so all passes share one submission and SDL3's automatic barriers
-		// order them (offscreen write -> sampled, blit -> LOAD).  Never split a
-		// frame's passes across submissions: SDL3 does not serialize submits,
-		// and uploads to the shared vertex buffers from a later submission can
-		// clobber the previous one's in-flight geometry.
+		// The blit and dependent HUD passes stay in one vgpu command buffer.
 		fbo->clear = false;
 		blit_scene_to_swapchain(wg->vgctx, fbo, &st);
 
-		// The separate billboard context is drawn into its own FBO.
+		// Record the billboard as the first item in the same vgpu submission.
+		// Phase0 samples the resulting texture on the next frame.
 		st.panel_design->advance_animations(delta);
 		vgui_update(st.panel_ui, delta);
-		cb->clear(st.vg_panel);
-		cb->reset_clip(st.vg_panel, 1);
-		vgui_draw(st.panel_ui, cb, st.vg_panel);
-
-		// All vgpu passes of the frame in one submission: the offscreen world
-		// panel first (phase0 samples its texture next frame), then the HUD
-		// passes (mode A direct / mode B via the offscreen HUD + composite).
 		ovg_draw_data_t items[3] = {};
-		size_t item_count = 0;
-		items[item_count] = get_draw_list(st.vg_panel);
-		if (smoke && (items[item_count].count == 0 || items[item_count].i_count == 0))
+		if (!vgui_render_target_record_context(panel_target, st.panel_ui, &items[0]))
+		{
+			std::fprintf(stderr, "billboard: cannot record render target: %s\n",
+				vgui_render_target_last_error(panel_target));
+			vgpu_render_frame(wg->vgctx, nullptr, 0); // Finish the already-acquired swapchain frame.
+			ok = false;
+			break;
+		}
+		size_t item_count = 1;
+		if (smoke && (items[0].count == 0 || items[0].i_count == 0))
 		{
 			std::fputs("billboard smoke: no recorded geometry\n", stderr);
 			ok = false;
 		}
-		items[item_count].fbo = &st.panel_fbo;
-		++item_count;
 
 		if (st.mode == 0)
 		{
@@ -1693,6 +1683,9 @@ int main(int argc, char** argv)
 			++item_count;
 		}
 		vgpu_render_frame(wg->vgctx, items, item_count);
+		// A new texture has undefined contents until the first write.
+		if (st.frames == 0)
+			phase0_renderer_set_billboard(st.renderer, billboard_texture, billboard_pos, 3.2f, 1.6f);
 
 		++st.frames;
 		if (st.frames % 20 == 0)
@@ -1752,10 +1745,8 @@ int main(int argc, char** argv)
 		vgpu_texture_fini_native(wg->vgctx, &st.ui_tex);
 	if (st.ui_fbo.ctx)
 		vgpu_destroy_fbo(&st.ui_fbo);
-	phase0_renderer_destroy(st.renderer);
-	if (st.panel_fbo.ctx)
-		vgpu_destroy_fbo(&st.panel_fbo);
-	cb->destroy_rvg(st.vg_panel);
+	phase0_renderer_destroy(st.renderer); // Stops borrowing the billboard texture.
+	vgui_render_target_destroy(panel_target);
 	form->viewport->ui = nullptr;
 	destroy_hud(&st);
 	delete_font_family(familys);
