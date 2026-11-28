@@ -92,7 +92,7 @@ out/bin/x64d/vgui_runtime_hud.exe --smoke path/to/arena-delivery
 
 沿用模板中的运行时 ID：`hp`、`shield`、`ult`、`cooldown1` 至 `cooldown6` 是进度条（值域 0–1），`status` 是状态标签。`minimap`、`crosshair` 为留给宿主绘图的面板（纵向布局，保留尺寸）；根节点保持 `absolute`，X/Y 和宽高为 0。技能栏贴底居中、小地图在安全区内、准星居全屏中心，这些规则都来自设计文件的 `anchor_x`、`anchor_y` 和 `anchor_safe_area`，宿主不再逐个控件计算坐标。自定义宿主提供视口尺寸、DPI 和逻辑单位的安全边距（`vgui_context_set_safe_area`），然后调用 `runtime::layout()`；与编辑器预览使用同一套布局规则。
 
-点击技能按钮会把 `hud.skill.1` 至 `hud.skill.6` 交给宿主；对应 Q/W/E/R/T/Y 快捷键，U 触发大招冷却，B 在 0、60、100 逻辑单位的安全边距间切换。宿主只挂载一次并更新实时进度，不写回设计。投影到屏幕的实体名牌仍由宿主创建；世界公告牌使用独立设计，见下文。`ctest -R '^runtime_hud_design$'` 无需打开窗口，检查技能动作、普通宽屏和 21:9、非对称安全区、准星位置、公告牌字段及重排前后的运行态值。
+点击技能按钮会把 `hud.skill.1` 至 `hud.skill.6` 交给宿主；对应 Q/W/E/R/T/Y 快捷键，U 触发大招冷却，B 在 0、60、100 逻辑单位的安全边距间切换。宿主只挂载一次并更新实时进度，不写回设计。实体名牌和世界公告牌分别使用独立设计，见下文。`ctest -R '^runtime_hud_design$'` 无需打开窗口，检查技能动作、HUD 锚点、公告牌字段及名牌实例隔离、投影和输入穿透。
 
 技能冷却、血量和护盾现在由 HUD 的 `bind_value` 指定字段。宿主在输入派发结束后发布数据，例如：
 
@@ -205,9 +205,17 @@ hud.set_data("player.hp_ratio", std::nullopt); // 回到设计进度
 
 ## 8. R5 世界空间 UI（已完成）
 
-- [x] **R5-0 屏幕空间名牌（世界锚点投影）**：宿主每帧用与 3D 相机一致的投影矩阵把世界锚点投到屏幕坐标，`vgui_widget_set_pos` 移动对应控件组，背面/出屏用 `vgui_widget_set_visible` 隐藏。配套新增 `vgui_widget_set_accent / set_track`（每控件条形图配色，0=继承主题）。参考实现：`sample/vgui_runtime_hud.cpp`（12 个 Unit 名牌 + 血条/蓝条跟随方块公转，投影参数与 phase0 相机一致：RH_ZO + Y 翻转）。
+- [x] **R5-0 屏幕空间名牌（世界锚点投影）**：宿主每帧用与 3D 相机一致的投影矩阵把世界锚点投到屏幕坐标，移动对应的名牌实例并在背面或整个名牌出屏时隐藏。参考实现：`sample/vgui_runtime_hud.cpp`（12 个名牌跟随方块公转，投影参数与 phase0 相机一致：RH_ZO + Y 翻转）。
 - [x] **R5-1 UI→3D 面板**：离屏 UI 纹理贴到世界空间公告牌。phase0 新增 `phase0_renderer_set_billboard(renderer, texture, pos, w, h)`——复用场景片元着色器（p0_vertex 本就带 uv + scene_tex 采样）与 grid 混合管线（alpha 混合、深度测试开/写入关），CPU 侧按相机基（view 矩阵行向量）重建四边形顶点，每帧上传。宿主侧：独立小 UI 上下文渲进专用 FBO（`cycle_target=true`，phase0 采样上一帧内容，一帧延迟无碍）；与主 HUD/模式 B 合并进**一次 `vgpu_render_frame` 多 item 提交**（面板 item 在前）。注意：离屏 rvg 的 `width/height` 必须手动设置（与 FBO 尺寸一致），否则正交映射错位、文字落到视口外。参考实现：`sample/vgui_runtime_hud.cpp`（"ARENA STATUS" 聚合血条/蓝条公告牌）。
-- [x] **R5-2 世界拾取与选中**：核心新增 `vgui_widget_set_input_enabled(w, 0)`——控件及子树整体跳过命中测试（保留正常视觉，区别于 set_enabled(0) 的禁用态），世界悬浮指示器靠它放行点击。宿主侧：根面板 `vgui_widget_on_event` 收未命中的 CLICK，反投影成射线（inverse VP，near/far 两点）对实体包围球求交（glm::intersectRaySphere），最近者 `select_unit` 联动名牌高亮（border + 名字色）；右键清除选中。自测内嵌 smoke（注入点击→断言选中→右键→断言取消）。参考实现：`sample/vgui_runtime_hud.cpp`。
+- [x] **R5-2 世界拾取与选中**：名牌层跳过命中测试，保留正常视觉。宿主根面板收到未命中 HUD 控件的点击后反投影成射线，对实体包围球求交并选中最近命中者；右键清除选中。视觉高亮由名牌模板的显隐绑定控制。原生烟测覆盖拾取和清除。
+
+### 可复用的实体头顶名牌
+
+在编辑器中打开 [game-nameplate.vgui.json](../sample/res/game-nameplate.vgui.json) 编辑单个名牌。在 **运行 → 模拟数据…** 可分别预览 `entity.name`（标签文本）、`entity.hp_ratio`、`entity.mana_ratio`（0–1 进度）和 `entity.selected`（布尔显隐）。`entity.selected` 绑定到子面板或装饰渐变，不绑定整个名牌；默认模板用绝对定位描边，切换选中时不改变排版。
+
+`vgui_runtime_hud --nameplate PATH` 可替换这份模板，支持设计 JSON、目录包和单文件包；不影响屏幕 HUD 或 `--billboard`。模板根须有明确的正宽高、原点 `(0,0)`、默认锚点、无外边距且最小/最大尺寸不改变声明宽高；支持面板、标签、进度条、图片、装饰渐变和分隔线，不支持交互控件和模态。可改节点 ID、样式和排列，但须保留上述四种绑定；其他绑定使用设计默认值。
+
+示例启动时将 12 份实例展开到一个被动绘制层，共享图片与字体资源，逐实体发布数据，不写回模板，不新增设计或交付格式。宿主按模板宽高居中放在投影锚点上方 4 个逻辑单位：部分出屏仍显示，完全出屏或处于相机背面才隐藏，重新进入时复用原实例。图层顺序是 **3D 场景 → 名牌 → 屏幕 HUD → 原生弹层**；自定义 HUD 应保留足够的透明区域。只有 HUD 管理输入、焦点与弹层，两种 HUD 合成方式沿用原有提交路径。
 
 ### 可编辑的世界公告牌
 

@@ -129,6 +129,8 @@ cmake --build <build-dir> --target vgui_ui_designer
 
 游戏示例的 3D 世界公告牌可单独编辑：[game-billboard.vgui.json](../sample/res/game-billboard.vgui.json)。它按 256×128 设计，可用模拟数据预览平均血量和法力，也能导出后通过 `vgui_runtime_hud --billboard PATH` 替换。世界位置、投影和拾取不写入设计稿，见 [运行时路线图](runtime_roadmap.md#可编辑的世界公告牌)。
 
+实体头顶名牌也可单独编辑：[game-nameplate.vgui.json](../sample/res/game-nameplate.vgui.json)。默认模板为 76×26，用 **视口…** 设为模板大小和 1× DPI 可按实际比例预览；在 **运行 → 模拟数据…** 可改姓名、血量、法力和选中状态。用 `vgui_runtime_hud --nameplate PATH` 替换模板，场景内每个实体各用一份实例。见 [模板字段约定](runtime_roadmap.md#可复用的实体头顶名牌)。
+
 ### 游戏数据：单向绑定与模拟预览
 
 在属性检查器的 **游戏数据** 分组填写字段键，例如给血条的 **进度字段** 填 `player.hp_ratio`。标签和按钮可绑定 **文本字段**，进度条可绑定 **进度字段**；**显隐字段** 和 **启用字段** 接收布尔值。留空即取消绑定。多个控件可以共享一个字段，但目标类型必须一致。渐变没有启用字段；原生选项卡或 Dock 的直属页由其容器管理显隐，页上的显隐绑定保留但不生效。

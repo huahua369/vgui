@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -59,6 +60,11 @@ static constexpr int kInitialHeight = 800;
 static constexpr int kEntityCount = 12;
 static constexpr int kBillboardWidth = 256, kBillboardHeight = 128;
 static constexpr char kArenaHealth[] = "arena.hp_ratio", kArenaMana[] = "arena.mana_ratio";
+enum plate_field { plate_name, plate_health, plate_mana, plate_selected };
+static constexpr std::array<std::string_view, 4> kPlateFields{
+	"entity.name", "entity.hp_ratio", "entity.mana_ratio", "entity.selected"};
+static constexpr std::array<std::string_view, 4> kPlateBindings{
+	"bind_text", "bind_value", "bind_value", "bind_visible"};
 static constexpr std::array kSkillActions = {
 	"hud.skill.1", "hud.skill.2", "hud.skill.3", "hud.skill.4", "hud.skill.5", "hud.skill.6"
 };
@@ -142,10 +148,14 @@ struct hud_state
 
 	// World-anchored nameplates: name + health bar + mana bar per entity,
 	// projected from world space onto the screen every frame.
-	vgui_widget* plates[kEntityCount] = {};
-	vgui_widget* plate_name[kEntityCount] = {};
-	vgui_widget* plate_hp[kEntityCount] = {};
-	vgui_widget* plate_mp[kEntityCount] = {};
+	std::unique_ptr<ui::runtime> plate_design;
+	struct nameplate
+	{
+		vgui_widget* anchor = nullptr;
+		std::array<std::string, kPlateFields.size()> fields;
+	};
+	std::array<nameplate, kEntityCount> plates;
+	float plate_width = 0, plate_height = 0;
 	float ent_hp[kEntityCount] = {};
 	float ent_mp[kEntityCount] = {};
 	int selected = -1;
@@ -343,6 +353,7 @@ static bool layout_hud(hud_state* st, int width, int height)
 		vgui_context_set_safe_area(st->ui, left, top, right, bottom);
 	}
 	if (!st->design->layout({width, height, 1.0f})) return false;
+	if (!st->plate_design->layout({width, height, 1.0f})) return false;
 	st->pending_safe_area.reset();
 	st->last_w = width;
 	st->last_h = height;
@@ -371,7 +382,7 @@ static font_familys_t* load_hud_font(std::string_view key, const fs::path& path,
 	return st->design_fonts.emplace_back(std::move(family)).get();
 }
 
-static bool mount_design(hud_state* st, ui::runtime& design, const hud_input& input,
+static bool mount_design(hud_state* st, ui::runtime& design, const ui::document& document, const hud_input& input,
 	font_cache_cx* cache, const char* surface, ui::runtime_bindings::action_handler on_action = nullptr)
 {
 	ui::runtime_bindings bindings;
@@ -395,7 +406,7 @@ static bool mount_design(hud_state* st, ui::runtime& design, const hud_input& in
 	{
 		hud_mount_assets assets{input, cache, surface, {}, 0};
 		st->loading = &assets;
-		mounted = design.mount(input.content.design, 1, bindings, &error);
+		mounted = design.mount(document, 1, bindings, &error);
 		st->loading = nullptr;
 	} // Drop loader refs; the mounted widgets retain assigned textures.
 	if (!mounted)
@@ -408,13 +419,136 @@ static bool mount_design(hud_state* st, ui::runtime& design, const hud_input& in
 	return true;
 }
 
-static bool build_hud(hud_state* st, const hud_input& input, font_cache_cx* cache, font_familys_t* family)
+static bool build_nameplates(hud_state* st, const hud_input& input, font_cache_cx* cache)
+{
+	const auto& source = input.content.design;
+	const auto& root = source.nodes.at(source.root);
+	const auto prop = [&](std::string_view key) -> const ui::value& {
+		const auto it = root.props.find(key);
+		return it != root.props.end() ? it->second : ui::find_property(root.type, key)->default_value;
+	};
+	const auto number = [&](std::string_view key) { return std::get<double>(prop(key)); };
+	const auto width = number("width"), height = number("height");
+	if (width <= 0 || height <= 0 || number("x") != 0 || number("y") != 0 ||
+		number("margin_left") != 0 || number("margin_top") != 0 ||
+		number("margin_right") != 0 || number("margin_bottom") != 0 ||
+		number("min_width") > width || number("min_height") > height ||
+		(number("max_width") > 0 && number("max_width") < width) ||
+		(number("max_height") > 0 && number("max_height") < height) ||
+		std::get<std::string>(prop("anchor_x")) != "start" ||
+		std::get<std::string>(prop("anchor_y")) != "start" ||
+		std::get<bool>(prop("anchor_safe_area")))
+	{
+		std::fputs("nameplate: root needs positive width and height at (0,0), default anchors, no margins or size overrides\n", stderr);
+		return false;
+	}
+	if (source.nodes.size() > (ui::max_nodes - 1) / kEntityCount - 1)
+	{
+		std::fputs("nameplate: template exceeds the node limit after instancing\n", stderr);
+		return false;
+	}
+
+	constexpr std::array<std::string_view, 6> supported{"panel", "label", "progress", "image", "gradient", "separator"};
+	std::array<bool, kPlateFields.size()> bound{};
+	std::map<std::string, std::string, std::less<>> node_ids;
+	for (const auto& [id, item] : source.nodes)
+	{
+		if (ui::is_modal_panel(item) || std::ranges::find(supported, item.type) == supported.end())
+		{
+			std::fprintf(stderr, "nameplate: '%s' must use a non-interactive display control\n", id.c_str());
+			return false;
+		}
+		for (const auto& binding : ui::data_bindings())
+		{
+			const auto it = item.props.find(binding.key);
+			if (it == item.props.end()) continue;
+			const auto field = std::ranges::find(kPlateFields, std::get<std::string>(it->second));
+			if (field == kPlateFields.end()) continue;
+			const auto slot = static_cast<std::size_t>(field - kPlateFields.begin());
+			if (binding.key != kPlateBindings[slot] || (slot == plate_selected &&
+				(id == source.root || (item.type != "panel" && item.type != "gradient"))))
+			{
+				std::fprintf(stderr, "nameplate: invalid binding target for '%s' on '%s'\n", field->data(), id.c_str());
+				return false;
+			}
+			bound[slot] = true;
+		}
+		node_ids.emplace(id, std::to_string(node_ids.size()));
+	}
+	for (std::size_t k = 0; k < bound.size(); ++k)
+		if (!bound[k])
+		{
+			std::fprintf(stderr, "nameplate: missing %s for '%s'\n", kPlateBindings[k].data(), kPlateFields[k].data());
+			return false;
+		}
+
+	const ui::node layer{"panel", "", {
+		{"layout", std::string("absolute")}, {"background", std::string("#00000000")},
+		{"border_width", 0.0}, {"input_enabled", false}}, {}};
+	ui::document expanded{"nameplates", {}, source.resources};
+	auto& overlay = expanded.nodes.emplace(expanded.root, layer).first->second;
+	for (std::size_t i = 0; i < st->plates.size(); ++i)
+	{
+		auto& instance = st->plates[i];
+		const auto anchor_id = "plate." + std::to_string(i);
+		const auto prefix = anchor_id + ".";
+		for (std::size_t k = 0; k < kPlateFields.size(); ++k)
+			instance.fields[k] = prefix + std::string(kPlateFields[k]);
+
+		overlay.children.push_back(anchor_id);
+		auto& anchor = expanded.nodes.emplace(anchor_id, layer).first->second;
+		anchor.props["width"] = width;
+		anchor.props["height"] = height;
+		anchor.props["visible"] = false; // No projected position before the first simulation tick.
+		anchor.children.push_back(prefix + node_ids.at(source.root));
+
+		for (const auto& [id, prototype] : source.nodes)
+		{
+			auto item = prototype;
+			for (auto& child : item.children) child = prefix + node_ids.at(child);
+			std::erase_if(item.props, [](const auto& p) { return p.first.starts_with("nav_"); });
+			for (const auto& binding : ui::data_bindings())
+			{
+				const auto it = item.props.find(binding.key);
+				if (it == item.props.end()) continue;
+				const auto field = std::ranges::find(kPlateFields, std::get<std::string>(it->second));
+				if (field == kPlateFields.end()) item.props.erase(it); // Leave the authored fallback.
+				else it->second = instance.fields[static_cast<std::size_t>(field - kPlateFields.begin())];
+			}
+			if (id == source.root) item.props.try_emplace("background", std::string("#00000000"));
+			// Pointer input is blocked by the overlay; Tab checks each descendant separately.
+			item.props["focusable"] = std::string("no");
+			expanded.nodes.emplace(prefix + node_ids.at(id), std::move(item));
+		}
+	}
+
+	st->plate_design = std::make_unique<ui::runtime>(st->ui);
+	if (!mount_design(st, *st->plate_design, expanded, input, cache, "nameplate")) return false;
+	st->plate_width = static_cast<float>(width);
+	st->plate_height = static_cast<float>(height);
+	for (std::size_t i = 0; i < st->plates.size(); ++i)
+	{
+		auto& instance = st->plates[i];
+		instance.anchor = st->plate_design->widget(overlay.children[i]);
+		char name[24];
+		std::snprintf(name, sizeof(name), "Unit %02d", static_cast<int>(i + 1));
+		if (!st->plate_design->set_data(instance.fields[plate_name], ui::value{std::string(name)}) ||
+			!st->plate_design->set_data(instance.fields[plate_selected], ui::value{false}))
+			return false;
+	}
+	return true;
+}
+
+static bool build_hud(hud_state* st, const hud_input& input, const hud_input& nameplate,
+	font_cache_cx* cache, font_familys_t* family)
 {
 	st->ui = vgui_create(family, 16.0f);
 	if (!st->ui) return false;
+	// Nameplates draw below the HUD and its overlays; they never compete for input.
+	if (!build_nameplates(st, nameplate, cache)) return false;
 	st->design = std::make_unique<ui::runtime>(st->ui);
 	const auto& document = input.content.design;
-	if (!mount_design(st, *st->design, input, cache, "hud",
+	if (!mount_design(st, *st->design, document, input, cache, "hud",
 		[](std::string_view, std::string_view action, void* user) noexcept {
 			auto* state = static_cast<hud_state*>(user);
 			for (std::size_t i = 0; i < kSkillActions.size(); ++i)
@@ -481,46 +615,6 @@ static bool build_hud(hud_state* st, const hud_input& input, font_cache_cx* cach
 	add_canvas(minimap, draw_minimap);
 	add_canvas(crosshair, draw_crosshair);
 
-	// World-anchored nameplates: name + health bar + mana bar, one group per
-	// entity, repositioned every frame from the projected world position.
-	char plate_name[24] = {};
-	for (int i = 0; i < kEntityCount; ++i)
-	{
-		std::snprintf(plate_name, sizeof(plate_name), "Unit %02d", i + 1);
-		vgui_widget* plate = vgui_widget_add(root, VGUI_PANEL, nullptr);
-		vgui_widget_set_size(plate, 76.0f, 26.0f);
-		vgui_widget_set_layout(plate, VGUI_LAYOUT_COLUMN);
-		vgui_widget_set_gap(plate, 1.0f);
-		vgui_widget_set_padding(plate, 1, 1, 1, 1);
-		vgui_widget_set_background(plate, 0x70101418);
-		// Indicators, not interactive UI: clicks over a nameplate fall
-		// through to the root's world-picking handler (R5-2).
-		vgui_widget_set_input_enabled(plate, 0);
-
-		vgui_widget* name = vgui_widget_add(plate, VGUI_LABEL, plate_name);
-		st->plate_name[i] = name;
-		vgui_widget_set_font_size(name, 10.0f);
-		vgui_widget_set_text_align(name, 0.5f, 0.5f);
-
-		// Health (red) / mana (blue) bars; the 5px bars carry no percentage
-		// label (a single space replaces the auto-generated "NN%").
-		st->plate_hp[i] = vgui_widget_add(plate, VGUI_PROGRESS, nullptr);
-		vgui_widget_set_size(st->plate_hp[i], 0.0f, 5.0f);
-		vgui_widget_set_grow(st->plate_hp[i], 1.0f);
-		vgui_widget_set_accent(st->plate_hp[i], 0xFFE04040);
-		vgui_widget_set_track(st->plate_hp[i], 0xFF402024);
-		vgui_widget_set_text(st->plate_hp[i], " ");
-
-		st->plate_mp[i] = vgui_widget_add(plate, VGUI_PROGRESS, nullptr);
-		vgui_widget_set_size(st->plate_mp[i], 0.0f, 5.0f);
-		vgui_widget_set_grow(st->plate_mp[i], 1.0f);
-		vgui_widget_set_accent(st->plate_mp[i], 0xFF4070E0);
-		vgui_widget_set_track(st->plate_mp[i], 0xFF202840);
-		vgui_widget_set_text(st->plate_mp[i], " ");
-
-		st->plates[i] = plate;
-	}
-
 	// R5-2 world picking: clicks that miss every widget land on the root
 	// panel; the handler unprojects them into the scene and selects the
 	// entity under the cursor.  Right click clears the selection.
@@ -539,7 +633,7 @@ static bool build_billboard(hud_state* st, const hud_input& input, font_cache_cx
 	st->panel_ui = vgui_create(family, 16.0f);
 	if (!st->panel_ui) return false;
 	st->panel_design = std::make_unique<ui::runtime>(st->panel_ui);
-	if (!mount_design(st, *st->panel_design, input, cache, "billboard")) return false;
+	if (!mount_design(st, *st->panel_design, input.content.design, input, cache, "billboard")) return false;
 	for (const auto* key : {kArenaHealth, kArenaMana})
 	{
 		const auto field = st->panel_design->inspect_data(key);
@@ -568,6 +662,7 @@ static bool publish_billboard(hud_state* st)
 static void destroy_hud(hud_state* st)
 {
 	st->design.reset(); // Mounted widgets borrow the context and the fonts.
+	st->plate_design.reset();
 	st->panel_design.reset();
 	vgui_destroy(st->ui);
 	vgui_destroy(st->panel_ui);
@@ -588,8 +683,8 @@ static glm::mat4 build_view_projection(const hud_state* st, int cw, int ch)
 	return proj * view;
 }
 
-// Projects an entity's world anchor (above the cube) into screen coordinates;
-// returns false when the anchor is behind the camera or far offscreen.
+// Projects an entity's world anchor (above the cube) into screen coordinates.
+// The caller checks the projected bounds against the viewport.
 static bool project_entity(const hud_state* st, int index, int cw, int ch,
 	float* out_x, float* out_y)
 {
@@ -599,25 +694,32 @@ static bool project_entity(const hud_state* st, int index, int cw, int ch,
 		return false;
 	const float ndc_x = clip.x / clip.w;
 	const float ndc_y = clip.y / clip.w;
-	if (ndc_x < -1.3f || ndc_x > 1.3f || ndc_y < -1.3f || ndc_y > 1.3f)
-		return false;
 	*out_x = (ndc_x * 0.5f + 0.5f) * (float)cw;
 	*out_y = (ndc_y * 0.5f + 0.5f) * (float)ch;
-	return true;
+	return std::isfinite(*out_x) && std::isfinite(*out_y);
 }
 
-static void update_nameplates(hud_state* st, int cw, int ch)
+static bool update_nameplates(hud_state* st, int cw, int ch)
 {
+	auto& design = *st->plate_design;
 	for (int i = 0; i < kEntityCount; ++i)
 	{
+		const auto& instance = st->plates[i];
 		float sx = 0.0f, sy = 0.0f;
-		const bool visible = project_entity(st, i, cw, ch, &sx, &sy);
-		vgui_widget_set_visible(st->plates[i], visible ? 1 : 0);
+		const bool projected = project_entity(st, i, cw, ch, &sx, &sy);
+		// Keep the authored plate centered above the projected world point.
+		const float x = sx - st->plate_width * 0.5f, y = sy - st->plate_height - 4.0f;
+		const bool visible = projected && x < cw && y < ch &&
+			x + st->plate_width > 0 && y + st->plate_height > 0;
+		vgui_widget_set_visible(instance.anchor, visible);
 		if (visible)
-			vgui_widget_set_pos(st->plates[i], sx - 38.0f, sy - 30.0f);
-		vgui_widget_set_value(st->plate_hp[i], st->ent_hp[i]);
-		vgui_widget_set_value(st->plate_mp[i], st->ent_mp[i]);
+			vgui_widget_set_pos(instance.anchor, x, y);
+		if (!design.set_data(instance.fields[plate_health], ui::value{static_cast<double>(st->ent_hp[i])}) ||
+			!design.set_data(instance.fields[plate_mana], ui::value{static_cast<double>(st->ent_mp[i])}) ||
+			!design.set_data(instance.fields[plate_selected], ui::value{i == st->selected}))
+			return false;
 	}
+	return true;
 }
 
 // R5-2 world picking: unproject the screen point into a camera ray and
@@ -660,17 +762,8 @@ static int pick_unit(const hud_state* st, float mx, float my)
 
 static void select_unit(hud_state* st, int index)
 {
-	if (st->selected >= 0 && st->selected < kEntityCount)
-	{
-		vgui_widget_set_border(st->plates[st->selected], 0, 0.0f);
-		vgui_widget_set_text_color(st->plate_name[st->selected], 0);
-	}
+	// Publish the selection to the template after input dispatch, with the other data.
 	st->selected = index;
-	if (index >= 0)
-	{
-		vgui_widget_set_border(st->plates[index], 0xFF40A0FF, 1.5f);
-		vgui_widget_set_text_color(st->plate_name[index], 0xFFFFFFFF);
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -789,10 +882,10 @@ static void draw_status(hud_state* st, FpsCounter* fps, float upms, float drawms
 	vgui_widget_set_text(st->status, text);
 }
 
-static int check_hud(const hud_input& input, const hud_input& billboard)
+static int check_hud(const hud_input& input, const hud_input& billboard, const hud_input& nameplate)
 {
 	hud_state st;
-	if (!build_hud(&st, input, nullptr, nullptr) || !build_billboard(&st, billboard, nullptr, nullptr))
+	if (!build_hud(&st, input, nameplate, nullptr, nullptr) || !build_billboard(&st, billboard, nullptr, nullptr))
 	{
 		destroy_hud(&st);
 		return 1;
@@ -993,15 +1086,123 @@ static int check_hud(const hud_input& input, const hud_input& billboard)
 				"clearing billboard mana must restore the authored display");
 	for (const auto& [id, handle] : meters)
 		check(handle && panel.widget(id) == handle, "publishing and layout must not remount billboard meters");
+
+	auto& plates = *st.plate_design;
+	const auto field = [&](int entity, plate_field key) {
+		return plates.inspect_data(st.plates[entity].fields[key]);
+	};
+	const auto published = [&](int entity, plate_field key, const ui::value& expected) {
+		const auto data = field(entity, key);
+		return data && data->published == expected;
+	};
+	const auto check_meter = [&](int entity, plate_field key, double expected) {
+		const auto data = field(entity, key);
+		check(data && data->published == ui::value{expected} && !data->targets.empty(),
+			"nameplate meters must use independent per-entity fields");
+		// The default meters are unquantized ratios. A custom template can
+		// choose another range or a step, so only compare like for like.
+		const auto& nodes = nameplate.content.design.nodes;
+		const auto unquantized_ratio = std::ranges::all_of(nodes, [&](const auto& pair) {
+			const auto& props = pair.second.props;
+			const auto binding = props.find("bind_value");
+			if (binding == props.end() || std::get<std::string>(binding->second) != kPlateFields[key]) return true;
+			const auto is_default = [&](const char* prop, double fallback) {
+				const auto it = props.find(prop);
+				return it == props.end() || std::get<double>(it->second) == fallback;
+			};
+			return is_default("min_value", 0) && is_default("max_value", 1) && is_default("step", 0);
+		});
+		if (data && unquantized_ratio)
+			check(std::ranges::all_of(data->targets, [&](const auto& t) {
+				return near(static_cast<float>(std::get<double>(t.effective)), static_cast<float>(expected));
+			}), "the nameplate's visible progress values must follow its entity");
+	};
+	const auto check_selection = [&](int selected) {
+		for (int i = 0; i < kEntityCount; ++i)
+		{
+			const auto data = field(i, plate_selected);
+			const ui::value expected{i == selected};
+			check(data && data->published == expected && !data->targets.empty() &&
+				std::ranges::all_of(data->targets, [&](const auto& t) { return t.effective == expected; }),
+				"only the selected entity's own nameplate marker may be visible");
+		}
+	};
+	st.ent_x[0] = -2.0f;
+	st.ent_x[1] = 2.0f;
+	st.ent_hp[0] = 0.25f; st.ent_hp[1] = 0.75f;
+	st.ent_mp[0] = 0.875f; st.ent_mp[1] = 0.125f;
+	const auto update_plates = [&] {
+		check(update_nameplates(&st, st.last_w, st.last_h), "could not publish entity nameplate values");
+		plates.advance_animations(5.0);
+		vgui_layout(st.ui);
+	};
+	const auto check_projection = [&](int entity) {
+		float x = 0, y = 0;
+		const auto bounds = rect(st.plates[entity].anchor);
+		check(project_entity(&st, entity, st.last_w, st.last_h, &x, &y) &&
+			vgui_widget_get_visible(st.plates[entity].anchor) && near(bounds.width, st.plate_width) &&
+			near(bounds.height, st.plate_height) && near(bounds.x + bounds.width / 2, x) &&
+			near(bounds.y + bounds.height + 4, y), "nameplate must stay centered above its own projected anchor");
+	};
+	update_plates();
+	for (int i = 0; i < 2; ++i)
+	{
+		check_projection(i);
+		const auto name = field(i, plate_name);
+		const ui::value expected{std::string(i == 0 ? "Unit 01" : "Unit 02")};
+		check(name && name->published == expected && !name->targets.empty() &&
+			std::ranges::all_of(name->targets, [&](const auto& t) {
+				return t.effective == expected && !vgui_widget_get_focusable(plates.widget(t.node));
+			}), "each nameplate must show only its own name and not take focus");
+		check_meter(i, plate_health, st.ent_hp[i]);
+		check_meter(i, plate_mana, st.ent_mp[i]);
+	}
+	auto* first = st.plates[0].anchor;
+	auto* second = st.plates[1].anchor;
+	const std::string first_id = vgui_widget_get_id(first), second_id = vgui_widget_get_id(second);
+	check(first != second && rect(first).x < rect(second).x, "entities must use separate nameplate instances");
+	check_selection(-1);
+	for (const int picked : {0, 1, -1})
+	{
+		select_unit(&st, picked);
+		update_plates();
+		check_selection(picked);
+	}
+	const auto point = rect(first);
+	auto* page = st.design->widget(input.content.design.root);
+	auto* context_root = vgui_root(st.ui);
+	// Bypass the full-window HUD page so it cannot mask a hit on the nameplate layer.
+	vgui_widget_set_input_enabled(page, 0);
+	check(vgui_hit_test(st.ui, point.x + point.width / 2, point.y + point.height / 2) == context_root,
+		"pointer input inside a nameplate must reach the world");
+	vgui_widget_set_input_enabled(page, 1);
+	st.ent_x[0] = -1000;
+	st.ent_z[1] = 100;
+	st.ent_hp[0] = 0.5f;
+	update_plates();
+	check(!vgui_widget_get_visible(first) && !vgui_widget_get_visible(second),
+		"hide nameplates outside the screen or behind the camera");
+	check(published(0, plate_health, ui::value{0.5}) && published(1, plate_health, ui::value{0.75}),
+		"changing a hidden entity must not change another nameplate");
+	st.ent_x[0] = -2;
+	st.ent_z[1] = 0;
+	check(layout_hud(&st, kInitialWidth, kInitialHeight), "could not resize the shared nameplate viewport");
+	update_plates();
+	check_projection(0);
+	check_projection(1);
+	check_meter(0, plate_health, 0.5);
+	check_meter(1, plate_health, 0.75);
+	check(plates.widget(first_id) == first && plates.widget(second_id) == second,
+		"nameplates must retain their widget instances across hiding and resize");
 	destroy_hud(&st);
-	if (ok) std::puts("hud design check: ok (screen HUD and world billboard, no remount)");
+	if (ok) std::puts("hud design check: ok (screen HUD, world billboard and independent nameplates, no remount)");
 	return ok ? 0 : 1;
 }
 
 int main(int argc, char** argv)
 {
 	bool smoke = false, check = false;
-	fs::path source, billboard_source;
+	fs::path source, billboard_source, nameplate_source;
 	for (int i = 1; i < argc; ++i)
 	{
 		const std::string_view arg = argv[i];
@@ -1009,18 +1210,19 @@ int main(int argc, char** argv)
 		else if (arg == "--check-design") check = true;
 		else if (arg == "--help")
 		{
-			std::puts("Usage: vgui_runtime_hud [--smoke | --check-design] [--billboard PATH] [HUD_PATH]\n"
+			std::puts("Usage: vgui_runtime_hud [--smoke | --check-design] [--billboard PATH] [--nameplate PATH] [HUD_PATH]\n"
 				"Each path can be a design JSON, a single-file package or a delivery directory.");
 			return 0;
 		}
-		else if (arg == "--billboard")
+		else if (arg == "--billboard" || arg == "--nameplate")
 		{
-			if (!billboard_source.empty() || i + 1 == argc || !*argv[i + 1] || argv[i + 1][0] == '-')
+			auto& destination = arg == "--billboard" ? billboard_source : nameplate_source;
+			if (!destination.empty() || i + 1 == argc || !*argv[i + 1] || argv[i + 1][0] == '-')
 			{
-				std::fputs("hud: --billboard needs exactly one path (see --help)\n", stderr);
+				std::fprintf(stderr, "hud: %s needs exactly one path (see --help)\n", argv[i]);
 				return 2;
 			}
-			billboard_source = fs::u8path(argv[++i]);
+			destination = fs::u8path(argv[++i]);
 		}
 		else if (!arg.starts_with('-') && source.empty()) source = fs::u8path(arg);
 		else
@@ -1031,7 +1233,8 @@ int main(int argc, char** argv)
 	}
 	if (source.empty()) source = fs::u8path(VGUI_SOURCE_DIR) / "sample/res/game-hud.vgui.json";
 	if (billboard_source.empty()) billboard_source = fs::u8path(VGUI_SOURCE_DIR) / "sample/res/game-billboard.vgui.json";
-	hud_input input, billboard;
+	if (nameplate_source.empty()) nameplate_source = fs::u8path(VGUI_SOURCE_DIR) / "sample/res/game-nameplate.vgui.json";
+	hud_input input, billboard, nameplate;
 	ui::diagnostic error;
 	if (!read_design(source, input, error))
 	{
@@ -1043,7 +1246,12 @@ int main(int argc, char** argv)
 		std::fprintf(stderr, "billboard: cannot load design (%s): %s\n", error.path.c_str(), error.message.c_str());
 		return 1;
 	}
-	if (check) return check_hud(input, billboard);
+	if (!read_design(nameplate_source, nameplate, error))
+	{
+		std::fprintf(stderr, "nameplate: cannot load design (%s): %s\n", error.path.c_str(), error.message.c_str());
+		return 1;
+	}
+	if (check) return check_hud(input, billboard, nameplate);
 
 	auto* wg = new app_mgr();
 	// Runtime apps bundle their fonts (sample/res/fonts, see
@@ -1067,7 +1275,7 @@ int main(int argc, char** argv)
 		delete_font_family(familys);
 		delete wg;
 	};
-	if (!build_hud(&st, input, wg->font_ctx, familys) ||
+	if (!build_hud(&st, input, nameplate, wg->font_ctx, familys) ||
 		!build_billboard(&st, billboard, wg->font_ctx, familys))
 	{
 		destroy_host();
@@ -1167,15 +1375,15 @@ int main(int argc, char** argv)
 		st.design->service_modals();
 		apply_hud_actions(&st);
 		simulate(&st, delta);
-		update_nameplates(&st, cw, ch);
-		if (!publish_billboard(&st))
+		if (!update_nameplates(&st, cw, ch) || !publish_billboard(&st))
 		{
-			std::fputs("billboard: could not publish arena data\n", stderr);
+			std::fputs("hud: could not publish world UI data\n", stderr);
 			ok = false;
 			break;
 		}
 		rtc.begin();
 		st.design->advance_animations(delta);
+		st.plate_design->advance_animations(delta);
 		vgui_update(st.ui, delta);
 		upms = (float)rtc.end();
 
@@ -1267,7 +1475,8 @@ int main(int argc, char** argv)
 				float px = 0.0f, py = 0.0f;
 				int target = -1;
 				for (int i = 0; i < kEntityCount && target < 0; ++i)
-					if (project_entity(&st, i, st.last_w, st.last_h, &px, &py))
+					if (project_entity(&st, i, st.last_w, st.last_h, &px, &py) &&
+						px >= 0 && px < st.last_w && py >= 0 && py < st.last_h)
 						target = i;
 				if (target >= 0)
 				{

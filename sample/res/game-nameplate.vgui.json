@@ -1,0 +1,27 @@
+{
+  "format": "vgui-ui-design",
+  "version": 1,
+  "root": "nameplate",
+  "nodes": {
+    "nameplate": {
+      "type": "panel",
+      "name": "Entity Nameplate",
+      "props": {"width": 76, "height": 26, "layout": "absolute",
+        "background": "#101418B0", "border_width": 0, "rounding": 2, "input_enabled": false},
+      "children": ["name", "health", "mana", "selection"]
+    },
+    "name": {"type": "label", "props": {"x": 2, "y": 1, "anchor_x": "stretch", "anchor_right": 2,
+      "height": 12, "text": "Unit 01", "font_size": 10, "text_align_x": "center",
+      "text_color": "#EAF5FF", "bind_text": "entity.name"}},
+    "health": {"type": "progress", "props": {"x": 2, "y": 14, "anchor_x": "stretch", "anchor_right": 2,
+      "height": 4, "show_text": false, "value": 0.65, "bind_value": "entity.hp_ratio",
+      "accent_color": "#E04040", "track_color": "#402024"}},
+    "mana": {"type": "progress", "props": {"x": 2, "y": 20, "anchor_x": "stretch", "anchor_right": 2,
+      "height": 4, "show_text": false, "value": 0.4, "bind_value": "entity.mana_ratio",
+      "accent_color": "#4070E0", "track_color": "#202840"}},
+    "selection": {"type": "panel", "name": "Selection Outline", "props": {
+      "anchor_x": "stretch", "anchor_y": "stretch", "background": "#00000000",
+      "border_color": "#40A0FF", "border_width": 1.5, "rounding": 2,
+      "visible": false, "bind_visible": "entity.selected"}}
+  }
+}
