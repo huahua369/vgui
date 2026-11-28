@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -59,6 +60,8 @@ namespace fs = std::filesystem;
 static constexpr int kInitialWidth = 1280;
 static constexpr int kInitialHeight = 800;
 static constexpr int kEntityCount = 12;
+static constexpr float kEntityCenterY = 0.5f, kEntityHalfExtent = 0.8f, kNameplateAnchorY = 1.35f;
+static constexpr float kHudNearPlane = 0.1f; // Same projection as phase0.
 static constexpr int kBillboardWidth = 256, kBillboardHeight = 128;
 static constexpr char kArenaHealth[] = "arena.hp_ratio", kArenaMana[] = "arena.mana_ratio";
 enum plate_field { plate_name, plate_health, plate_mana, plate_selected };
@@ -675,7 +678,7 @@ static void destroy_hud(hud_state* st)
 static glm::mat4 build_view_projection(const hud_state* st, int cw, int ch)
 {
 	glm::mat4 proj = glm::perspectiveRH_ZO(glm::radians(st->cam_fov),
-		ch > 0 ? (float)cw / (float)ch : 1.0f, 0.1f, 100.0f)
+		ch > 0 ? (float)cw / (float)ch : 1.0f, kHudNearPlane, 100.0f)
 		* glm::scale(glm::mat4(1.0f), glm::vec3(1.0f, -1.0f, 1.0f));
 	glm::mat4 view = glm::lookAt(
 		glm::vec3(st->cam_eye[0], st->cam_eye[1], st->cam_eye[2]),
@@ -684,13 +687,28 @@ static glm::mat4 build_view_projection(const hud_state* st, int cw, int ch)
 	return proj * view;
 }
 
+static glm::vec3 entity_center(const hud_state* st, int index)
+{
+	return {st->ent_x[index], kEntityCenterY, st->ent_z[index]};
+}
+
+static float entity_yaw(const hud_state* st, int index)
+{
+	return st->time * 0.8f + (float)index;
+}
+
+static glm::vec3 nameplate_anchor(const hud_state* st, int index)
+{
+	return {st->ent_x[index], kNameplateAnchorY, st->ent_z[index]};
+}
+
 // Projects an entity's world anchor (above the cube) into screen coordinates.
 // The caller checks the projected bounds against the viewport.
 static bool project_entity(const hud_state* st, int index, int cw, int ch,
 	float* out_x, float* out_y, float* out_depth = nullptr)
 {
 	const glm::vec4 clip = build_view_projection(st, cw, ch)
-		* glm::vec4(st->ent_x[index], 1.35f, st->ent_z[index], 1.0f);
+		* glm::vec4(nameplate_anchor(st, index), 1.0f);
 	if (!std::isfinite(clip.w) || clip.w <= 0.05f)
 		return false;
 	const float ndc_x = clip.x / clip.w;
@@ -700,6 +718,46 @@ static bool project_entity(const hud_state* st, int index, int cw, int ch,
 	// The RH perspective projection stores -view_z in clip.w.
 	if (out_depth) *out_depth = clip.w;
 	return std::isfinite(*out_x) && std::isfinite(*out_y);
+}
+
+static bool cube_blocks_anchor(glm::vec3 eye, glm::vec3 anchor, glm::vec3 center, float yaw, float start)
+{
+	// Inverse yaw puts the sight line into the rendered cube's local axes.
+	const float c = std::cos(yaw), s = std::sin(yaw);
+	const auto local = [=](glm::vec3 p) {
+		return glm::vec3{c * p.x - s * p.z, p.y, s * p.x + c * p.z};
+	};
+	const auto origin = local(eye - center), direction = local(anchor - eye);
+	float entry = -std::numeric_limits<float>::infinity(), exit = -entry;
+	for (int axis = 0; axis < 3; ++axis)
+	{
+		if (direction[axis] == 0)
+		{
+			if (std::abs(origin[axis]) > kEntityHalfExtent) return false;
+			continue; // Parallel to the slab and within it.
+		}
+		const float a = (-kEntityHalfExtent - origin[axis]) / direction[axis];
+		const float b = ( kEntityHalfExtent - origin[axis]) / direction[axis];
+		entry = std::max(entry, std::min(a, b));
+		exit = std::min(exit, std::max(a, b));
+		if (entry > exit) return false;
+	}
+	// Test actual surfaces, not the portion of the ray inside the solid.
+	// If the entry is before the near boundary, the exit can still block.
+	return (entry >= start && entry < 1.0f) || (exit >= start && exit < 1.0f);
+}
+
+static bool nameplate_occluded(const hud_state* st, int entity, float depth)
+{
+	// The segment parameter at the CPU near boundary uses view depth, not distance.
+	const float start = kHudNearPlane / depth;
+	if (start >= 1.0f) return false;
+	const glm::vec3 eye{st->cam_eye[0], st->cam_eye[1], st->cam_eye[2]};
+	const auto anchor = nameplate_anchor(st, entity);
+	for (int other = 0; other < kEntityCount; ++other)
+		if (other != entity && cube_blocks_anchor(eye, anchor, entity_center(st, other), entity_yaw(st, other), start))
+			return true;
+	return false;
 }
 
 struct projected_nameplate
@@ -747,6 +805,7 @@ static bool update_nameplates(hud_state* st, int cw, int ch)
 		const float right = std::min(x + st->plate_width, float(cw));
 		const float bottom = std::min(y + st->plate_height, float(ch));
 		if (left >= right || top >= bottom) continue;
+		if (nameplate_occluded(st, i, depth)) continue; // Occluded plates cannot win the screen-space sort.
 		positions[i] = {x, y, st->plate_width, st->plate_height};
 		candidates[count++] = {i, depth, {left, top, right - left, bottom - top}};
 	}
@@ -848,13 +907,14 @@ static void feed_scene(hud_state* st)
 	phase0_instance insts[kEntityCount] = {};
 	for (int i = 0; i < kEntityCount; ++i)
 	{
-		insts[i].position[0] = st->ent_x[i];
-		insts[i].position[1] = 0.5f;
-		insts[i].position[2] = st->ent_z[i];
-		const float yaw = st->time * 0.8f + (float)i;
+		const auto center = entity_center(st, i);
+		insts[i].position[0] = center.x;
+		insts[i].position[1] = center.y;
+		insts[i].position[2] = center.z;
+		const float yaw = entity_yaw(st, i);
 		insts[i].rotation[1] = std::sin(yaw * 0.5f);
 		insts[i].rotation[3] = std::cos(yaw * 0.5f);
-		insts[i].scale[0] = insts[i].scale[1] = insts[i].scale[2] = 0.8f;
+		insts[i].scale[0] = insts[i].scale[1] = insts[i].scale[2] = kEntityHalfExtent;
 	}
 	phase0_renderer_set_instances(st->renderer, insts, kEntityCount);
 }
@@ -1302,6 +1362,74 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 			rect(second).x < 0 && rect(second).x + rect(second).width > 0,
 			"overlap: a partial plate must remain at its original offscreen position");
 	}
+
+	// The camera looks from below the nameplate anchor. Another cube can
+	// cross this sight line without moving the target or changing its fields.
+	st.cam_eye[1] = st.cam_target[1] = kEntityCenterY;
+	st.time = 0;
+	st.ent_x[1] = st.ent_z[1] = 0;
+	st.ent_x[0] = 0;
+	st.ent_z[0] = 100;
+	select_unit(&st, 1);
+	update_plates();
+	check_projection(1); // Its own cube intersects the ray, but must not hide its nameplate.
+	st.ent_z[0] = 4;
+	update_plates();
+	check(!vgui_widget_get_visible(second), "occlusion: a foreground cube must hide even the selected plate");
+	check_projection(0);
+	check_selection(1);
+	st.ent_hp[1] = 0.375f;
+	update_plates();
+	check(!vgui_widget_get_visible(second), "occlusion: publishing data must not reveal a blocked plate");
+	check_meter(1, plate_health, 0.375);
+
+	if (st.plate_height >= 16)
+	{
+		st.ent_z[0] = 1.1f;
+		float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+		check(project_entity(&st, 0, st.last_w, st.last_h, &x0, &y0) &&
+			project_entity(&st, 1, st.last_w, st.last_h, &x1, &y1) &&
+			near(x0, x1) && std::abs(y0 - y1) < st.plate_height,
+			"occlusion: the foreground and selected plates must overlap in this fixture");
+		update_plates();
+		check(!vgui_widget_get_visible(second), "occlusion: the selected plate must not enter the overlap sort");
+		check_projection(0); // The suppressed selection must not reserve screen space.
+	}
+	st.ent_z[0] = 4;
+	st.ent_x[0] = 0.9f;
+	update_plates();
+	check_projection(1); // The unrotated cube stops short of the ray.
+	st.time = 0.7853981634f / 0.8f; // The blocker (entity 0) now has a 45-degree yaw.
+	update_plates();
+	check(!vgui_widget_get_visible(second), "occlusion: a rotated corner must block the sight line");
+	st.ent_x[0] = 0;
+	st.ent_z[0] = -4;
+	update_plates();
+	check_projection(1); // A cube behind the anchor must not hide it.
+	st.ent_z[0] = 12;
+	update_plates();
+	check_projection(1); // Neither may geometry behind the camera.
+	check_meter(1, plate_health, 0.375);
+	check(plates.widget(second_id) == second, "occlusion: revealing the plate must not remount it");
+
+	st.ent_x[1] = 5;
+	st.ent_x[0] = 3.9f;
+	st.ent_z[0] = 4;
+	st.time = -0.3926990817f / 0.8f;
+	update_plates();
+	check_projection(1);
+	st.time = -st.time;
+	update_plates();
+	check(!vgui_widget_get_visible(second), "occlusion: the yaw sign matters for an off-center ray");
+
+	st.time = 0.7853981634f / 0.8f;
+	st.ent_x[0] = 1.13404f;
+	st.ent_z[0] = 8.956f; // Both cube surfaces lie before the CPU near boundary.
+	update_plates();
+	check_projection(1);
+	st.ent_z[0] = 8.940f; // Only the exit surface now lies beyond the near boundary.
+	update_plates();
+	check(!vgui_widget_get_visible(second), "occlusion: the far surface may block when the front surface is too near");
 	destroy_hud(&st);
 	if (ok) std::puts("hud design check: ok (screen HUD, world billboard and independent nameplates, no remount)");
 	return ok ? 0 : 1;
