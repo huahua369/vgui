@@ -1,0 +1,21 @@
+{
+  "format": "vgui-ui-design",
+  "version": 1,
+  "root": "billboard",
+  "nodes": {
+    "billboard": {
+      "type": "panel",
+      "name": "Arena Billboard",
+      "props": {"width": 256, "height": 128, "layout": "column", "align_items": "stretch",
+        "pad_left": 16, "pad_top": 16, "pad_right": 16, "pad_bottom": 16, "gap": 8,
+        "background": "#101418E6", "border_color": "#6495BA", "border_width": 1,
+        "input_enabled": false},
+      "children": ["title", "health", "mana"]
+    },
+    "title": {"type": "label", "props": {"text": "ARENA STATUS", "font_size": 16, "height": 22, "text_color": "#EAF5FF"}},
+    "health": {"type": "progress", "name": "Average health", "props": {"height": 20, "value": 0.65,
+      "bind_value": "arena.hp_ratio", "accent_color": "#E04040", "track_color": "#402024"}},
+    "mana": {"type": "progress", "name": "Average mana", "props": {"height": 20, "value": 0.4,
+      "bind_value": "arena.mana_ratio", "accent_color": "#4070E0", "track_color": "#202840"}}
+  }
+}

@@ -22,6 +22,7 @@
 // The screen HUD is loaded from an editor design or delivery package; the host
 // supplies safe-area insets, simulation values, action handlers and custom
 // minimap/crosshair draws. The design owns screen-space placement.
+// An independent design supplies the UI drawn on the world-space billboard.
 // Run with --smoke to render both modes or --check-design for a no-window check.
 
 #include <algorithm>
@@ -56,6 +57,8 @@ namespace fs = std::filesystem;
 static constexpr int kInitialWidth = 1280;
 static constexpr int kInitialHeight = 800;
 static constexpr int kEntityCount = 12;
+static constexpr int kBillboardWidth = 256, kBillboardHeight = 128;
+static constexpr char kArenaHealth[] = "arena.hp_ratio", kArenaMana[] = "arena.mana_ratio";
 static constexpr std::array kSkillActions = {
 	"hud.skill.1", "hud.skill.2", "hud.skill.3", "hud.skill.4", "hud.skill.5", "hud.skill.6"
 };
@@ -84,7 +87,7 @@ struct hud_input
 	bool embedded = false;
 };
 
-static bool read_hud(const fs::path& source, hud_input& input, ui::diagnostic& error)
+static bool read_design(const fs::path& source, hud_input& input, ui::diagnostic& error)
 {
 	std::error_code ec;
 	if (fs::is_directory(source, ec))
@@ -102,6 +105,7 @@ struct hud_mount_assets
 {
 	const hud_input& input;
 	font_cache_cx* fonts;
+	std::string_view surface;
 	vgui_sample::json_image_decoder images;
 	std::size_t font_bytes = 0;
 };
@@ -173,6 +177,7 @@ struct hud_state
 	// R5-1 world panel: its own tiny UI context rendered into an offscreen
 	// FBO; phase0 samples that texture on a world-space billboard.
 	vgui_context* panel_ui = nullptr;
+	std::unique_ptr<ui::runtime> panel_design;
 	rvg_t* vg_panel = nullptr;
 	vg_fbo_t panel_fbo{};
 };
@@ -349,7 +354,8 @@ static font_familys_t* load_hud_font(std::string_view key, const fs::path& path,
 	auto* st = static_cast<hud_state*>(user);
 	auto& assets = *st->loading;
 	if (!assets.fonts) return nullptr;
-	const std::string alias = key == "builtin.sans" ? "HudBundled" : "hud.design." + std::string(key);
+	const std::string alias = key == "builtin.sans" ? "HudBundled" :
+		std::string(assets.surface) + ".design." + std::string(key);
 	if (key != "builtin.sans")
 	{
 		const auto file = path.empty() ? fs::u8path(VGUI_SOURCE_DIR) / "sample/res/fonts/DesignerSansSC.ttf" : path;
@@ -365,16 +371,14 @@ static font_familys_t* load_hud_font(std::string_view key, const fs::path& path,
 	return st->design_fonts.emplace_back(std::move(family)).get();
 }
 
-static bool build_hud(hud_state* st, const hud_input& input, font_cache_cx* cache, font_familys_t* family)
+static bool mount_design(hud_state* st, ui::runtime& design, const hud_input& input,
+	font_cache_cx* cache, const char* surface, ui::runtime_bindings::action_handler on_action = nullptr)
 {
-	st->ui = vgui_create(family, 16.0f);
-	if (!st->ui) return false;
-	st->design = std::make_unique<ui::runtime>(st->ui);
-	const auto& document = input.content.design;
 	ui::runtime_bindings bindings;
 	bindings.project_root = input.project_root;
 	bindings.user = st;
 	bindings.load_font = load_hud_font;
+	bindings.on_action = on_action;
 	if (input.embedded)
 		bindings.load_embedded_image = [](vgui_context* ctx, std::string_view key, void* user) -> vgui_texture* {
 			auto& assets = *static_cast<hud_state*>(user)->loading;
@@ -386,26 +390,36 @@ static bool build_hud(hud_state* st, const hud_input& input, font_cache_cx* cach
 		bindings.load_image = [](vgui_context* ctx, std::string_view, const fs::path& file, void* user) {
 			return static_cast<hud_state*>(user)->loading->images.load(ctx, file);
 		};
-	bindings.on_action = [](std::string_view, std::string_view action, void* user) noexcept {
-		auto* state = static_cast<hud_state*>(user);
-		for (std::size_t i = 0; i < kSkillActions.size(); ++i)
-			if (action == kSkillActions[i]) state->pending_skills[i] = true;
-	};
 	ui::diagnostic error;
 	bool mounted = false;
 	{
-		hud_mount_assets assets{input, cache, {}, 0};
+		hud_mount_assets assets{input, cache, surface, {}, 0};
 		st->loading = &assets;
-		mounted = st->design->mount(document, 1, bindings, &error);
+		mounted = design.mount(input.content.design, 1, bindings, &error);
 		st->loading = nullptr;
 	} // Drop loader refs; the mounted widgets retain assigned textures.
 	if (!mounted)
 	{
-		std::fprintf(stderr, "hud: cannot mount design (%s): %s\n", error.path.c_str(), error.message.c_str());
+		std::fprintf(stderr, "%s: cannot mount design (%s): %s\n", surface, error.path.c_str(), error.message.c_str());
 		return false;
 	}
-	for (const auto& warning : st->design->diagnostics())
-		std::fprintf(stderr, "hud: resource warning (%s): %s\n", warning.path.c_str(), warning.message.c_str());
+	for (const auto& warning : design.diagnostics())
+		std::fprintf(stderr, "%s: resource warning (%s): %s\n", surface, warning.path.c_str(), warning.message.c_str());
+	return true;
+}
+
+static bool build_hud(hud_state* st, const hud_input& input, font_cache_cx* cache, font_familys_t* family)
+{
+	st->ui = vgui_create(family, 16.0f);
+	if (!st->ui) return false;
+	st->design = std::make_unique<ui::runtime>(st->ui);
+	const auto& document = input.content.design;
+	if (!mount_design(st, *st->design, input, cache, "hud",
+		[](std::string_view, std::string_view action, void* user) noexcept {
+			auto* state = static_cast<hud_state*>(user);
+			for (std::size_t i = 0; i < kSkillActions.size(); ++i)
+				if (action == kSkillActions[i]) state->pending_skills[i] = true;
+		})) return false;
 
 	const auto require = [&](const char* id, vgui_widget_kind kind) -> vgui_widget* {
 		auto* w = st->design->widget(id);
@@ -520,10 +534,43 @@ static bool build_hud(hud_state* st, const hud_input& input, font_cache_cx* cach
 	return true;
 }
 
+static bool build_billboard(hud_state* st, const hud_input& input, font_cache_cx* cache, font_familys_t* family)
+{
+	st->panel_ui = vgui_create(family, 16.0f);
+	if (!st->panel_ui) return false;
+	st->panel_design = std::make_unique<ui::runtime>(st->panel_ui);
+	if (!mount_design(st, *st->panel_design, input, cache, "billboard")) return false;
+	for (const auto* key : {kArenaHealth, kArenaMana})
+	{
+		const auto field = st->panel_design->inspect_data(key);
+		if (!field || field->type != ui::value_type::number || field->targets.empty())
+		{
+			std::fprintf(stderr, "billboard: expected a numeric progress binding for '%s'\n", key);
+			return false;
+		}
+	}
+	return st->panel_design->layout({kBillboardWidth, kBillboardHeight, 1.0f}).has_value();
+}
+
+static bool publish_billboard(hud_state* st)
+{
+	double hp = 0.0, mana = 0.0;
+	for (int i = 0; i < kEntityCount; ++i)
+	{
+		hp += st->ent_hp[i];
+		mana += st->ent_mp[i];
+	}
+	// The design can reorder or duplicate the meters; the host only knows fields.
+	return st->panel_design->set_data(kArenaHealth, ui::value{hp / kEntityCount}) &&
+		st->panel_design->set_data(kArenaMana, ui::value{mana / kEntityCount});
+}
+
 static void destroy_hud(hud_state* st)
 {
 	st->design.reset(); // Mounted widgets borrow the context and the fonts.
+	st->panel_design.reset();
 	vgui_destroy(st->ui);
+	vgui_destroy(st->panel_ui);
 	st->design_fonts.clear();
 }
 
@@ -742,10 +789,10 @@ static void draw_status(hud_state* st, FpsCounter* fps, float upms, float drawms
 	vgui_widget_set_text(st->status, text);
 }
 
-static int check_hud(const hud_input& input)
+static int check_hud(const hud_input& input, const hud_input& billboard)
 {
 	hud_state st;
-	if (!build_hud(&st, input, nullptr, nullptr))
+	if (!build_hud(&st, input, nullptr, nullptr) || !build_billboard(&st, billboard, nullptr, nullptr))
 	{
 		destroy_hud(&st);
 		return 1;
@@ -882,15 +929,79 @@ static int check_hud(const hud_input& input)
 				vgui_widget_get_value(current) == authored[i], "clearing the override must restore the design value");
 		}
 	}
+	auto& panel = *st.panel_design;
+	const auto before_health = *panel.inspect_data(kArenaHealth);
+	const auto before_mana = *panel.inspect_data(kArenaMana);
+	const auto panel_view = ui::viewport{kBillboardWidth, kBillboardHeight, 1.0f};
+	const auto layout = panel.layout(panel_view);
+	check(layout && layout->pixel_width == kBillboardWidth && layout->pixel_height == kBillboardHeight,
+		"billboard must use the same dimensions as its texture");
+	std::vector<std::pair<std::string, vgui_widget*>> meters;
+	for (const auto* field : {&before_health, &before_mana})
+	{
+		check(!field->published, "billboard must start with authored values");
+		bool visible = false;
+		for (const auto& target : field->targets)
+		{
+			meters.emplace_back(target.node, panel.widget(target.node));
+			if (layout)
+			{
+				const auto node = std::ranges::find(layout->nodes, target.node, &ui::node_layout::id);
+				visible |= node != layout->nodes.end() && node->visible;
+			}
+		}
+		check(visible, "the billboard needs a visible target for each meter");
+	}
+	for (int i = 0; i < kEntityCount; ++i)
+	{
+		st.ent_hp[i] = i % 2 == 0 ? 0.5f : 0.0f;
+		st.ent_mp[i] = i % 2 == 0 ? 0.5f : 1.0f;
+	}
+	check(publish_billboard(&st), "could not publish aggregate billboard data");
+	panel.advance_animations(5.0); // Let any authored progress transitions settle.
+	check(panel.layout(panel_view).has_value(), "could not relayout the billboard");
+	const auto check_value = [&](const char* key, double expected) {
+		const auto field = panel.inspect_data(key);
+		check(field && field->published == ui::value{expected}, "billboard field received the wrong average");
+		if (field)
+			for (const auto& target : field->targets)
+			{
+				const auto& node = billboard.content.design.nodes.at(target.node);
+				// Progress follows the authored range and step, not a host-imposed style.
+				const auto number = [&](const char* prop, float fallback) {
+					const auto it = node.props.find(prop);
+					return it != node.props.end() ? (float)std::get<double>(it->second) : fallback;
+				};
+				const auto min = number("min_value", 0), max = number("max_value", 1), step = number("step", 0);
+				float value = std::clamp((float)expected, min, max);
+				if (step > 0) value = std::clamp(min + std::round((value - min) / step) * step, min, max);
+				check(near((float)std::get<double>(target.effective), value),
+					"billboard bound progress did not show the published aggregate");
+			}
+	};
+	check_value(kArenaHealth, 0.25);
+	check_value(kArenaMana, 0.75);
+	check(panel.set_data(kArenaMana, std::nullopt), "could not clear the billboard mana field");
+	check_value(kArenaHealth, 0.25); // Clearing one field must not change the other.
+	const auto cleared = panel.inspect_data(kArenaMana);
+	check(cleared && !cleared->published && cleared->targets.size() == before_mana.targets.size(),
+		"clearing billboard mana must keep its bindings and remove the publication");
+	if (cleared && cleared->targets.size() == before_mana.targets.size())
+		for (std::size_t i = 0; i < cleared->targets.size(); ++i)
+			check(cleared->targets[i].node == before_mana.targets[i].node &&
+				cleared->targets[i].effective == before_mana.targets[i].effective,
+				"clearing billboard mana must restore the authored display");
+	for (const auto& [id, handle] : meters)
+		check(handle && panel.widget(id) == handle, "publishing and layout must not remount billboard meters");
 	destroy_hud(&st);
-	if (ok) std::puts("hud design check: ok (no remount)");
+	if (ok) std::puts("hud design check: ok (screen HUD and world billboard, no remount)");
 	return ok ? 0 : 1;
 }
 
 int main(int argc, char** argv)
 {
 	bool smoke = false, check = false;
-	fs::path source;
+	fs::path source, billboard_source;
 	for (int i = 1; i < argc; ++i)
 	{
 		const std::string_view arg = argv[i];
@@ -898,8 +1009,18 @@ int main(int argc, char** argv)
 		else if (arg == "--check-design") check = true;
 		else if (arg == "--help")
 		{
-			std::puts("Usage: vgui_runtime_hud [--smoke | --check-design] [design.vgui.json | package.vgui.package.json | delivery-directory]");
+			std::puts("Usage: vgui_runtime_hud [--smoke | --check-design] [--billboard PATH] [HUD_PATH]\n"
+				"Each path can be a design JSON, a single-file package or a delivery directory.");
 			return 0;
+		}
+		else if (arg == "--billboard")
+		{
+			if (!billboard_source.empty() || i + 1 == argc || !*argv[i + 1] || argv[i + 1][0] == '-')
+			{
+				std::fputs("hud: --billboard needs exactly one path (see --help)\n", stderr);
+				return 2;
+			}
+			billboard_source = fs::u8path(argv[++i]);
 		}
 		else if (!arg.starts_with('-') && source.empty()) source = fs::u8path(arg);
 		else
@@ -909,14 +1030,20 @@ int main(int argc, char** argv)
 		}
 	}
 	if (source.empty()) source = fs::u8path(VGUI_SOURCE_DIR) / "sample/res/game-hud.vgui.json";
-	hud_input input;
+	if (billboard_source.empty()) billboard_source = fs::u8path(VGUI_SOURCE_DIR) / "sample/res/game-billboard.vgui.json";
+	hud_input input, billboard;
 	ui::diagnostic error;
-	if (!read_hud(source, input, error))
+	if (!read_design(source, input, error))
 	{
 		std::fprintf(stderr, "hud: cannot load design (%s): %s\n", error.path.c_str(), error.message.c_str());
 		return 1;
 	}
-	if (check) return check_hud(input);
+	if (!read_design(billboard_source, billboard, error))
+	{
+		std::fprintf(stderr, "billboard: cannot load design (%s): %s\n", error.path.c_str(), error.message.c_str());
+		return 1;
+	}
+	if (check) return check_hud(input, billboard);
 
 	auto* wg = new app_mgr();
 	// Runtime apps bundle their fonts (sample/res/fonts, see
@@ -940,7 +1067,8 @@ int main(int argc, char** argv)
 		delete_font_family(familys);
 		delete wg;
 	};
-	if (!build_hud(&st, input, wg->font_ctx, familys))
+	if (!build_hud(&st, input, wg->font_ctx, familys) ||
+		!build_billboard(&st, billboard, wg->font_ctx, familys))
 	{
 		destroy_host();
 		return 1;
@@ -974,8 +1102,10 @@ int main(int argc, char** argv)
 	rvg_t* vg_composite = cb->new_rvg(cb->ac);
 	// R5-1: the world panel's FBO (cycle_target: rewritten every frame and
 	// sampled by phase0 one submission earlier) and the billboard hookup.
-	st.panel_fbo = vgpu_create_fbo(wg->vgctx, 256, 128, nullptr);
+	st.panel_fbo = vgpu_create_fbo(wg->vgctx, kBillboardWidth, kBillboardHeight, nullptr);
 	st.panel_fbo.cycle_target = true;
+	auto* billboard_texture = st.panel_fbo.ctx ? vgpu_fbo_color_texture(&st.panel_fbo) : nullptr;
+	if (!billboard_texture) std::fputs("billboard: could not create its color target\n", stderr);
 	// Player camera: slightly above the arena looking at the centre.  The
 	// nameplate projection uses the same parameters.
 	phase0_camera cam;
@@ -985,37 +1115,16 @@ int main(int argc, char** argv)
 	cam.fov_deg = st.cam_fov;
 	phase0_renderer_set_camera(st.renderer, &cam);
 	const float billboard_pos[3] = { 0.0f, 3.4f, 0.0f };
-	phase0_renderer_set_billboard(st.renderer,
-		vgpu_fbo_color_texture(&st.panel_fbo), billboard_pos, 3.2f, 1.6f);
-
-	// R5-1 world panel: a small UI context rendered into its own FBO; the
-	// texture is borrowed by phase0 for a camera-facing world billboard.
-	st.panel_ui = vgui_create(familys, 16.0f);
-	vgui_context_set_size(st.panel_ui, 256, 128);
-	{
-		vgui_widget* proot = vgui_root(st.panel_ui);
-		vgui_widget_set_layout(proot, VGUI_LAYOUT_COLUMN);
-		vgui_widget_set_padding(proot, 10, 8, 10, 8);
-		vgui_widget_set_gap(proot, 5.0f);
-		vgui_widget_set_background(proot, 0x98101418);
-		vgui_widget* title = vgui_widget_add(proot, VGUI_LABEL, "ARENA STATUS");
-		vgui_widget_set_font_size(title, 13.0f);
-		vgui_widget* ph = vgui_widget_add(proot, VGUI_PROGRESS, nullptr);
-		vgui_widget_set_size(ph, 0.0f, 12.0f);
-		vgui_widget_set_accent(ph, 0xFFE04040);
-		vgui_widget* pm = vgui_widget_add(proot, VGUI_PROGRESS, nullptr);
-		vgui_widget_set_size(pm, 0.0f, 12.0f);
-		vgui_widget_set_accent(pm, 0xFF4070E0);
-	}
+	phase0_renderer_set_billboard(st.renderer, billboard_texture, billboard_pos, 3.2f, 1.6f);
 	st.vg_panel = cb->new_rvg(cb->ac);
-	st.vg_panel->width = 256;
-	st.vg_panel->height = 128;
+	st.vg_panel->width = kBillboardWidth;
+	st.vg_panel->height = kBillboardHeight;
 
 	vg_fbo_t* fbo = &form->fbo;
 	FpsCounter fps;
 	runtime_cx rtc;
 	int smoke_frames = 0;
-	bool ok = true;
+	bool ok = billboard_texture != nullptr;
 	float upms = 0.0f, drawms = 0.0f;
 
 	// Startup mode can be pinned with VGUI_HUD_MODE=0/1; with it set the smoke
@@ -1027,7 +1136,7 @@ int main(int argc, char** argv)
 		mode_pinned = true;
 	}
 
-	while (!st.quit)
+	while (billboard_texture && !st.quit)
 	{
 		const float delta = fps.tick();
 		if (wg->get_event() < 0)
@@ -1059,6 +1168,12 @@ int main(int argc, char** argv)
 		apply_hud_actions(&st);
 		simulate(&st, delta);
 		update_nameplates(&st, cw, ch);
+		if (!publish_billboard(&st))
+		{
+			std::fputs("billboard: could not publish arena data\n", stderr);
+			ok = false;
+			break;
+		}
 		rtc.begin();
 		st.design->advance_animations(delta);
 		vgui_update(st.ui, delta);
@@ -1087,23 +1202,12 @@ int main(int argc, char** argv)
 		fbo->clear = false;
 		blit_scene_to_swapchain(wg->vgctx, fbo, &st);
 
-		// R5-1 world panel: aggregate stats + record into its own FBO.
-		{
-			float sum_hp = 0.0f, sum_mp = 0.0f;
-			for (int i = 0; i < kEntityCount; ++i)
-			{
-				sum_hp += st.ent_hp[i];
-				sum_mp += st.ent_mp[i];
-			}
-			vgui_widget_set_value(vgui_widget_get_child(
-				vgui_root(st.panel_ui), 1), sum_hp / (float)kEntityCount);
-			vgui_widget_set_value(vgui_widget_get_child(
-				vgui_root(st.panel_ui), 2), sum_mp / (float)kEntityCount);
-			vgui_update(st.panel_ui, delta);
-			cb->clear(st.vg_panel);
-			cb->reset_clip(st.vg_panel, 1);
-			vgui_draw(st.panel_ui, cb, st.vg_panel);
-		}
+		// The separate billboard context is drawn into its own FBO.
+		st.panel_design->advance_animations(delta);
+		vgui_update(st.panel_ui, delta);
+		cb->clear(st.vg_panel);
+		cb->reset_clip(st.vg_panel, 1);
+		vgui_draw(st.panel_ui, cb, st.vg_panel);
 
 		// All vgpu passes of the frame in one submission: the offscreen world
 		// panel first (phase0 samples its texture next frame), then the HUD
@@ -1111,6 +1215,11 @@ int main(int argc, char** argv)
 		ovg_draw_data_t items[3] = {};
 		size_t item_count = 0;
 		items[item_count] = get_draw_list(st.vg_panel);
+		if (smoke && (items[item_count].count == 0 || items[item_count].i_count == 0))
+		{
+			std::fputs("billboard smoke: no recorded geometry\n", stderr);
+			ok = false;
+		}
 		items[item_count].fbo = &st.panel_fbo;
 		++item_count;
 
@@ -1201,7 +1310,6 @@ int main(int argc, char** argv)
 	phase0_renderer_destroy(st.renderer);
 	if (st.panel_fbo.ctx)
 		vgpu_destroy_fbo(&st.panel_fbo);
-	vgui_destroy(st.panel_ui);
 	cb->destroy_rvg(st.vg_panel);
 	form->viewport->ui = nullptr;
 	destroy_hud(&st);

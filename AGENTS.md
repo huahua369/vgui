@@ -1,6 +1,7 @@
 # VGUI 仓库协作规则
 
 UI 编辑器功能的行为约定见 [UI 编辑器路线图](docs/ui_editor_roadmap.md)，其中包括手柄诊断的搜索与复制规则。
+游戏运行时与 3D 世界公告牌的设计、宿主边界见 [运行时路线图](docs/runtime_roadmap.md)。
 
 ## 测试范围
 

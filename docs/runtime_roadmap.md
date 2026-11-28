@@ -92,7 +92,7 @@ out/bin/x64d/vgui_runtime_hud.exe --smoke path/to/arena-delivery
 
 沿用模板中的运行时 ID：`hp`、`shield`、`ult`、`cooldown1` 至 `cooldown6` 是进度条（值域 0–1），`status` 是状态标签。`minimap`、`crosshair` 为留给宿主绘图的面板（纵向布局，保留尺寸）；根节点保持 `absolute`，X/Y 和宽高为 0。技能栏贴底居中、小地图在安全区内、准星居全屏中心，这些规则都来自设计文件的 `anchor_x`、`anchor_y` 和 `anchor_safe_area`，宿主不再逐个控件计算坐标。自定义宿主提供视口尺寸、DPI 和逻辑单位的安全边距（`vgui_context_set_safe_area`），然后调用 `runtime::layout()`；与编辑器预览使用同一套布局规则。
 
-点击技能按钮会把 `hud.skill.1` 至 `hud.skill.6` 交给宿主；对应 Q/W/E/R/T/Y 快捷键，U 触发大招冷却，B 在 0、60、100 逻辑单位的安全边距间切换。宿主只挂载一次并更新实时进度，不写回设计。世界空间名牌和公告牌仍属于 3D 示例的宿主代码。`ctest -R runtime_hud_design` 无需打开窗口，检查技能动作、普通宽屏和 21:9、非对称安全区、准星位置及重排前后的运行态值。
+点击技能按钮会把 `hud.skill.1` 至 `hud.skill.6` 交给宿主；对应 Q/W/E/R/T/Y 快捷键，U 触发大招冷却，B 在 0、60、100 逻辑单位的安全边距间切换。宿主只挂载一次并更新实时进度，不写回设计。投影到屏幕的实体名牌仍由宿主创建；世界公告牌使用独立设计，见下文。`ctest -R '^runtime_hud_design$'` 无需打开窗口，检查技能动作、普通宽屏和 21:9、非对称安全区、准星位置、公告牌字段及重排前后的运行态值。
 
 技能冷却、血量和护盾现在由 HUD 的 `bind_value` 指定字段。宿主在输入派发结束后发布数据，例如：
 
@@ -208,6 +208,14 @@ hud.set_data("player.hp_ratio", std::nullopt); // 回到设计进度
 - [x] **R5-0 屏幕空间名牌（世界锚点投影）**：宿主每帧用与 3D 相机一致的投影矩阵把世界锚点投到屏幕坐标，`vgui_widget_set_pos` 移动对应控件组，背面/出屏用 `vgui_widget_set_visible` 隐藏。配套新增 `vgui_widget_set_accent / set_track`（每控件条形图配色，0=继承主题）。参考实现：`sample/vgui_runtime_hud.cpp`（12 个 Unit 名牌 + 血条/蓝条跟随方块公转，投影参数与 phase0 相机一致：RH_ZO + Y 翻转）。
 - [x] **R5-1 UI→3D 面板**：离屏 UI 纹理贴到世界空间公告牌。phase0 新增 `phase0_renderer_set_billboard(renderer, texture, pos, w, h)`——复用场景片元着色器（p0_vertex 本就带 uv + scene_tex 采样）与 grid 混合管线（alpha 混合、深度测试开/写入关），CPU 侧按相机基（view 矩阵行向量）重建四边形顶点，每帧上传。宿主侧：独立小 UI 上下文渲进专用 FBO（`cycle_target=true`，phase0 采样上一帧内容，一帧延迟无碍）；与主 HUD/模式 B 合并进**一次 `vgpu_render_frame` 多 item 提交**（面板 item 在前）。注意：离屏 rvg 的 `width/height` 必须手动设置（与 FBO 尺寸一致），否则正交映射错位、文字落到视口外。参考实现：`sample/vgui_runtime_hud.cpp`（"ARENA STATUS" 聚合血条/蓝条公告牌）。
 - [x] **R5-2 世界拾取与选中**：核心新增 `vgui_widget_set_input_enabled(w, 0)`——控件及子树整体跳过命中测试（保留正常视觉，区别于 set_enabled(0) 的禁用态），世界悬浮指示器靠它放行点击。宿主侧：根面板 `vgui_widget_on_event` 收未命中的 CLICK，反投影成射线（inverse VP，near/far 两点）对实体包围球求交（glm::intersectRaySphere），最近者 `select_unit` 联动名牌高亮（border + 名字色）；右键清除选中。自测内嵌 smoke（注入点击→断言选中→右键→断言取消）。参考实现：`sample/vgui_runtime_hud.cpp`。
+
+### 可编辑的世界公告牌
+
+在 UI 编辑器中打开 [game-billboard.vgui.json](../sample/res/game-billboard.vgui.json)。标题、背景、血条和法力条由设计稿控制，可在 **运行 → 模拟数据…** 预览两个 0–1 数值字段 `arena.hp_ratio`、`arena.mana_ratio`。运行示例时，宿主发布所有实体的平均血量和法力，并推进过渡；不会写回设计稿。可重命名、重排或复用绑定控件，只需保留两个字段的数值进度绑定。
+
+3D HUD 示例默认加载这个模板，也可用 `vgui_runtime_hud --billboard PATH [HUD_PATH]` 单独换成另一份设计 JSON、目录包或单文件包；原位置参数仍只选择屏幕 HUD。两份设计分别挂载和解析资源。项目字体使用目录包（单文件包只支持内嵌图片）。公告牌在固定 **256×128** 的离屏视口中绘制；模板根节点也用同尺寸，在编辑器点 **视口…** 设为 `256 × 128`、DPI `1` 即可按实际画布预览。世界位置、实际尺寸、相机、贴图提交和实体拾取仍由宿主管理；不支持点按公告牌。
+
+`--check-design` 检查两个字段的聚合值、默认值恢复和控件句柄不变；`--smoke` 检查公告牌有录制内容、原有 3D 拾取和两条 HUD 合成路径（未设置 `VGUI_HUD_MODE` 时）。
 
 ## 9. R6 持久离屏渲染目标（P0 已完成）
 
