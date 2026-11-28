@@ -35,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -686,34 +687,77 @@ static glm::mat4 build_view_projection(const hud_state* st, int cw, int ch)
 // Projects an entity's world anchor (above the cube) into screen coordinates.
 // The caller checks the projected bounds against the viewport.
 static bool project_entity(const hud_state* st, int index, int cw, int ch,
-	float* out_x, float* out_y)
+	float* out_x, float* out_y, float* out_depth = nullptr)
 {
-	glm::vec4 clip = build_view_projection(st, cw, ch)
+	const glm::vec4 clip = build_view_projection(st, cw, ch)
 		* glm::vec4(st->ent_x[index], 1.35f, st->ent_z[index], 1.0f);
-	if (clip.w <= 0.05f)
+	if (!std::isfinite(clip.w) || clip.w <= 0.05f)
 		return false;
 	const float ndc_x = clip.x / clip.w;
 	const float ndc_y = clip.y / clip.w;
 	*out_x = (ndc_x * 0.5f + 0.5f) * (float)cw;
 	*out_y = (ndc_y * 0.5f + 0.5f) * (float)ch;
+	// The RH perspective projection stores -view_z in clip.w.
+	if (out_depth) *out_depth = clip.w;
 	return std::isfinite(*out_x) && std::isfinite(*out_y);
+}
+
+struct projected_nameplate
+{
+	int entity;
+	float depth;
+	ui::pixel_rect clipped;
+};
+
+static std::array<bool, kEntityCount> choose_nameplates(std::span<projected_nameplate> candidates, int selected)
+{
+	std::ranges::sort(candidates, [selected](const auto& a, const auto& b) {
+		if ((a.entity == selected) != (b.entity == selected)) return a.entity == selected;
+		if (a.depth != b.depth) return a.depth < b.depth;
+		return a.entity < b.entity;
+	});
+	std::array<bool, kEntityCount> visible{};
+	std::array<ui::pixel_rect, kEntityCount> kept{};
+	std::size_t count = 0;
+	for (const auto& candidate : candidates)
+	{
+		const auto& a = candidate.clipped;
+		if (std::ranges::any_of(std::span{kept}.first(count), [&](const auto& b) {
+			return a.x < b.x + b.width && b.x < a.x + a.width &&
+				a.y < b.y + b.height && b.y < a.y + a.height;
+		})) continue;
+		visible[candidate.entity] = true;
+		kept[count++] = a; // A suppressed plate never blocks another candidate.
+	}
+	return visible;
 }
 
 static bool update_nameplates(hud_state* st, int cw, int ch)
 {
+	std::array<projected_nameplate, kEntityCount> candidates{};
+	std::array<ui::pixel_rect, kEntityCount> positions{};
+	std::size_t count = 0;
+	for (int i = 0; i < kEntityCount; ++i)
+	{
+		float sx = 0, sy = 0, depth = 0;
+		if (!project_entity(st, i, cw, ch, &sx, &sy, &depth)) continue;
+		// Clip for overlap detection only; draw at the original projected position.
+		const float x = sx - st->plate_width * 0.5f, y = sy - st->plate_height - 4.0f;
+		const float left = std::max(x, 0.0f), top = std::max(y, 0.0f);
+		const float right = std::min(x + st->plate_width, float(cw));
+		const float bottom = std::min(y + st->plate_height, float(ch));
+		if (left >= right || top >= bottom) continue;
+		positions[i] = {x, y, st->plate_width, st->plate_height};
+		candidates[count++] = {i, depth, {left, top, right - left, bottom - top}};
+	}
+	const auto visible = choose_nameplates(std::span{candidates}.first(count), st->selected);
 	auto& design = *st->plate_design;
 	for (int i = 0; i < kEntityCount; ++i)
 	{
 		const auto& instance = st->plates[i];
-		float sx = 0.0f, sy = 0.0f;
-		const bool projected = project_entity(st, i, cw, ch, &sx, &sy);
-		// Keep the authored plate centered above the projected world point.
-		const float x = sx - st->plate_width * 0.5f, y = sy - st->plate_height - 4.0f;
-		const bool visible = projected && x < cw && y < ch &&
-			x + st->plate_width > 0 && y + st->plate_height > 0;
-		vgui_widget_set_visible(instance.anchor, visible);
-		if (visible)
-			vgui_widget_set_pos(instance.anchor, x, y);
+		vgui_widget_set_visible(instance.anchor, visible[i]);
+		if (visible[i])
+			vgui_widget_set_pos(instance.anchor, positions[i].x, positions[i].y);
 		if (!design.set_data(instance.fields[plate_health], ui::value{static_cast<double>(st->ent_hp[i])}) ||
 			!design.set_data(instance.fields[plate_mana], ui::value{static_cast<double>(st->ent_mp[i])}) ||
 			!design.set_data(instance.fields[plate_selected], ui::value{i == st->selected}))
@@ -1129,6 +1173,7 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 	};
 	st.ent_x[0] = -2.0f;
 	st.ent_x[1] = 2.0f;
+	std::ranges::fill(st.ent_z, 100.0f); // Isolate each plate, including for wide custom templates.
 	st.ent_hp[0] = 0.25f; st.ent_hp[1] = 0.75f;
 	st.ent_mp[0] = 0.875f; st.ent_mp[1] = 0.125f;
 	const auto update_plates = [&] {
@@ -1144,10 +1189,13 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 			near(bounds.height, st.plate_height) && near(bounds.x + bounds.width / 2, x) &&
 			near(bounds.y + bounds.height + 4, y), "nameplate must stay centered above its own projected anchor");
 	};
-	update_plates();
+	std::array<float, 2> plate_x{};
 	for (int i = 0; i < 2; ++i)
 	{
+		st.ent_z[i] = 0;
+		update_plates();
 		check_projection(i);
+		plate_x[i] = rect(st.plates[i].anchor).x;
 		const auto name = field(i, plate_name);
 		const ui::value expected{std::string(i == 0 ? "Unit 01" : "Unit 02")};
 		check(name && name->published == expected && !name->targets.empty() &&
@@ -1156,11 +1204,12 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 			}), "each nameplate must show only its own name and not take focus");
 		check_meter(i, plate_health, st.ent_hp[i]);
 		check_meter(i, plate_mana, st.ent_mp[i]);
+		st.ent_z[i] = 100;
 	}
 	auto* first = st.plates[0].anchor;
 	auto* second = st.plates[1].anchor;
 	const std::string first_id = vgui_widget_get_id(first), second_id = vgui_widget_get_id(second);
-	check(first != second && rect(first).x < rect(second).x, "entities must use separate nameplate instances");
+	check(first != second && plate_x[0] < plate_x[1], "entities must use separate nameplate instances");
 	check_selection(-1);
 	for (const int picked : {0, 1, -1})
 	{
@@ -1168,6 +1217,8 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 		update_plates();
 		check_selection(picked);
 	}
+	st.ent_z[0] = 0;
+	update_plates();
 	const auto point = rect(first);
 	auto* page = st.design->widget(input.content.design.root);
 	auto* context_root = vgui_root(st.ui);
@@ -1184,16 +1235,73 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 		"hide nameplates outside the screen or behind the camera");
 	check(published(0, plate_health, ui::value{0.5}) && published(1, plate_health, ui::value{0.75}),
 		"changing a hidden entity must not change another nameplate");
-	st.ent_x[0] = -2;
-	st.ent_z[1] = 0;
 	check(layout_hud(&st, kInitialWidth, kInitialHeight), "could not resize the shared nameplate viewport");
-	update_plates();
-	check_projection(0);
-	check_projection(1);
+	st.ent_x[0] = -2;
+	for (int i = 0; i < 2; ++i)
+	{
+		st.ent_z[i] = 0;
+		update_plates();
+		check_projection(i);
+		st.ent_z[i] = 100;
+	}
 	check_meter(0, plate_health, 0.5);
 	check_meter(1, plate_health, 0.75);
 	check(plates.widget(first_id) == first && plates.widget(second_id) == second,
 		"nameplates must retain their widget instances across hiding and resize");
+
+	// Put the camera at anchor height so two entities directly ahead project
+	// to the same point at different depths, independent of template size.
+	st.cam_eye[1] = st.cam_target[1] = 1.35f;
+	st.ent_x[0] = st.ent_x[1] = 0;
+	st.ent_z[0] = 0;
+	st.ent_z[1] = 1;
+	const auto check_winner = [&](int winner, const char* message) {
+		update_plates();
+		check(bool(vgui_widget_get_visible(first)) == (winner == 0) &&
+			bool(vgui_widget_get_visible(second)) == (winner == 1), message);
+		check_projection(winner);
+	};
+	check_winner(1, "overlap: the nearer entity must win even with a higher index");
+	select_unit(&st, 0);
+	check_winner(0, "overlap: the selected entity must take priority over depth");
+	check_selection(0);
+	st.ent_mp[1] = 0.625f;
+	check_winner(0, "overlap: a hidden nameplate must not reappear just because its data changed");
+	check_meter(1, plate_mana, 0.625);
+	select_unit(&st, -1);
+	check_winner(1, "overlap: clearing selection must restore the normal depth order");
+	st.ent_z[1] = 0;
+	check_winner(0, "overlap: identical depth must consistently prefer the lower index");
+	st.ent_z[0] = 100;
+	check_winner(1, "overlap: a previously suppressed plate must reappear as soon as the winner leaves");
+	check_meter(1, plate_mana, 0.625);
+	check(plates.widget(second_id) == second, "overlap: restoring a nameplate must not remount it");
+
+	// Exact screen coordinates exercise edge contact without projection rounding.
+	std::array touching{
+		projected_nameplate{1, 5, {10, 0, 20, 10}},
+		projected_nameplate{2, 5, {20, 0, 20, 10}},
+		projected_nameplate{0, 5, {0, 0, 20, 10}},
+	};
+	const auto kept = choose_nameplates(touching, -1);
+	check(kept[0] && !kept[1] && kept[2],
+		"overlap: touching plates may coexist and suppressed candidates must not block others");
+
+	// Move the anchor just outside the left edge while leaving part of the plate visible.
+	const float center_x = st.last_w * 0.5f;
+	float sample_x = 0, sample_y = 0;
+	st.ent_x[1] = 1;
+	const bool measured = project_entity(&st, 1, st.last_w, st.last_h, &sample_x, &sample_y) && sample_x > center_x;
+	check(measured, "could not measure the projection for the screen-edge fixture");
+	if (measured)
+	{
+		st.ent_x[1] = (-std::min(st.plate_width * 0.25f, 8.0f) - center_x) / (sample_x - center_x);
+		check_winner(1, "overlap: a partially visible nameplate must remain a candidate");
+		float sx = 0, sy = 0;
+		check(project_entity(&st, 1, st.last_w, st.last_h, &sx, &sy) && sx < 0 &&
+			rect(second).x < 0 && rect(second).x + rect(second).width > 0,
+			"overlap: a partial plate must remain at its original offscreen position");
+	}
 	destroy_hud(&st);
 	if (ok) std::puts("hud design check: ok (screen HUD, world billboard and independent nameplates, no remount)");
 	return ok ? 0 : 1;
@@ -1468,7 +1576,7 @@ int main(int argc, char** argv)
 			// (vg->width, ui_fbo reset, native texture rebind).
 			if (smoke_frames == 10)
 				SDL_SetWindowSize(form->window, 1000, 700);
-			// R5-2 self-test: click on the first visible entity's projected
+			// R5-2 self-test: click on the first on-screen entity's projected
 			// anchor, expect it selected; then right-click to deselect.
 			if (smoke_frames == 14)
 			{
