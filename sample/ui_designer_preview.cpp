@@ -1902,6 +1902,7 @@ struct designer_preview::impl {
     vgui_widget *gamepad_history_popup = nullptr, *gamepad_history_title = nullptr, *gamepad_history_rows = nullptr;
     vgui_widget* gamepad_history_skipped_only = nullptr;
     vgui_widget *gamepad_history_detail_view = nullptr, *gamepad_history_detail = nullptr;
+    vgui_widget* gamepad_history_copy_row = nullptr;
     vgui_widget* gamepad_history_return_focus = nullptr;
     std::vector<std::size_t> gamepad_history_visible_indices;
     struct navigation_debug_entry {
@@ -2544,6 +2545,7 @@ struct designer_preview::impl {
         }
         vgui_widget_set_text(gamepad_history_detail, text.c_str());
         vgui_widget_set_visible(gamepad_history_detail_view, index.has_value());
+        vgui_widget_set_enabled(gamepad_history_copy_row, index.has_value());
         vgui_panel_set_scroll(gamepad_history_detail_view, 0, 0);
     }
 
@@ -2574,6 +2576,8 @@ struct designer_preview::impl {
         const bool skipped_only = vgui_widget_get_checked(gamepad_history_skipped_only);
         vgui_widget_set_text(gamepad_history_skipped_only, viewport_text(strings,
             "preview.navigation_debug.gamepad.skipped_only", "Skipped targets only", "只看跳过目标"));
+        vgui_widget_set_text(gamepad_history_copy_row, viewport_text(strings,
+            "preview.navigation_debug.gamepad.copy_row", "Copy This Entry", "复制此条"));
         vgui_list_set_empty_text(gamepad_history_rows, viewport_text(strings,
             "preview.navigation_debug.gamepad.no_skipped", "No skipped explicit targets", "没有跳过显式目标的记录"));
         vgui_widget_set_a11y_name(gamepad_history_rows, title);
@@ -2622,6 +2626,17 @@ struct designer_preview::impl {
             vgui_widget_set_id(gamepad_history_title, "designer.preview.navigation_debug.gamepad.history_title");
             vgui_widget_set_grow(gamepad_history_title, 1);
             vgui_widget_set_text_align(gamepad_history_title, 0, .5f);
+            gamepad_history_copy_row = vgui_widget_add(header, VGUI_BUTTON, nullptr);
+            vgui_widget_set_id(gamepad_history_copy_row, "designer.preview.navigation_debug.gamepad.history_copy_row");
+            vgui_widget_on_event(gamepad_history_copy_row, [](vgui_widget* w, const vgui_event* event, void* user) {
+                auto& self = *static_cast<impl*>(user);
+                if (!self.gamepad_history_picker_open() || !vgui_widget_get_enabled(w) ||
+                    !((event->type == VGUI_EVENT_CLICK && event->button == 1) ||
+                        (event->type == VGUI_EVENT_KEY_DOWN && event->mods == VGUI_MOD_NONE &&
+                            (event->key == VGUI_KEY_ENTER || event->key == ' ')))) return;
+                // Use the current detail, not the record previously committed to the debug strip.
+                self.copy_gamepad_text(vgui_widget_get_text(self.gamepad_history_detail), true);
+            }, this);
             gamepad_history_skipped_only = vgui_widget_add(header, VGUI_CHECKBOX, nullptr);
             vgui_widget_set_id(gamepad_history_skipped_only, "designer.preview.navigation_debug.gamepad.history_skipped_only");
             vgui_widget_on_value(gamepad_history_skipped_only, [](vgui_widget*, float, void* user) {
@@ -2687,14 +2702,21 @@ struct designer_preview::impl {
             const auto& result = gamepad_history[index].result;
             append_navigation_rejection(text, result.rejected_id, result.reason, "   ");
         }
-        const bool copied = clipboard_writer ? clipboard_writer(text.c_str()) : SDL_SetClipboardText(text.c_str());
+        copy_gamepad_text(text.c_str(), false);
+    }
+
+    void copy_gamepad_text(const char* text, bool single_entry) {
+        if (!*text) return;
+        const bool copied = clipboard_writer ? clipboard_writer(text) : SDL_SetClipboardText(text);
         if (gamepad_copy_toast) vgui_toast_dismiss(shell, gamepad_copy_toast);
         vgui_toast_options options;
         vgui_toast_options_default(&options);
         options.level = copied ? VGUI_TOAST_SUCCESS : VGUI_TOAST_ERROR;
-        const auto* message = copied ?
+        const auto* message = single_entry ? (copied ?
+            viewport_text(strings, "preview.navigation_debug.gamepad.row_copied", "Gamepad entry copied", "已复制此条手柄记录") :
+            viewport_text(strings, "preview.navigation_debug.gamepad.row_copy_failed", "Could not copy gamepad entry", "无法复制此条手柄记录")) : (copied ?
             viewport_text(strings, "preview.navigation_debug.gamepad.copied", "Gamepad history copied", "已复制手柄记录") :
-            viewport_text(strings, "preview.navigation_debug.gamepad.copy_failed", "Could not copy gamepad history", "无法复制手柄记录");
+            viewport_text(strings, "preview.navigation_debug.gamepad.copy_failed", "Could not copy gamepad history", "无法复制手柄记录"));
         gamepad_copy_toast = vgui_toast_show(shell, message, &options);
     }
 
