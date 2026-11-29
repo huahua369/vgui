@@ -30,9 +30,35 @@
       "children": ["status"]
     },
     "status": {"type": "label", "props": {"text": "M: compositing mode", "font_size": 14}},
-    "minimap": {"type": "panel", "name": "Minimap (host draws)", "props": {
+    "minimap": {"type": "panel", "name": "Minimap", "props": {
       "anchor_y": "end", "anchor_safe_area": true, "x": 16, "y": -16, "width": 180, "height": 180,
-      "layout": "column", "align_items": "stretch", "background": "#00000000", "input_enabled": false}},
+      "layout": "absolute", "background": "#0D121AB8", "border_width": 0, "input_enabled": false},
+      "children": ["minimap_plot"]},
+    "minimap_plot": {"type": "panel", "name": "Plot (host adds markers)", "props": {
+      "anchor_x": "stretch", "anchor_y": "stretch", "background": "#00000000", "border_width": 0},
+      "children": ["minimap_grid_x", "minimap_grid_z"]},
+    "minimap_grid_x": {"type": "panel", "name": "Vertical grid", "props": {
+      "anchor_x": "stretch", "anchor_y": "stretch", "layout": "row", "justify": "space-between", "align_items": "stretch",
+      "background": "#00000000", "border_width": 0},
+      "children": ["minimap_grid_x0", "minimap_grid_x1", "minimap_grid_x2", "minimap_grid_x3", "minimap_grid_x4", "minimap_grid_x5", "minimap_grid_x6"]},
+    "minimap_grid_x0": {"type": "panel", "name": "Start spacer", "props": {"width": 1, "background": "#00000000", "border_width": 0}},
+    "minimap_grid_x1": {"type": "panel", "name": "X −6", "props": {"width": 1, "background": "#FFFFFF1A", "border_width": 0}},
+    "minimap_grid_x2": {"type": "panel", "name": "X −3", "props": {"width": 1, "background": "#FFFFFF1A", "border_width": 0}},
+    "minimap_grid_x3": {"type": "panel", "name": "Center spacer", "props": {"width": 1, "background": "#00000000", "border_width": 0}},
+    "minimap_grid_x4": {"type": "panel", "name": "X +3", "props": {"width": 1, "background": "#FFFFFF1A", "border_width": 0}},
+    "minimap_grid_x5": {"type": "panel", "name": "X +6", "props": {"width": 1, "background": "#FFFFFF1A", "border_width": 0}},
+    "minimap_grid_x6": {"type": "panel", "name": "End spacer", "props": {"width": 1, "background": "#00000000", "border_width": 0}},
+    "minimap_grid_z": {"type": "panel", "name": "Horizontal grid", "props": {
+      "anchor_x": "stretch", "anchor_y": "stretch", "layout": "column", "justify": "space-between", "align_items": "stretch",
+      "background": "#00000000", "border_width": 0},
+      "children": ["minimap_grid_z0", "minimap_grid_z1", "minimap_grid_z2", "minimap_grid_z3", "minimap_grid_z4", "minimap_grid_z5", "minimap_grid_z6"]},
+    "minimap_grid_z0": {"type": "panel", "name": "Start spacer", "props": {"height": 1, "background": "#00000000", "border_width": 0}},
+    "minimap_grid_z1": {"type": "panel", "name": "Z −6", "props": {"height": 1, "background": "#FFFFFF1A", "border_width": 0}},
+    "minimap_grid_z2": {"type": "panel", "name": "Z −3", "props": {"height": 1, "background": "#FFFFFF1A", "border_width": 0}},
+    "minimap_grid_z3": {"type": "panel", "name": "Center spacer", "props": {"height": 1, "background": "#00000000", "border_width": 0}},
+    "minimap_grid_z4": {"type": "panel", "name": "Z +3", "props": {"height": 1, "background": "#FFFFFF1A", "border_width": 0}},
+    "minimap_grid_z5": {"type": "panel", "name": "Z +6", "props": {"height": 1, "background": "#FFFFFF1A", "border_width": 0}},
+    "minimap_grid_z6": {"type": "panel", "name": "End spacer", "props": {"height": 1, "background": "#00000000", "border_width": 0}},
     "hotbar": {
       "type": "panel",
       "name": "Skills",

@@ -49,7 +49,7 @@
 - [x] **R1-1 load-op 公共 API**：`vg_fbo_t::clear`（默认 true）。置 false 后 UI pass 以 `SDL_GPU_LOADOP_LOAD` 打开，HUD 直接 blend 在引擎已渲染的 swapchain 内容之上（`backends/vgui_renderer_sdl3.cpp` `begin_pass`）。
 - [x] **R1-2 引擎侧帧内编码接口**：`vgpu_current_command_buffer(ctx)` 返回 vgpu 当前命令缓冲（`vgpu_acquire_swapchain` 获取、`vgpu_render_frame` 提交），引擎可在两者之间用 `SDL_BlitGPUTexture` 把 3D 场景 blit 进 swapchain，保证 blit 与 UI pass 同一提交内有序；`vgpu_color_format(ctx)` 供离屏 FBO 与原生纹理借用对齐格式。
 - [x] **R1-3 UI→引擎纹理路径**：HUD 渲入离屏 FBO（`vgpu_create_fbo(ctx, w, h, nullptr)`），再经 `vgpu_texture_init_native/update_native` 把 `vgpu_fbo_color_texture()` 借为 ovg 纹理，由引擎合成 pass 当普通图像采样。
-- [x] **R1-4 HUD 示例**：[vgui_runtime_hud.cpp](../sample/vgui_runtime_hud.cpp)——编辑器 JSON 驱动血量/护盾、状态栏、技能栏、冷却条和准星；3D 场景和小地图由宿主绘制。M 切换两种合成模式，`--smoke` 渲染 40 帧后退出。
+- [x] **R1-4 HUD 示例**：[vgui_runtime_hud.cpp](../sample/vgui_runtime_hud.cpp)——编辑器 JSON 驱动血量/护盾、状态栏、技能栏、冷却条、准星与小地图底板和网格；3D 场景和小地图动态标记由宿主绘制。M 切换两种合成模式，`--smoke` 渲染 40 帧后退出。
 
 ### 4.1 帧顺序约束（运行时集成必读）
 
@@ -90,9 +90,11 @@ out/bin/x64d/vgui_runtime_hud.exe path/to/arena.vgui.package.json
 out/bin/x64d/vgui_runtime_hud.exe --smoke path/to/arena-delivery
 ```
 
-沿用模板中的运行时 ID：`hp`、`shield`、`ult`、`cooldown1` 至 `cooldown6` 是进度条（值域 0–1），`status` 是状态标签。`minimap` 是留给宿主绘图的纵向布局面板，`crosshair` 是下述准星面板；根节点保持 `absolute`，X/Y 和宽高为 0。技能栏贴底居中、小地图在安全区内、准星居全屏中心，这些规则都来自设计文件的 `anchor_x`、`anchor_y` 和 `anchor_safe_area`，宿主不再逐个控件计算坐标。自定义宿主提供视口尺寸、DPI 和逻辑单位的安全边距（`vgui_context_set_safe_area`），然后调用 `runtime::layout()`；与编辑器预览使用同一套布局规则。
+沿用模板中的运行时 ID：`hp`、`shield`、`ult`、`cooldown1` 至 `cooldown6` 是进度条（值域 0–1），`status` 是状态标签；`minimap` 和 `crosshair` 是下述两个面板。根节点保持 `absolute`，X/Y 和宽高为 0。技能栏贴底居中、小地图在安全区内、准星居全屏中心，这些规则都来自设计文件的 `anchor_x`、`anchor_y` 和 `anchor_safe_area`，宿主不再逐个控件计算坐标。自定义宿主提供视口尺寸、DPI 和逻辑单位的安全边距（`vgui_context_set_safe_area`），然后调用 `runtime::layout()`；与编辑器预览使用同一套布局规则。
 
 **准星**：默认模板用普通面板绘制四条短线和中心点，无需图片、运行时扩展或新 JSON 字段。`crosshair` 保留全屏居中锚点并关闭输入，因此非对称安全区不偏移准星，鼠标可以穿透到场景。与纯 C++ 自绘相比，设计者可以在编辑器修改每部分的颜色、大小和位置。为兼容以前导出的 HUD，示例宿主只在没有子节点的 `crosshair` 面板上追加原有绘制，画布可填满旧模板的纵向布局或新模板的绝对布局。只要有子节点，就完全按设计绘制；旧模板如果保留了自定义子节点或隐藏占位节点，也不再叠画宿主准星。要隐藏准星可关闭 `crosshair` 的可见性，不要删除全部子节点。示例以 1× 直接按帧缓冲像素布局，窗口移动到其他 DPI 的显示器时 SDL 仍转换输入坐标，但不单独缩放屏幕 HUD。`runtime_hud_design` 覆盖安全区、点击中心点选中其后的实体、空面板回退及隐藏子节点不回退；`ui_design_delivery` 以 1.5× DPI 检查设计稿和两种交付包里的五个准星部件。
+
+**小地图**：`minimap` 是可编辑底板，保留左下锚点和输入穿透；直接子面板 `minimap_plot` 使用绝对布局，其内容区是宿主和网格共享的绘图区。相较于固定坐标的网格，默认横纵网格用行列等间距布局随宽高独立伸展，四条可见线分别对应各轴的 −6、−3、+3、+6（标准线宽下中心偏差不超过 ⅓ 逻辑像素）。不新增控件类型、JSON 字段或图片资源。宿主在绘图区最后追加透明且不接收焦点或鼠标的画布，仅绘制玩家和实体标记；X、Z 的 −9 到 +9 分别映射到绘图区的宽、高。编辑器只预览静态部分。旧模板不含 `minimap_plot` 时继续使用原宿主底板、网格和标记；新模板即使隐藏网格也不回退。保留该 ID 时必须是 `minimap` 下的绝对布局面板，否则示例报错。验收：`runtime_hud_design` 观察非正方形绘图区的绘制顺序与坐标、旧绘制和隐藏网格，`ui_design_delivery` 检查两种交付包在 1.5× DPI 下的八条网格线。
 
 点击技能按钮会把 `hud.skill.1` 至 `hud.skill.6` 交给宿主；对应 Q/W/E/R/T/Y 快捷键，U 触发大招冷却，B 在 0、60、100 逻辑单位的安全边距间切换。宿主只挂载一次并更新实时进度，不写回设计。实体名牌和世界公告牌分别使用独立设计，见下文。`ctest -R '^runtime_hud_design$'` 无需打开窗口，检查技能动作、HUD 锚点、公告牌字段及名牌实例隔离、投影和输入穿透。
 

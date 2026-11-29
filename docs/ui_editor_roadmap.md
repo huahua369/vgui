@@ -129,6 +129,8 @@ cmake --build <build-dir> --target vgui_ui_designer
 
 在大纲展开 **Crosshair**，可分别改四条短线和中心点的颜色、大小和位置。切到 **运行** 预览即可看到准星；在默认设计画布上，居中的暂停弹窗也会显示，可能盖住准星。需要隐藏整组时关闭 **Crosshair** 的可见性；旧的空准星面板仍由 3D HUD 示例补画，兼容规则见 [运行时路线图](runtime_roadmap.md#43-用编辑器设计替换-hud)。
 
+小地图可在大纲里编辑：选 **Minimap** 改底板颜色，在 **Plot (host adds markers)** 下展开 **Vertical grid** 或 **Horizontal grid** 改网格线颜色。隐藏整层可切换可见性；只隐藏一条线时把它的背景色透明度设为 0，保留等距布局的占位。编辑器只显示底板和网格，玩家与实体标记在 3D HUD 示例里由宿主绘制。
+
 游戏示例的 3D 世界公告牌可单独编辑：[game-billboard.vgui.json](../sample/res/game-billboard.vgui.json)。它按 256×128 设计，可用模拟数据预览平均血量和法力，也能导出后通过 `vgui_runtime_hud --billboard PATH` 替换。世界位置、投影和拾取不写入设计稿，见 [运行时路线图](runtime_roadmap.md#可编辑的世界公告牌)。
 
 实体头顶名牌也可单独编辑：[game-nameplate.vgui.json](../sample/res/game-nameplate.vgui.json)。默认模板为 76×26，用 **视口…** 设为模板大小和 1× DPI 可按实际比例预览；在 **运行 → 模拟数据…** 可改姓名、血量、法力和选中状态。用 `vgui_runtime_hud --nameplate PATH` 替换模板，场景内每个实体各用一份实例。见 [模板字段约定](runtime_roadmap.md#可复用的实体头顶名牌)。

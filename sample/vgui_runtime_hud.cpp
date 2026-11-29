@@ -3,7 +3,7 @@
 // Uses vgui the way a 2D/3D game engine would at runtime -- the engine owns
 // the frame, vgui draws the overlaying HUD.  A phase0 3D scene (rotating cube
 // ring) renders first; the HUD on top is a regular retained vgui tree:
-// vitals (progress), a host-drawn minimap, an authored crosshair and a hotbar
+// vitals (progress), a minimap with live markers, a crosshair and a hotbar
 // with per-frame cooldown bars, all bound to simulated game state each frame.
 //
 // Two HUD compositing modes, toggled with M (see docs/runtime_roadmap.md R1):
@@ -20,7 +20,7 @@
 //
 // The screen HUD is loaded from an editor design or delivery package; the host
 // supplies safe-area insets, simulation values, action handlers and custom
-// minimap drawing. The design owns screen-space placement.
+// minimap markers. The design owns the minimap backdrop, grid and placement.
 // An independent design supplies the UI drawn on the world-space billboard.
 // Run with --smoke to render both modes or --check-design for a no-window check.
 
@@ -206,48 +206,56 @@ struct hud_state
 // HUD custom widgets
 // ---------------------------------------------------------------------------
 
-// Minimap: world XZ [-9,9] mapped onto the widget, player at the centre.
-static void draw_minimap(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
+static constexpr float kMinimapSpan = 18.0f; // World X/Z from -9 to +9.
+
+static void paint_minimap_markers(ovg_ctx_cb* cb, rvg_t* vg, const hud_state& st,
+	float cx, float cy, float scale_x, float scale_z)
+{
+	cb->set_source_rgba(vg, 0.95f, 0.30f, 0.25f, 1.0f);
+	for (int i = 0; i < kEntityCount; ++i)
+		cb->circle(vg, cx + st.ent_x[i] * scale_x, cy + st.ent_z[i] * scale_z, 3.0f);
+	cb->fill(vg);
+
+	cb->set_source_rgba(vg, 0.40f, 0.90f, 1.0f, 1.0f);
+	cb->move_to(vg, cx, cy - 6.0f);
+	cb->line_to(vg, cx - 4.5f, cy + 5.0f);
+	cb->line_to(vg, cx + 4.5f, cy + 5.0f);
+	cb->close_path(vg);
+	cb->fill(vg);
+}
+
+static void draw_minimap_markers(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 	float x, float y, float w, float h, float, void* user)
 {
-	hud_state* st = static_cast<hud_state*>(user);
+	paint_minimap_markers(cb, vg, *static_cast<const hud_state*>(user),
+		x + w * 0.5f, y + h * 0.5f, w / kMinimapSpan, h / kMinimapSpan);
+}
 
+static void draw_legacy_minimap(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
+	float x, float y, float w, float h, float, void* user)
+{
 	// Backdrop: translucent dark plate so the 3D scene stays visible.
 	cb->set_source_rgba(vg, 0.05f, 0.07f, 0.10f, 0.72f);
 	cb->rectangle(vg, x, y, w, h);
 	cb->fill(vg);
 
 	// Grid: one line every 3 world units.
-	const float world = 9.0f;
-	const float scale = w / (2.0f * world);
+	const float scale = w / kMinimapSpan; // Old templates used the width for both axes.
+	const float cx = x + w * 0.5f, cy = y + h * 0.5f;
 	cb->set_source_rgba(vg, 1.0f, 1.0f, 1.0f, 0.10f);
 	cb->set_line_width(vg, 1.0f);
 	for (int g = -6; g <= 6; g += 3)
 	{
 		if (g == 0) continue;
-		const float off = g * scale;
-		cb->move_to(vg, x + w * 0.5f + off, y);
-		cb->line_to(vg, x + w * 0.5f + off, y + h);
-		cb->move_to(vg, x, y + h * 0.5f + off);
-		cb->line_to(vg, x + w, y + h * 0.5f + off);
+		const float gx = cx + g * scale, gy = cy + g * scale;
+		cb->move_to(vg, gx, y);
+		cb->line_to(vg, gx, y + h);
+		cb->move_to(vg, x, gy);
+		cb->line_to(vg, x + w, gy);
 	}
 	cb->stroke(vg);
 
-	// Enemies.
-	cb->set_source_rgba(vg, 0.95f, 0.30f, 0.25f, 1.0f);
-	for (int i = 0; i < kEntityCount; ++i)
-		cb->circle(vg, x + w * 0.5f + st->ent_x[i] * scale,
-			y + h * 0.5f + st->ent_z[i] * scale, 3.0f);
-	cb->fill(vg);
-
-	// Player: a facing triangle at the centre.
-	cb->set_source_rgba(vg, 0.40f, 0.90f, 1.0f, 1.0f);
-	const float cx = x + w * 0.5f, cy = y + h * 0.5f;
-	cb->move_to(vg, cx, cy - 6.0f);
-	cb->line_to(vg, cx - 4.5f, cy + 5.0f);
-	cb->line_to(vg, cx + 4.5f, cy + 5.0f);
-	cb->close_path(vg);
-	cb->fill(vg);
+	paint_minimap_markers(cb, vg, *static_cast<const hud_state*>(user), cx, cy, scale, scale);
 }
 
 // Compatibility for older designs that delegated the whole reticle to the host.
@@ -651,13 +659,34 @@ static bool build_hud(hud_state* st, const hud_input& input, const hud_input& na
 		vgui_custom_set_draw(canvas, draw, st);
 		return canvas;
 	};
-	add_canvas(minimap, draw_minimap);
+	const auto stretch = [](vgui_widget* canvas) {
+		vgui_widget_set_anchor(canvas, VGUI_ANCHOR_STRETCH, VGUI_ANCHOR_STRETCH, 0, 0, 0);
+	};
+	if (const auto plot_node = document.nodes.find("minimap_plot"); plot_node != document.nodes.end())
+	{
+		auto* plot = st->design->widget("minimap_plot");
+		const auto& props = plot_node->second.props;
+		const auto layout = props.find("layout");
+		if (!plot || vgui_widget_get_kind(plot) != VGUI_PANEL || vgui_widget_get_parent(plot) != minimap ||
+			(layout != props.end() && std::get<std::string>(layout->second) != "absolute"))
+		{
+			std::fputs("hud: 'minimap_plot' must be an absolute-layout panel directly under 'minimap'\n", stderr);
+			return false;
+		}
+		// Append after the grid. Hidden or deleted grid layers must not bring back the old artwork.
+		auto* markers = add_canvas(plot, draw_minimap_markers);
+		stretch(markers);
+		// VGUI_CUSTOM inherits panel chrome and keyboard focus by default.
+		vgui_widget_set_background(markers, 0);
+		vgui_widget_set_border(markers, 0, 0);
+		vgui_widget_set_focusable(markers, 0);
+		vgui_widget_set_input_enabled(markers, 0);
+	}
+	else
+		add_canvas(minimap, draw_legacy_minimap);
 	// Authored marks replace the legacy drawing, even if they are all hidden.
 	if (document.nodes.at("crosshair").children.empty())
-	{
-		auto* canvas = add_canvas(crosshair, draw_legacy_crosshair);
-		vgui_widget_set_anchor(canvas, VGUI_ANCHOR_STRETCH, VGUI_ANCHOR_STRETCH, 0, 0, 0);
-	}
+		stretch(add_canvas(crosshair, draw_legacy_crosshair));
 
 	// R5-2 world picking: clicks that miss every widget land on the root
 	// panel; the handler unprojects them into the scene and selects the
@@ -1065,6 +1094,122 @@ static void draw_status(hud_state* st, FpsCounter* fps, float upms, float drawms
 	vgui_widget_set_text(st->status, text);
 }
 
+// Observe the actual minimap paint rather than inferring it from widget kinds.
+struct minimap_paint
+{
+	int plate_fills = 0, borders = 0, markers = 0, entity_fills = 0, player_fills = 0;
+	bool legacy_plate = false, legacy_grid = false, grid_over_markers = false;
+	std::vector<ui::pixel_rect> grid;
+	std::vector<glm::vec2> legacy_grid_starts;
+	glm::vec2 first_marker{};
+};
+
+struct minimap_draw_probe
+{
+	enum class paint { none, solid, legacy_plate, legacy_grid, entity, player };
+	inline static minimap_draw_probe* active = nullptr; // Synchronous, single-threaded self-test.
+	const std::unique_ptr<ovg_ctx_cb, decltype(&free_ctx_cb)> base{new_ctx_cb(), &free_ctx_cb};
+	ovg_ctx_cb trace = *base; // Outlives the tested contexts, which borrow this table.
+	minimap_paint result;
+	ui::pixel_rect plot{};
+	std::optional<ui::pixel_rect> path_rect;
+	paint source = paint::none;
+	uint32_t argb = 0;
+	float line_width = 0;
+	int player_vertices = 0;
+
+	minimap_draw_probe()
+	{
+		trace.rectangle = [](rvg_t* vg, float x, float y, float w, float h) {
+			active->path_rect = ui::pixel_rect{x, y, w, h};
+			active->base->rectangle(vg, x, y, w, h);
+		};
+		trace.set_source_color = [](rvg_t* vg, uint32_t color) {
+			active->source = paint::solid;
+			active->argb = color;
+			active->base->set_source_color(vg, color);
+		};
+		trace.set_source_rgba = [](rvg_t* vg, float r, float g, float b, float a) {
+			auto& p = *active;
+			p.source = r == .05f && g == .07f && b == .10f && a == .72f ? paint::legacy_plate :
+				r == 1.f && g == 1.f && b == 1.f && a == .10f ? paint::legacy_grid :
+				r == .95f && g == .30f && b == .25f && a == 1.f ? paint::entity :
+				r == .40f && g == .90f && b == 1.f && a == 1.f ? paint::player : paint::none;
+			p.base->set_source_rgba(vg, r, g, b, a);
+		};
+		trace.set_line_width = [](rvg_t* vg, float width) {
+			active->line_width = width;
+			active->base->set_line_width(vg, width);
+		};
+		trace.move_to = [](rvg_t* vg, float x, float y) {
+			auto& p = *active;
+			if (p.source == paint::legacy_grid) p.result.legacy_grid_starts.push_back({x, y});
+			if (p.source == paint::player) p.player_vertices = 1;
+			p.base->move_to(vg, x, y);
+		};
+		trace.line_to = [](rvg_t* vg, float x, float y) {
+			auto& p = *active;
+			if (p.source == paint::player && p.player_vertices > 0) ++p.player_vertices;
+			p.base->line_to(vg, x, y);
+		};
+		trace.circle = [](rvg_t* vg, float x, float y, float radius) {
+			auto& p = *active;
+			if (p.source == paint::entity && radius == 3.0f && p.result.markers++ == 0)
+				p.result.first_marker = {x, y};
+			p.base->circle(vg, x, y, radius);
+		};
+		trace.fill = [](rvg_t* vg) {
+			auto& p = *active;
+			if (p.source == paint::legacy_plate && p.path_rect && p.covers_plot(*p.path_rect, 0))
+				p.result.legacy_plate = true;
+			if (p.source == paint::solid && p.path_rect)
+			{
+				if (p.argb >> 24 && p.covers_plot(*p.path_rect, 0)) ++p.result.plate_fills;
+				if (p.argb == 0x1AFFFFFFu)
+				{
+					p.result.grid.push_back(*p.path_rect);
+					p.result.grid_over_markers |= p.result.entity_fills > 0 || p.result.player_fills > 0;
+				}
+			}
+			if (p.source == paint::entity) ++p.result.entity_fills;
+			if (p.source == paint::player && p.player_vertices == 3) ++p.result.player_fills;
+			p.player_vertices = 0;
+			p.path_rect.reset();
+			p.base->fill(vg);
+		};
+		trace.stroke = [](rvg_t* vg) {
+			auto& p = *active;
+			if (p.source == paint::legacy_grid) p.result.legacy_grid = true;
+			if (p.source == paint::solid && p.path_rect && p.covers_plot(*p.path_rect, p.line_width * .5f))
+				++p.result.borders;
+			p.path_rect.reset();
+			p.base->stroke(vg);
+		};
+	}
+
+	bool covers_plot(ui::pixel_rect box, float inset) const
+	{
+		return box.x == plot.x + inset && box.y == plot.y + inset &&
+			box.width == plot.width - 2 * inset && box.height == plot.height - 2 * inset;
+	}
+
+	minimap_paint measure(hud_state& st, ui::pixel_rect area)
+	{
+		result = {};
+		plot = area;
+		path_rect.reset();
+		source = paint::none;
+		player_vertices = 0;
+		const std::unique_ptr<rvg_t, decltype(base->destroy_rvg)> vg(base->new_rvg(base->ac), base->destroy_rvg);
+		vg->width = st.last_w;
+		vg->height = st.last_h;
+		active = this;
+		vgui_draw(st.ui, &trace, vg.get());
+		active = nullptr;
+		return std::move(result);
+	}
+};
+
 static int check_hud(const hud_input& input, const hud_input& billboard, const hud_input& nameplate, bool bundled_hud)
 {
 	hud_state st;
@@ -1111,13 +1256,31 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 			near(hotbar.x + hotbar.width * 0.5f, (left + safe_right) * 0.5f) &&
 			near(safe_bottom - hotbar.y - hotbar.height, hotbar_margin),
 			"hotbar must be bottom-centered in the safe area, with authored size and margin");
-		const auto minimap = rect(st.design->widget("minimap"));
-		check(same_size(minimap, initial_minimap) &&
+		auto* map = st.design->widget("minimap");
+		const auto minimap = rect(map);
+		const bool map_visible = vgui_widget_get_visible(map);
+		check(!map_visible || (same_size(minimap, initial_minimap) &&
 			near(minimap.x - left, initial_minimap.x) &&
 			near(safe_bottom - minimap.y - minimap.height, minimap_margin) &&
 			minimap.x >= left && minimap.x + minimap.width <= safe_right &&
-			minimap.y >= top && minimap.y + minimap.height <= safe_bottom,
+			minimap.y >= top && minimap.y + minimap.height <= safe_bottom),
 			"minimap must keep its lower-left margins inside the safe area");
+		auto* plot = st.design->widget("minimap_plot");
+		auto* marker_parent = plot ? plot : map;
+		const auto marker_count = vgui_widget_get_child_count(marker_parent);
+		auto* markers = marker_count ? vgui_widget_get_child(marker_parent, marker_count - 1) : nullptr;
+		const auto canvas = rect(markers);
+		const auto area = rect(marker_parent);
+		check(markers && vgui_widget_get_kind(markers) == VGUI_CUSTOM, "host markers must draw after the design artwork");
+		if (bundled_hud)
+		{
+			check(plot && marker_count == 3 && same_size(canvas, area) && near(canvas.x, area.x) && near(canvas.y, area.y) &&
+				same_size(area, minimap) && near(area.x, minimap.x) && near(area.y, minimap.y),
+				"default minimap must fill its plate with authored grid and the host marker canvas");
+			check(!vgui_widget_get_focusable(markers), "minimap markers must not take keyboard focus");
+			check(vgui_hit_test(st.ui, minimap.x + minimap.width * .5f, minimap.y + minimap.height * .5f) ==
+				st.design->widget(input.content.design.root), "minimap and its markers must not intercept scene input");
+		}
 		auto* crosshair = st.design->widget("crosshair");
 		const auto reticle = rect(crosshair);
 		const bool reticle_visible = vgui_widget_get_visible(crosshair);
@@ -1160,6 +1323,81 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 	};
 
 	check_layout(1600, 900, {});
+	if (bundled_hud)
+	{
+		// Exercise the actual callback and paint order on a non-square map.
+		auto variant = input;
+		auto& nodes = variant.content.design.nodes;
+		auto& map = nodes.at("minimap");
+		map.props["width"] = 216.0;
+		map.props["height"] = 126.0;
+		minimap_draw_probe probe;
+		hud_state radar;
+		if (build_hud(&radar, variant, nameplate, nullptr, nullptr))
+		{
+			radar.ent_x[0] = -6.0f;
+			radar.ent_z[0] = 3.0f;
+			const auto area = rect(radar.design->widget("minimap_plot"));
+			const auto paint = probe.measure(radar, area);
+			check(near(area.width, 216.f) && near(area.height, 126.f) && paint.markers == kEntityCount &&
+				near(paint.first_marker.x, area.x + 36.f) && near(paint.first_marker.y, area.y + 84.f),
+				"non-square minimap must map X and Z using the plot's width and height independently");
+			check(paint.plate_fills == 1 && paint.borders == 0 && paint.grid.size() == 8 &&
+				paint.entity_fills == 1 && paint.player_fills == 1 && !paint.grid_over_markers &&
+				!paint.legacy_grid && !paint.legacy_plate, "minimap must draw only one authored plate, then grid, then markers");
+			for (bool vertical : {true, false})
+				for (int tick : {1, 2, 4, 5})
+					check(std::ranges::any_of(paint.grid, [&](const ui::pixel_rect& line) {
+						const float length = vertical ? area.width : area.height;
+						const float start = (length - 1.f) * tick / 6.f;
+						return vertical ? near(line.x, area.x + start) && near(line.y, area.y) &&
+							near(line.width, 1.f) && near(line.height, area.height) :
+							near(line.x, area.x) && near(line.y, area.y + start) &&
+							near(line.width, area.width) && near(line.height, 1.f);
+					}), "non-square minimap must draw every grid line at its authored fraction");
+
+			for (const auto* layer : {"minimap_grid_x", "minimap_grid_z"})
+				vgui_widget_set_visible(radar.design->widget(layer), 0);
+			const auto without_grid = probe.measure(radar, area);
+			check(without_grid.markers == kEntityCount && without_grid.player_fills == 1 && without_grid.grid.empty() &&
+				without_grid.plate_fills == 1 && !without_grid.legacy_plate && !without_grid.legacy_grid,
+				"hiding the authored grid must leave markers without bringing back legacy artwork");
+		}
+		else
+			check(false, "could not mount the non-square minimap fixture");
+		destroy_hud(&radar);
+
+		std::vector<std::string> erase = std::exchange(map.children, {"legacy_spacer"});
+		while (!erase.empty())
+		{
+			auto node = nodes.extract(erase.back());
+			erase.pop_back();
+			erase.insert(erase.end(), node.mapped().children.begin(), node.mapped().children.end());
+		}
+		map.props["layout"] = std::string("column");
+		map.props["background"] = std::string("#00000000");
+		nodes.emplace("legacy_spacer", ui::node{"panel", {}, {{"height", 8.0}}, {}});
+		hud_state legacy;
+		if (build_hud(&legacy, variant, nameplate, nullptr, nullptr))
+		{
+			auto* panel = legacy.design->widget("minimap");
+			auto* markers = vgui_widget_get_child(panel, 1);
+			const auto area = rect(markers);
+			legacy.ent_z[0] = 3.0f;
+			const auto paint = probe.measure(legacy, area);
+			const float line_y = area.y + area.height * .5f + 36.f; // The old grid uses width on both axes.
+			check(vgui_widget_get_child(panel, 0) == legacy.design->widget("legacy_spacer") &&
+				near(area.width, 216.f) && near(area.height, 118.f) &&
+				paint.legacy_plate && paint.legacy_grid && paint.markers == kEntityCount &&
+				near(paint.first_marker.y, line_y) &&
+				std::ranges::any_of(paint.legacy_grid_starts, [&](glm::vec2 p) {
+					return near(p.x, area.x) && near(p.y, line_y);
+				}), "legacy non-square minimap must retain its children and width-based grid and markers");
+		}
+		else
+			check(false, "could not mount the legacy minimap fixture");
+		destroy_hud(&legacy);
+	}
 	auto* skill = st.design->widget("skill1");
 	check(skill && vgui_widget_get_kind(skill) == VGUI_BUTTON, "expected a mounted skill1 button");
 	if (skill && vgui_widget_get_kind(skill) == VGUI_BUTTON)

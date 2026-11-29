@@ -477,6 +477,25 @@ void test_hud_delivery() {
         check(radar.x >= 44 * 1.5f && radar.y + radar.height <= (720 - 30) * 1.5f &&
             reticle.x + reticle.width * .5f == 1720 * .75f && reticle.y + reticle.height * .5f == 720 * .75f,
             "delivered HUD must respect safe-area insets without displacing the reticle");
+        auto* plot = runtime.widget("minimap_plot");
+        check(plot && vgui_widget_get_parent(plot) == runtime.widget("minimap") &&
+            vgui_widget_get_child_count(plot) == 2, "the delivered plot must contain its two grid layers without a host");
+        ui::pixel_rect bounds{};
+        vgui_widget_get_rect(plot, &bounds.x, &bounds.y, &bounds.width, &bounds.height);
+        check(same_rect(bounds, radar), "minimap artwork must fill the plate");
+        for (const char axis : {'x', 'z'}) {
+            for (int tick : {1, 2, 4, 5}) {
+                const auto id = "minimap_grid_"s + axis + std::to_string(tick);
+                auto* line = runtime.widget(id);
+                check(line && vgui_widget_get_visible(line), "missing visible grid line: "s + id);
+                ui::pixel_rect actual{};
+                vgui_widget_get_rect(line, &actual.x, &actual.y, &actual.width, &actual.height);
+                const float t = tick / 6.f;
+                const float x = (bounds.width - 1.5f) * t, y = (bounds.height - 1.5f) * t;
+                check(same_rect(actual, axis == 'x' ? ui::pixel_rect{bounds.x + x, bounds.y, 1.5f, bounds.height} :
+                    ui::pixel_rect{bounds.x, bounds.y + y, bounds.width, 1.5f}), "grid line must scale with the minimap: "s + id);
+            }
+        }
         constexpr std::pair<const char*, ui::pixel_rect> marks[]{
             {"crosshair_left", {-12, -1, 7, 2}}, {"crosshair_right", {5, -1, 7, 2}},
             {"crosshair_top", {-1, -12, 2, 7}}, {"crosshair_bottom", {-1, 5, 2, 7}},
