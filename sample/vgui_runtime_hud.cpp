@@ -743,12 +743,11 @@ static glm::vec3 nameplate_anchor(const hud_state* st, int index)
 	return {st->ent_x[index], kNameplateAnchorY, st->ent_z[index]};
 }
 
-// Projects an entity's world anchor (above the cube) into screen coordinates.
-// The caller checks the projected bounds against the viewport.
-static bool project_entity(const hud_state* st, int index, const glm::mat4& view_projection, int cw, int ch,
+// The caller checks the projected point or bounds against the viewport.
+static bool project_point(glm::vec3 point, const glm::mat4& view_projection, int cw, int ch,
 	float* out_x, float* out_y, float* out_depth = nullptr)
 {
-	const glm::vec4 clip = view_projection * glm::vec4(nameplate_anchor(st, index), 1.0f);
+	const glm::vec4 clip = view_projection * glm::vec4(point, 1.0f);
 	if (!std::isfinite(clip.w) || clip.w <= 0.05f)
 		return false;
 	const float ndc_x = clip.x / clip.w;
@@ -762,7 +761,7 @@ static bool project_entity(const hud_state* st, int index, const glm::mat4& view
 
 static bool project_entity(const hud_state* st, int index, int cw, int ch, float* out_x, float* out_y)
 {
-	return project_entity(st, index, build_view_projection(st, cw, ch), cw, ch, out_x, out_y);
+	return project_point(nameplate_anchor(st, index), build_view_projection(st, cw, ch), cw, ch, out_x, out_y);
 }
 
 static std::optional<ui::pixel_rect> clip_to_viewport(ui::pixel_rect r, int cw, int ch)
@@ -794,31 +793,35 @@ static std::optional<ui::pixel_rect> project_billboard(const glm::mat4& projecti
 	return clip_to_viewport({x - width * 0.5f, y - height * 0.5f, width, height}, cw, ch);
 }
 
-static bool cube_blocks_anchor(glm::vec3 eye, glm::vec3 anchor, glm::vec3 center, float yaw, float start)
+static std::optional<float> first_cube_surface(glm::vec3 origin, glm::vec3 direction,
+	glm::vec3 center, float yaw, float start, float end)
 {
-	// Inverse yaw puts the sight line into the rendered cube's local axes.
+	// Inverse yaw puts the ray into the rendered cube's local axes.
 	const float c = std::cos(yaw), s = std::sin(yaw);
 	const auto local = [=](glm::vec3 p) {
 		return glm::vec3{c * p.x - s * p.z, p.y, s * p.x + c * p.z};
 	};
-	const auto origin = local(eye - center), direction = local(anchor - eye);
+	origin = local(origin - center);
+	direction = local(direction);
 	float entry = -std::numeric_limits<float>::infinity(), exit = -entry;
 	for (int axis = 0; axis < 3; ++axis)
 	{
 		if (direction[axis] == 0)
 		{
-			if (std::abs(origin[axis]) > kEntityHalfExtent) return false;
+			if (std::abs(origin[axis]) > kEntityHalfExtent) return std::nullopt;
 			continue; // Parallel to the slab and within it.
 		}
 		const float a = (-kEntityHalfExtent - origin[axis]) / direction[axis];
 		const float b = ( kEntityHalfExtent - origin[axis]) / direction[axis];
 		entry = std::max(entry, std::min(a, b));
 		exit = std::min(exit, std::max(a, b));
-		if (entry > exit) return false;
+		if (entry > exit) return std::nullopt;
 	}
 	// Test actual surfaces, not the portion of the ray inside the solid.
-	// If the entry is before the near boundary, the exit can still block.
-	return (entry >= start && entry < 1.0f) || (exit >= start && exit < 1.0f);
+	// If the entry is before start, the exit may still lie within [start, end).
+	if (entry >= start && entry < end) return entry;
+	if (exit >= start && exit < end) return exit;
+	return std::nullopt;
 }
 
 static bool nameplate_occluded(const hud_state* st, int entity, float depth)
@@ -829,7 +832,8 @@ static bool nameplate_occluded(const hud_state* st, int entity, float depth)
 	const glm::vec3 eye{st->cam_eye[0], st->cam_eye[1], st->cam_eye[2]};
 	const auto anchor = nameplate_anchor(st, entity);
 	for (int other = 0; other < kEntityCount; ++other)
-		if (other != entity && cube_blocks_anchor(eye, anchor, entity_center(st, other), entity_yaw(st, other), start))
+		if (other != entity &&
+			first_cube_surface(eye, anchor - eye, entity_center(st, other), entity_yaw(st, other), start, 1.0f))
 			return true;
 	return false;
 }
@@ -875,7 +879,7 @@ static bool update_nameplates(hud_state* st, int cw, int ch)
 	for (int i = 0; i < kEntityCount; ++i)
 	{
 		float sx = 0, sy = 0, depth = 0;
-		if (!project_entity(st, i, view_projection, cw, ch, &sx, &sy, &depth)) continue;
+		if (!project_point(nameplate_anchor(st, i), view_projection, cw, ch, &sx, &sy, &depth)) continue;
 		// Clip for overlap detection only; draw at the original projected position.
 		const float x = sx - st->plate_width * 0.5f, y = sy - st->plate_height - 4.0f;
 		const ui::pixel_rect bounds{x, y, st->plate_width, st->plate_height};
@@ -901,38 +905,31 @@ static bool update_nameplates(hud_state* st, int cw, int ch)
 	return true;
 }
 
-// R5-2 world picking: unproject the screen point into a camera ray and
-// hit-test it against the entities' bounding spheres; returns the nearest
-// hit or -1.
+// Pick the closest cube surface on the near-to-far segment.
 static int pick_unit(const hud_state* st, float mx, float my)
 {
+	if (!(mx >= 0 && my >= 0 && mx < st->last_w && my < st->last_h))
+		return -1;
 	const glm::mat4 inv = glm::inverse(build_view_projection(st,
 		st->last_w, st->last_h));
 	const float ndc_x = 2.0f * mx / (float)st->last_w - 1.0f;
 	const float ndc_y = 2.0f * my / (float)st->last_h - 1.0f;
-	glm::vec4 p0 = inv * glm::vec4(ndc_x, ndc_y, -1.0f, 1.0f);
-	glm::vec4 p1 = inv * glm::vec4(ndc_x, ndc_y, 1.0f, 1.0f);
-	if (p0.w == 0.0f || p1.w == 0.0f)
+	// The right-handed ZO projection puts the near/far planes at 0 and 1.
+	const glm::vec4 p0 = inv * glm::vec4(ndc_x, ndc_y, 0.0f, 1.0f);
+	const glm::vec4 p1 = inv * glm::vec4(ndc_x, ndc_y, 1.0f, 1.0f);
+	if (!(p0.w > 0.0f && p1.w > 0.0f))
 		return -1;
 	const glm::vec3 origin(p0 / p0.w);
-	const glm::vec3 far_point(p1 / p1.w);
-	glm::vec3 dir = far_point - origin;
-	const float dir_len = glm::length(dir);
-	if (dir_len < 1e-6f)
-		return -1;
-	dir /= dir_len;
+	const glm::vec3 direction = glm::vec3(p1 / p1.w) - origin;
 
 	int best = -1;
-	float best_t = dir_len;
+	float best_t = 1.0f;
 	for (int i = 0; i < kEntityCount; ++i)
 	{
-		// Cube half-diagonal is ~0.7 at scale 0.8; 0.9 keeps clicks forgiving.
-		float t = 0.0f;
-		if (glm::intersectRaySphere(origin, dir,
-			glm::vec3(st->ent_x[i], 0.5f, st->ent_z[i]), 0.9f, t)
-			&& t < best_t)
+		if (const auto hit = first_cube_surface(origin, direction, entity_center(st, i),
+			entity_yaw(st, i), 0.0f, best_t))
 		{
-			best_t = t;
+			best_t = *hit;
 			best = i;
 		}
 	}
@@ -1674,6 +1671,42 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 	st.cam_target[2] = 16;
 	check(!board_at(1000, 600), "billboard: a board behind the camera must not reserve space");
 
+	// With a level camera and 90-degree vertical FOV, one world unit at
+	// depth 9 spans half the viewport height divided by 9 pixels.
+	hud_state picking;
+	picking.last_w = kInitialWidth;
+	picking.last_h = kInitialHeight;
+	picking.cam_eye[1] = picking.cam_target[1] = kEntityCenterY;
+	picking.cam_fov = 90.0f;
+	const auto pick = [&](float world_x = 0.0f) {
+		return pick_unit(&picking, kInitialWidth * 0.5f + world_x * kInitialHeight / 18.0f, kInitialHeight * 0.5f);
+	};
+	std::ranges::fill(picking.ent_z, 20.0f);
+	picking.ent_z[0] = 0;
+	picking.ent_x[0] = 0.85f; // Outside the flat face, inside the old 0.9 sphere.
+	check(pick() == -1, "picking: a gap beside an axis-aligned cube must miss");
+	picking.ent_x[0] = 0;
+	check(pick() == 0 && pick(1.02f) == -1, "picking: hit the face but not beyond its edge");
+	picking.time = 0.7853981634f / 0.8f;
+	check(pick(1.02f) == 0, "picking: the same click must hit the rotated corner");
+	picking.ent_z[1] = 0.2f;
+	check(pick() == 0, "picking: the nearest surface wins even when its center is farther away");
+	picking.ent_z[1] = 2;
+	check(pick() == 1, "picking: a foreground cube must win over a lower-index cube");
+	picking.ent_z[1] = 0;
+	picking.time = -0.625f; // Opposite yaws (-0.5 and +0.5) hit at the same axial distance.
+	check(pick() == 0, "picking: ties must consistently keep the lower index");
+	picking.ent_z[1] = -93;
+	picking.ent_z[0] = 9.725f;
+	picking.time = 0;
+	check(pick() == -1, "picking: ignore surfaces before the near plane and beyond the far plane");
+	picking.ent_z[0] = 9.65f; // The camera starts inside; only the exit lies in range.
+	check(pick() == 0, "picking: hit the exit surface when the entry is before the near plane");
+	check(first_cube_surface({0, 0, -kEntityHalfExtent}, {0, 0, 1}, {}, 0, 0, 1) == 0.0f,
+		"picking: include a surface exactly at the start of the segment");
+	check(!first_cube_surface({}, {0, 0, kEntityHalfExtent}, {}, 0, 0, 1),
+		"picking: exclude a surface exactly at the end of the segment");
+
 	if (bundled_hud && st.design->widget("selection_panel") && st.design->widget("selection_name") &&
 		st.design->widget("selection_hp") && st.design->widget("selection_mana"))
 	{
@@ -1903,7 +1936,8 @@ int main(int argc, char** argv)
 
 		st.design->service_modals();
 		apply_hud_actions(&st);
-		simulate(&st, delta);
+		// Keep the smoke test's click pose independent of GPU and window startup time.
+		simulate(&st, smoke ? 1.0f / 60.0f : delta);
 		if (!publish_selection(&st) || !update_nameplates(&st, cw, ch) || !publish_billboard(&st))
 		{
 			std::fputs("hud: could not publish world UI data\n", stderr);
@@ -1995,17 +2029,12 @@ int main(int argc, char** argv)
 			// (vg->width, ui_fbo reset, native texture rebind).
 			if (smoke_frames == 10)
 				SDL_SetWindowSize(form->window, 1000, 700);
-			// R5-2 self-test: click on the first on-screen entity's projected
-			// anchor, expect it selected; then right-click to deselect.
+			// Click the first cube's center, not the nameplate above it.
 			if (smoke_frames == 14)
 			{
 				float px = 0.0f, py = 0.0f;
-				int target = -1;
-				for (int i = 0; i < kEntityCount && target < 0; ++i)
-					if (project_entity(&st, i, st.last_w, st.last_h, &px, &py) &&
-						px >= 0 && px < st.last_w && py >= 0 && py < st.last_h)
-						target = i;
-				if (target >= 0)
+				const auto pv = build_view_projection(&st, cw, ch);
+				if (project_point(entity_center(&st, 0), pv, cw, ch, &px, &py))
 				{
 					vgui_input_mouse_move(st.ui, px, py);
 					vgui_input_mouse_down(st.ui, 1, px, py, 0);
@@ -2014,7 +2043,7 @@ int main(int argc, char** argv)
 			}
 			if (smoke_frames == 15)
 			{
-				const bool pass = st.selected >= 0 && smoke_selection_matches();
+				const bool pass = st.selected == 0 && smoke_selection_matches();
 				ok = ok && pass;
 				std::printf("pick self-test: %s (selected=%d)\n", pass ? "ok" : "FAIL", st.selected);
 			}
