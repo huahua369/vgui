@@ -62,6 +62,8 @@ static constexpr int kEntityCount = 12;
 static constexpr float kEntityCenterY = 0.5f, kEntityHalfExtent = 0.8f, kNameplateAnchorY = 1.35f;
 static constexpr float kHudNearPlane = 0.1f; // Same projection as phase0.
 static constexpr int kBillboardWidth = 256, kBillboardHeight = 128;
+static constexpr float kBillboardCenter[3] = {0.0f, 3.4f, 0.0f};
+static constexpr float kBillboardWorldWidth = 3.2f, kBillboardWorldHeight = 1.6f;
 static constexpr char kArenaHealth[] = "arena.hp_ratio", kArenaMana[] = "arena.mana_ratio";
 enum plate_field { plate_name, plate_health, plate_mana, plate_selected };
 static constexpr std::array<std::string_view, 4> kPlateFields{
@@ -670,18 +672,25 @@ static void destroy_hud(hud_state* st)
 	st->design_fonts.clear();
 }
 
-// Builds the same view-projection the phase0 camera renders with (RH_ZO
-// projection with a Y flip, see phase0_renderer.cpp camera_matrices).
-static glm::mat4 build_view_projection(const hud_state* st, int cw, int ch)
+// Match the phase0 camera (RH_ZO projection with a Y flip).
+static glm::mat4 hud_projection(const hud_state* st, int cw, int ch)
 {
-	glm::mat4 proj = glm::perspectiveRH_ZO(glm::radians(st->cam_fov),
+	return glm::perspectiveRH_ZO(glm::radians(st->cam_fov),
 		ch > 0 ? (float)cw / (float)ch : 1.0f, kHudNearPlane, 100.0f)
 		* glm::scale(glm::mat4(1.0f), glm::vec3(1.0f, -1.0f, 1.0f));
-	glm::mat4 view = glm::lookAt(
+}
+
+static glm::mat4 hud_view(const hud_state* st)
+{
+	return glm::lookAt(
 		glm::vec3(st->cam_eye[0], st->cam_eye[1], st->cam_eye[2]),
 		glm::vec3(st->cam_target[0], st->cam_target[1], st->cam_target[2]),
 		glm::vec3(0.0f, 1.0f, 0.0f));
-	return proj * view;
+}
+
+static glm::mat4 build_view_projection(const hud_state* st, int cw, int ch)
+{
+	return hud_projection(st, cw, ch) * hud_view(st);
 }
 
 static glm::vec3 entity_center(const hud_state* st, int index)
@@ -701,11 +710,10 @@ static glm::vec3 nameplate_anchor(const hud_state* st, int index)
 
 // Projects an entity's world anchor (above the cube) into screen coordinates.
 // The caller checks the projected bounds against the viewport.
-static bool project_entity(const hud_state* st, int index, int cw, int ch,
+static bool project_entity(const hud_state* st, int index, const glm::mat4& view_projection, int cw, int ch,
 	float* out_x, float* out_y, float* out_depth = nullptr)
 {
-	const glm::vec4 clip = build_view_projection(st, cw, ch)
-		* glm::vec4(nameplate_anchor(st, index), 1.0f);
+	const glm::vec4 clip = view_projection * glm::vec4(nameplate_anchor(st, index), 1.0f);
 	if (!std::isfinite(clip.w) || clip.w <= 0.05f)
 		return false;
 	const float ndc_x = clip.x / clip.w;
@@ -715,6 +723,40 @@ static bool project_entity(const hud_state* st, int index, int cw, int ch,
 	// The RH perspective projection stores -view_z in clip.w.
 	if (out_depth) *out_depth = clip.w;
 	return std::isfinite(*out_x) && std::isfinite(*out_y);
+}
+
+static bool project_entity(const hud_state* st, int index, int cw, int ch, float* out_x, float* out_y)
+{
+	return project_entity(st, index, build_view_projection(st, cw, ch), cw, ch, out_x, out_y);
+}
+
+static std::optional<ui::pixel_rect> clip_to_viewport(ui::pixel_rect r, int cw, int ch)
+{
+	const float left = std::max(r.x, 0.0f), top = std::max(r.y, 0.0f);
+	const float right = std::min(r.x + r.width, float(cw)), bottom = std::min(r.y + r.height, float(ch));
+	if (!(left < right && top < bottom)) return std::nullopt;
+	return ui::pixel_rect{left, top, right - left, bottom - top};
+}
+
+static bool screen_rects_overlap(const ui::pixel_rect& a, const ui::pixel_rect& b)
+{
+	return a.x < b.x + b.width && b.x < a.x + a.width &&
+		a.y < b.y + b.height && b.y < a.y + a.height;
+}
+
+static std::optional<ui::pixel_rect> project_billboard(const glm::mat4& projection,
+	const glm::mat4& view_projection, int cw, int ch)
+{
+	const glm::vec4 clip = view_projection *
+		glm::vec4(kBillboardCenter[0], kBillboardCenter[1], kBillboardCenter[2], 1.0f);
+	if (!std::isfinite(clip.w) || clip.w <= 0) return std::nullopt;
+	const float x = (clip.x / clip.w * 0.5f + 0.5f) * cw;
+	const float y = (clip.y / clip.w * 0.5f + 0.5f) * ch;
+	// Phase0 aligns the quad to the camera's right and up. All corners
+	// share the center's view depth; use the projection before view rotation.
+	const float width = std::abs(projection[0][0]) * cw * 0.5f * kBillboardWorldWidth / clip.w;
+	const float height = std::abs(projection[1][1]) * ch * 0.5f * kBillboardWorldHeight / clip.w;
+	return clip_to_viewport({x - width * 0.5f, y - height * 0.5f, width, height}, cw, ch);
 }
 
 static bool cube_blocks_anchor(glm::vec3 eye, glm::vec3 anchor, glm::vec3 center, float yaw, float start)
@@ -778,8 +820,7 @@ static std::array<bool, kEntityCount> choose_nameplates(std::span<projected_name
 	{
 		const auto& a = candidate.clipped;
 		if (std::ranges::any_of(std::span{kept}.first(count), [&](const auto& b) {
-			return a.x < b.x + b.width && b.x < a.x + a.width &&
-				a.y < b.y + b.height && b.y < a.y + a.height;
+			return screen_rects_overlap(a, b);
 		})) continue;
 		visible[candidate.entity] = true;
 		kept[count++] = a; // A suppressed plate never blocks another candidate.
@@ -791,20 +832,23 @@ static bool update_nameplates(hud_state* st, int cw, int ch)
 {
 	std::array<projected_nameplate, kEntityCount> candidates{};
 	std::array<ui::pixel_rect, kEntityCount> positions{};
+	const auto projection = hud_projection(st, cw, ch);
+	const auto view_projection = projection * hud_view(st);
+	// The scene only has a billboard after the first texture submission.
+	const auto board = st->frames > 0 ? project_billboard(projection, view_projection, cw, ch) : std::nullopt;
 	std::size_t count = 0;
 	for (int i = 0; i < kEntityCount; ++i)
 	{
 		float sx = 0, sy = 0, depth = 0;
-		if (!project_entity(st, i, cw, ch, &sx, &sy, &depth)) continue;
+		if (!project_entity(st, i, view_projection, cw, ch, &sx, &sy, &depth)) continue;
 		// Clip for overlap detection only; draw at the original projected position.
 		const float x = sx - st->plate_width * 0.5f, y = sy - st->plate_height - 4.0f;
-		const float left = std::max(x, 0.0f), top = std::max(y, 0.0f);
-		const float right = std::min(x + st->plate_width, float(cw));
-		const float bottom = std::min(y + st->plate_height, float(ch));
-		if (left >= right || top >= bottom) continue;
+		const ui::pixel_rect bounds{x, y, st->plate_width, st->plate_height};
+		const auto clipped = clip_to_viewport(bounds, cw, ch);
+		if (!clipped || (board && screen_rects_overlap(*clipped, *board))) continue;
 		if (nameplate_occluded(st, i, depth)) continue; // Occluded plates cannot win the screen-space sort.
-		positions[i] = {x, y, st->plate_width, st->plate_height};
-		candidates[count++] = {i, depth, {left, top, right - left, bottom - top}};
+		positions[i] = bounds;
+		candidates[count++] = {i, depth, *clipped};
 	}
 	const auto visible = choose_nameplates(std::span{candidates}.first(count), st->selected);
 	auto& design = *st->plate_design;
@@ -1427,6 +1471,83 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 	st.ent_z[0] = 8.940f; // Only the exit surface now lies beyond the near boundary.
 	update_plates();
 	check(!vgui_widget_get_visible(second), "occlusion: the far surface may block when the front surface is too near");
+
+	// The active billboard covers the projected nameplate at (0,-5). Keep
+	// all other cubes behind the camera so nothing else can hide the plate.
+	st.cam_eye[1] = 6.5f;
+	st.cam_target[1] = 0;
+	std::ranges::fill(st.ent_z, 100.0f);
+	st.ent_x[1] = 0;
+	st.ent_z[1] = -5;
+	select_unit(&st, -1);
+	update_plates();
+	check_projection(1); // Frame zero: the scene does not sample the billboard yet.
+	++st.frames;
+	update_plates();
+	check(!vgui_widget_get_visible(second), "billboard: hide a nameplate that covers the projected board");
+	select_unit(&st, 1);
+	st.ent_hp[1] = 0.625f;
+	update_plates();
+	check(!vgui_widget_get_visible(second), "billboard: selection and data changes must not cover the board");
+	check_selection(1);
+	check_meter(1, plate_health, 0.625);
+
+	const auto board_at = [&](int w, int h) {
+		const auto p = hud_projection(&st, w, h);
+		return project_billboard(p, p * hud_view(&st), w, h);
+	};
+	const auto bounds = board_at(st.last_w, st.last_h);
+	// Bounds independently calculated from the four rendered quad corners.
+	check(bounds && near(bounds->x, 489.36f) && near(bounds->y, 65.18f) &&
+		near(bounds->width, 301.28f) && near(bounds->height, 150.64f),
+		"billboard: screen bounds must match the tilted camera's quad");
+
+	float sx = 0, sy = 0;
+	st.ent_x[1] = 1;
+	if (project_entity(&st, 1, st.last_w, st.last_h, &sx, &sy) && sx > center_x)
+	{
+		const float edge = 489.362f;
+		const float step = std::min(st.plate_width * 0.25f, 8.0f);
+		const float x_at_edge = edge - st.plate_width * 0.5f - center_x;
+		st.ent_z[0] = st.ent_z[1];
+		st.ent_x[0] = (x_at_edge + step) / (sx - center_x);
+		st.ent_x[1] = (x_at_edge - step) / (sx - center_x);
+		select_unit(&st, 0);
+		update_plates();
+		check(!vgui_widget_get_visible(first), "billboard: hide the selected plate at the billboard's edge");
+		check_projection(1); // The hidden selection must not displace its neighbour.
+
+		// World projections shrink with the viewport height, but the nameplate
+		// keeps its authored pixel width, so it now crosses the same board edge.
+		st.ent_z[0] = 100; // No neighbour can hide the resized plate.
+		check(layout_hud(&st, 1000, kInitialHeight / 2), "billboard: could not shrink the viewport");
+		update_plates();
+		check(!vgui_widget_get_visible(second), "billboard: hide the same nameplate when resizing creates overlap");
+		check(layout_hud(&st, kInitialWidth, kInitialHeight), "billboard: could not restore the viewport");
+		update_plates();
+		check_projection(1);
+		check_meter(1, plate_health, 0.625);
+		check(plates.widget(second_id) == second, "billboard: restoring a nameplate must not remount it");
+	}
+	else
+		check(false, "billboard: could not place two overlapping plates at the board's edge");
+
+	// Horizontal camera: 3.2 x 1.6 at depth 8 and 90-degree FOV projects to
+	// 120 x 60 px at height 600. With a narrow viewport its center is offscreen.
+	st.cam_eye[0] = st.cam_target[0] = 4;
+	st.cam_eye[1] = st.cam_target[1] = kBillboardCenter[1];
+	st.cam_eye[2] = 8;
+	st.cam_fov = 90;
+	const auto cropped = board_at(200, 600);
+	check(cropped && near(cropped->x, 0) && near(cropped->y, 270) &&
+		near(cropped->width, 10) && near(cropped->height, 60),
+		"billboard: keep the visible strip even when the center is outside the viewport");
+	const auto resized = board_at(400, 600);
+	check(resized && near(resized->width, 110), "billboard: recompute the protected region on resize");
+	st.cam_eye[0] = st.cam_target[0] = 5;
+	check(!board_at(200, 600), "billboard: an entirely offscreen board must not reserve space");
+	st.cam_target[2] = 16;
+	check(!board_at(1000, 600), "billboard: a board behind the camera must not reserve space");
 	destroy_hud(&st);
 	if (ok) std::puts("hud design check: ok (screen HUD, world billboard and independent nameplates, no remount)");
 	return ok ? 0 : 1;
@@ -1558,7 +1679,6 @@ int main(int argc, char** argv)
 	cam.target[2] = st.cam_target[2];
 	cam.fov_deg = st.cam_fov;
 	phase0_renderer_set_camera(st.renderer, &cam);
-	const float billboard_pos[3] = { 0.0f, 3.4f, 0.0f };
 
 	vg_fbo_t* fbo = &form->fbo;
 	FpsCounter fps;
@@ -1685,7 +1805,8 @@ int main(int argc, char** argv)
 		vgpu_render_frame(wg->vgctx, items, item_count);
 		// A new texture has undefined contents until the first write.
 		if (st.frames == 0)
-			phase0_renderer_set_billboard(st.renderer, billboard_texture, billboard_pos, 3.2f, 1.6f);
+			phase0_renderer_set_billboard(st.renderer, billboard_texture, kBillboardCenter,
+				kBillboardWorldWidth, kBillboardWorldHeight);
 
 		++st.frames;
 		if (st.frames % 20 == 0)
