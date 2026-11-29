@@ -477,6 +477,19 @@ void test_hud_delivery() {
         check(radar.x >= 44 * 1.5f && radar.y + radar.height <= (720 - 30) * 1.5f &&
             reticle.x + reticle.width * .5f == 1720 * .75f && reticle.y + reticle.height * .5f == 720 * .75f,
             "delivered HUD must respect safe-area insets without displacing the reticle");
+        constexpr std::pair<const char*, ui::pixel_rect> marks[]{
+            {"crosshair_left", {-12, -1, 7, 2}}, {"crosshair_right", {5, -1, 7, 2}},
+            {"crosshair_top", {-1, -12, 2, 7}}, {"crosshair_bottom", {-1, 5, 2, 7}},
+            {"crosshair_dot", {-1.5f, -1.5f, 3, 3}},
+        };
+        for (const auto& [id, logical] : marks) {
+            auto* mark = runtime.widget(id);
+            check(mark && vgui_widget_get_visible(mark), "delivered HUD must draw reticle mark: "s + id);
+            ui::pixel_rect actual{};
+            vgui_widget_get_rect(mark, &actual.x, &actual.y, &actual.width, &actual.height);
+            check(same_rect(actual, {(860 + logical.x) * 1.5f, (360 + logical.y) * 1.5f,
+                logical.width * 1.5f, logical.height * 1.5f}), "delivered reticle mark must scale from viewport center: "s + id);
+        }
         auto* hp = runtime.widget("hp");
         auto* shield = runtime.widget("shield");
         check(hp && shield && vgui_widget_get_value(hp) == 1.0f && vgui_widget_get_value(shield) == 0.5f,

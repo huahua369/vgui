@@ -62,9 +62,20 @@
     "ult": {"type": "progress", "name": "Ultimate", "props": {
       "anchor_x": "center", "anchor_y": "end", "anchor_safe_area": true, "x": 274, "y": -52, "width": 44, "height": 44,
       "radial": true, "bind_value": "player.ult_cooldown", "accent_color": "#FFA040", "track_color": "#40282050", "input_enabled": false}},
-    "crosshair": {"type": "panel", "name": "Crosshair (host draws)", "props": {
+    "crosshair": {"type": "panel", "name": "Crosshair", "props": {
       "anchor_x": "center", "anchor_y": "center", "anchor_safe_area": false,
-      "width": 32, "height": 32, "layout": "column", "align_items": "stretch", "background": "#00000000", "input_enabled": false}},
+      "width": 32, "height": 32, "layout": "absolute", "background": "#00000000", "border_width": 0, "input_enabled": false},
+      "children": ["crosshair_left", "crosshair_right", "crosshair_top", "crosshair_bottom", "crosshair_dot"]},
+    "crosshair_left": {"type": "panel", "name": "Left tick", "props": {
+      "anchor_x": "center", "anchor_y": "center", "x": -8.5, "width": 7, "height": 2, "background": "#FFFFFFD9", "border_width": 0}},
+    "crosshair_right": {"type": "panel", "name": "Right tick", "props": {
+      "anchor_x": "center", "anchor_y": "center", "x": 8.5, "width": 7, "height": 2, "background": "#FFFFFFD9", "border_width": 0}},
+    "crosshair_top": {"type": "panel", "name": "Top tick", "props": {
+      "anchor_x": "center", "anchor_y": "center", "y": -8.5, "width": 2, "height": 7, "background": "#FFFFFFD9", "border_width": 0}},
+    "crosshair_bottom": {"type": "panel", "name": "Bottom tick", "props": {
+      "anchor_x": "center", "anchor_y": "center", "y": 8.5, "width": 2, "height": 7, "background": "#FFFFFFD9", "border_width": 0}},
+    "crosshair_dot": {"type": "panel", "name": "Center dot", "props": {
+      "anchor_x": "center", "anchor_y": "center", "width": 3, "height": 3, "background": "#FFFFFFD9", "border_width": 0, "rounding": 1.5}},
     "pause_button": {"type": "button", "props": {
       "anchor_safe_area": true, "x": 16, "y": 94, "width": 112, "height": 32, "text": "Pause menu",
       "open_modal": "pause_dialog", "nav_down": "skill1", "focus_alpha": 1}},

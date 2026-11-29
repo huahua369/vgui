@@ -3,8 +3,8 @@
 // Uses vgui the way a 2D/3D game engine would at runtime -- the engine owns
 // the frame, vgui draws the overlaying HUD.  A phase0 3D scene (rotating cube
 // ring) renders first; the HUD on top is a regular retained vgui tree:
-// vitals (progress), a minimap and crosshair (VGUI_CUSTOM), a hotbar with
-// per-frame cooldown bars, all bound to simulated game state each frame.
+// vitals (progress), a host-drawn minimap, an authored crosshair and a hotbar
+// with per-frame cooldown bars, all bound to simulated game state each frame.
 //
 // Two HUD compositing modes, toggled with M (see docs/runtime_roadmap.md R1):
 //   A "load-op": the engine blits the scene into the swapchain inside vgpu's
@@ -20,7 +20,7 @@
 //
 // The screen HUD is loaded from an editor design or delivery package; the host
 // supplies safe-area insets, simulation values, action handlers and custom
-// minimap/crosshair draws. The design owns screen-space placement.
+// minimap drawing. The design owns screen-space placement.
 // An independent design supplies the UI drawn on the world-space billboard.
 // Run with --smoke to render both modes or --check-design for a no-window check.
 
@@ -250,8 +250,8 @@ static void draw_minimap(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 	cb->fill(vg);
 }
 
-// Crosshair: four ticks around a centre dot.
-static void draw_crosshair(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
+// Compatibility for older designs that delegated the whole reticle to the host.
+static void draw_legacy_crosshair(vgui_widget*, ovg_ctx_cb* cb, rvg_t* vg,
 	float x, float y, float w, float h, float, void*)
 {
 	const float cx = x + w * 0.5f, cy = y + h * 0.5f;
@@ -643,15 +643,21 @@ static bool build_hud(hud_state* st, const hud_input& input, const hud_input& na
 	auto* crosshair = require("crosshair", VGUI_PANEL);
 	if (!minimap || !crosshair) return false;
 
-	// JSON owns the bounds; these two panels host the engine's custom draws.
+	// JSON owns the bounds of the engine's custom draws.
 	const auto add_canvas = [&](vgui_widget* panel, vgui_custom_draw_fn draw) {
 		auto* canvas = vgui_widget_add(panel, VGUI_CUSTOM, nullptr);
 		vgui_widget_set_grow(canvas, 1.0f);
 		vgui_widget_set_align_self(canvas, VGUI_ALIGN_STRETCH);
 		vgui_custom_set_draw(canvas, draw, st);
+		return canvas;
 	};
 	add_canvas(minimap, draw_minimap);
-	add_canvas(crosshair, draw_crosshair);
+	// Authored marks replace the legacy drawing, even if they are all hidden.
+	if (document.nodes.at("crosshair").children.empty())
+	{
+		auto* canvas = add_canvas(crosshair, draw_legacy_crosshair);
+		vgui_widget_set_anchor(canvas, VGUI_ANCHOR_STRETCH, VGUI_ANCHOR_STRETCH, 0, 0, 0);
+	}
 
 	// R5-2 world picking: clicks that miss every widget land on the root
 	// panel; the handler unprojects them into the scene and selects the
@@ -1114,13 +1120,39 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 			"minimap must keep its lower-left margins inside the safe area");
 		auto* crosshair = st.design->widget("crosshair");
 		const auto reticle = rect(crosshair);
-		check(same_size(reticle, initial_reticle) &&
+		const bool reticle_visible = vgui_widget_get_visible(crosshair);
+		check(!reticle_visible || (same_size(reticle, initial_reticle) &&
 			near(reticle.x + reticle.width * 0.5f, width * 0.5f) &&
-			near(reticle.y + reticle.height * 0.5f, height * 0.5f),
+			near(reticle.y + reticle.height * 0.5f, height * 0.5f)),
 			"crosshair must stay at the full viewport center");
-		const auto canvas = rect(vgui_widget_get_child(crosshair, 0));
-		check(same_size(canvas, reticle) && near(canvas.x, reticle.x) && near(canvas.y, reticle.y),
-			"engine canvas must fill the authored reticle panel");
+		const auto& marks = input.content.design.nodes.at("crosshair").children;
+		const auto count = vgui_widget_get_child_count(crosshair);
+		if (marks.empty())
+		{
+			auto* child = vgui_widget_get_child(crosshair, 0);
+			check(!bundled_hud, "bundled HUD must supply editable crosshair marks");
+			const auto canvas = rect(child);
+			check(count == 1 && child && vgui_widget_get_kind(child) == VGUI_CUSTOM &&
+				(!reticle_visible || (same_size(canvas, reticle) && near(canvas.x, reticle.x) && near(canvas.y, reticle.y))),
+				"legacy drawing must fill the empty reticle panel");
+		}
+		else
+		{
+			check(count == marks.size(), "authored crosshair must not get an extra host canvas");
+			for (auto i = std::size_t{0}; i < marks.size(); ++i)
+				check(st.design->widget(marks[i]) == vgui_widget_get_child(crosshair, i),
+					"crosshair marks must come from the design in authored order");
+		}
+		if (bundled_hud)
+		{
+			auto* dot = st.design->widget("crosshair_dot");
+			const auto center = rect(dot);
+			check(count == 5 && dot && vgui_widget_get_visible(dot) && near(center.width, 3.f) &&
+				near(center.height, 3.f) && near(center.x + center.width * .5f, width * .5f) &&
+				near(center.y + center.height * .5f, height * .5f), "crosshair center dot must stay on the full viewport center");
+			check(vgui_hit_test(st.ui, width * .5f, height * .5f) == st.design->widget(input.content.design.root),
+				"scene clicks must pass through the crosshair");
+		}
 		const auto ult = rect(st.design->widget("ult"));
 		check(ult.x >= hotbar.x + hotbar.width || ult.x + ult.width <= hotbar.x ||
 			ult.y >= hotbar.y + hotbar.height || ult.y + ult.height <= hotbar.y,
@@ -1707,6 +1739,64 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 	check(!first_cube_surface({}, {0, 0, kEntityHalfExtent}, {}, 0, 0, 1),
 		"picking: exclude a surface exactly at the end of the segment");
 
+	if (bundled_hud)
+	{
+		// Put a single cube directly behind the center dot. A hit on the
+		// reticle itself would prevent the page from forwarding the click.
+		st.cam_eye[0] = st.cam_target[0] = 0;
+		st.cam_eye[1] = st.cam_target[1] = kEntityCenterY;
+		st.cam_eye[2] = 9;
+		st.cam_target[2] = 0;
+		std::ranges::fill(st.ent_z, 20.f);
+		st.ent_x[1] = st.ent_z[1] = 0;
+		select_unit(&st, -1);
+		const float x = st.last_w * .5f, y = st.last_h * .5f;
+		vgui_input_mouse_move(st.ui, x, y);
+		vgui_input_mouse_down(st.ui, 1, x, y, 1);
+		check(st.selected == -1, "scene picking must wait for the click to complete");
+		vgui_input_mouse_up(st.ui, 1, x, y, 1);
+		check(st.selected == 1, "clicking the reticle dot must select the cube behind it");
+
+		auto variant = input;
+		auto& nodes = variant.content.design.nodes;
+		auto& marks = nodes.at("crosshair").children;
+		auto mark = nodes.at("crosshair_dot");
+		for (const auto& id : marks) nodes.erase(id);
+		constexpr auto custom_id = "custom_reticle_mark";
+		auto& custom = nodes.emplace(custom_id, std::move(mark)).first->second;
+		marks = {custom_id};
+		for (bool visible : {true, false})
+		{
+			custom.props["visible"] = visible;
+			hud_state authored;
+			if (build_hud(&authored, variant, nameplate, nullptr, nullptr))
+			{
+				auto* panel = authored.design->widget("crosshair");
+				auto* child = authored.design->widget(custom_id);
+				check(child && bool(vgui_widget_get_visible(child)) == visible &&
+					vgui_widget_get_child_count(panel) == 1 && vgui_widget_get_child(panel, 0) == child,
+					"a custom crosshair mark must replace the legacy drawing even when hidden");
+			}
+			else
+				check(false, "could not mount a custom crosshair");
+			destroy_hud(&authored);
+		}
+
+		nodes.erase(custom_id);
+		marks.clear();
+		hud_state legacy;
+		if (build_hud(&legacy, variant, nameplate, nullptr, nullptr))
+		{
+			auto* panel = legacy.design->widget("crosshair");
+			auto* canvas = vgui_widget_get_child(panel, 0);
+			check(vgui_widget_get_child_count(panel) == 1 && canvas && vgui_widget_get_kind(canvas) == VGUI_CUSTOM &&
+				same_size(rect(canvas), rect(panel)), "legacy HUD must still draw a crosshair without authored marks");
+		}
+		else
+			check(false, "could not mount a legacy crosshair");
+		destroy_hud(&legacy);
+	}
+
 	if (bundled_hud && st.design->widget("selection_panel") && st.design->widget("selection_name") &&
 		st.design->widget("selection_hp") && st.design->widget("selection_mana"))
 	{
@@ -1851,7 +1941,11 @@ int main(int argc, char** argv)
 		destroy_host();
 		return 2;
 	}
+	// This host lays out the HUD and nameplates directly in framebuffer pixels.
+	// Keep the backend from rescaling only the screen HUD on a monitor change.
+	form->viewport->ui_scale_override = 1.0f;
 	form->viewport->ui = st.ui;
+	form->sync_ui_scale(true);
 	auto* cb = new_ctx_cb();
 	rvg_t* vg = cb->new_rvg(cb->ac);
 	rvg_t* vg_composite = cb->new_rvg(cb->ac);
