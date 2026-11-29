@@ -7,7 +7,7 @@
       "type": "panel",
       "name": "Arena HUD",
       "props": {"layout": "absolute", "nav_start": "skill1"},
-      "children": ["vitals", "status_plate", "minimap", "hotbar", "ult", "crosshair", "pause_button", "pause_dialog"]
+      "children": ["vitals", "status_plate", "minimap", "hotbar", "ult", "crosshair", "pause_button", "selection_panel", "pause_dialog"]
     },
     "vitals": {
       "type": "panel",
@@ -68,6 +68,24 @@
     "pause_button": {"type": "button", "props": {
       "anchor_safe_area": true, "x": 16, "y": 94, "width": 112, "height": 32, "text": "Pause menu",
       "open_modal": "pause_dialog", "nav_down": "skill1", "focus_alpha": 1}},
+    "selection_panel": {
+      "type": "panel",
+      "name": "Selected entity",
+      "props": {"anchor_x": "end", "anchor_y": "center", "anchor_safe_area": true, "x": -16, "width": 266, "height": 84,
+        "layout": "column", "align_items": "stretch", "gap": 6, "pad_left": 8, "pad_right": 8,
+        "pad_top": 8, "pad_bottom": 8, "background": "#18141098", "input_enabled": false,
+        "visible": false, "bind_visible": "selection.active"},
+      "children": ["selection_name", "selection_hp_row", "selection_mana_row"]
+    },
+    "selection_name": {"type": "label", "props": {"text": "No target", "height": 20, "bind_text": "selection.name"}},
+    "selection_hp_row": {"type": "panel", "props": {"layout": "row", "gap": 8, "align_items": "center", "background": "#00000000"}, "children": ["selection_hp_label", "selection_hp"]},
+    "selection_hp_label": {"type": "label", "props": {"text": "HP", "width": 48}},
+    "selection_hp": {"type": "progress", "props": {"grow": 1, "height": 16, "show_text": true, "value": 0,
+      "bind_value": "selection.hp_ratio", "accent_color": "#E66C6C"}},
+    "selection_mana_row": {"type": "panel", "props": {"layout": "row", "gap": 8, "align_items": "center", "background": "#00000000"}, "children": ["selection_mana_label", "selection_mana"]},
+    "selection_mana_label": {"type": "label", "props": {"text": "MP", "width": 48}},
+    "selection_mana": {"type": "progress", "props": {"grow": 1, "height": 16, "show_text": true, "value": 0,
+      "bind_value": "selection.mana_ratio", "accent_color": "#6399F0"}},
     "pause_dialog": {"type": "panel", "name": "Pause menu", "props": {
       "modal": true, "modal_start_focus": "pause_close", "modal_return_focus": "skill1", "anchor_x": "center", "anchor_y": "center",
       "width": 360, "height": 176, "layout": "column", "align_items": "stretch",

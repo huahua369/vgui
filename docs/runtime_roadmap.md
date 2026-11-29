@@ -105,6 +105,8 @@ hud.set_data("player.hp_ratio", std::nullopt); // 回到设计进度
 
 绑定的进度条可以用 `bind_value_transition_ms` 单独设置显示过渡（0–5000 毫秒，默认 0）。可给 `hp` 和 `shield` 分别设置，冷却条继续即时显示。`set_data()` 立即记录字段值；变化中的进度条从当前显示值接续，保留各自的限幅和步进。宿主用 `advance_animations(dt)` 推进（秒），也可只调用 `advance_data_transitions(dt)`；同一帧不要重复调用两者。需要跳过过渡时用 `data_update::immediate`，清除字段则直接恢复设计值。`inspect_data()` 可区分发布值和当前显示值。
 
+默认 HUD 在**右侧安全区中部**显示选中实体。左键选中场景实体，右键清除。面板可在编辑器改位置和样式；在 **运行 → 模拟数据…** 将 `selection.active` 设为 `true` 可预览。可选字段：`selection.active`（布尔显隐）、`selection.name`（文本）、`selection.hp_ratio` 和 `selection.mana_ratio`（0–1 数值）。旧模板以及只声明部分字段的模板仍可用；宿主只更新类型匹配的字段。
+
 ## 5. R2 手柄/键盘方向导航（已实现；焦点环待接实机手柄确认）
 
 > **实施记录**：R2-1 实际 API 为 `vgui_nav_direction`（UP/DOWN/LEFT/RIGHT，`vgui_direction` 名已被 RTL 方向占用）+ `vgui_focus_navigate`；环绕含横向偏移 tie-break（同主轴距离取横轴最小者，否则网格环绕落到 0 列）。验收：model_test test_focus_navigate 12 断言（独立上下文 3x3 网格，避免残留控件成为环绕候选）全过。R2-2 如设计实现（pump_gamepad 每帧泵）。
@@ -232,6 +234,8 @@ hud.set_data("player.hp_ratio", std::nullopt); // 回到设计进度
 - [x] **R5-4 公告牌使用持久离屏目标（P1，S）**：按[离屏目标路线图 §3–4](render_target_roadmap.md#3-生命周期与所有权)复用 `vgui_render_target` 管理 256×128 FBO 和录制画布，不再在样例维护两者。宿主仍推进数据和动画，用 `record_context()` 将公告牌放在 HUD 前，所有 vgpu 项保留在**一次** `vgpu_render_frame()` 内；不另调 `submit_context()`，以免拆开共享录制资源与合成顺序。3D 场景仍先独立提交并采样上一帧；仅在首次写入提交后才绑定借用的颜色纹理。新建纹理首次写入前内容未定义，已对照本机 SDL 3.4.14 的头文件及 [SDL 文档](https://wiki.libsdl.org/SDL3/SDL_CreateGPUTexture)（[版本发布于 2026-08-03](https://github.com/libsdl-org/SDL/releases/tag/release-3.4.14)）。退出时先销毁 phase0，再销毁目标、UI 上下文，最后释放借用的绘制回调及 GPU；不改变模式 B 的屏幕 HUD 目标，也不让固定大小的公告牌随窗口重建。验收：`runtime_hud_design`、双路径 40 帧 `--smoke` 及默认/替换模板实拍。
 
 - [x] **R5-5 名牌避让公告牌（P1，S）**：首次公告牌贴图提交后，宿主用与 3D 四边形相同的世界位置、尺寸和相机计算其屏幕矩形，只保留在视口内的部分。在名牌重叠排序前排除与该矩形有正面积交集的名牌（包括选中项，相切仍显示）；隐藏期间继续更新数据，移开立即恢复原实例，拾取和双合成不变。四边形与相机的右、上方向平行，四角视深一致；中心用视投影矩阵定位，宽高取纯投影矩阵的缩放项（沿用上文 GLM 1.0.3）。保护整个矩形而非硬编码文字区域，兼容替换模板；不依赖透明像素和 GPU 深度，也不把公告牌移到 3D 场景之上。`runtime_hud_design` 覆盖投影边界、首帧、候选优先级、隐藏时的数据及窗口缩放引发的显隐恢复，实拍检查两种合成中公告牌内容可读。
+
+- [x] **R5-6 屏幕 HUD 显示选中实体（P1，S）**：头顶名牌可能因遮挡或避让隐藏，屏幕里的被动安全区面板独立显示当前选中实体的名称、血量和法力，不放宽名牌规则。宿主从选中索引取数据，在事件派发后使用既有 `runtime::set_data` 即时发布目标进度，避免切换时混入上一实体的数值。取消时发布 `selection.active = false`，清除其他字段以恢复设计默认值；不改变拾取、焦点、世界 UI、JSON 格式或 API。评审后选用右侧垂直居中锚点而非暂停按钮下方，避免 `800×800` 无边距或 `1000×400` 四边距各 100 时覆盖公告牌；这是默认模板布局，不是任意视口或自定义模板的动态避让。`runtime_hud_design` 覆盖默认和部分绑定、名牌隐藏、切换不串值、安全区、输入穿透和取消恢复；两种原生合成烟测均检查实际帧循环发布的数据。
 
 ## 9. R6 持久离屏渲染目标（P0 已完成）
 

@@ -38,6 +38,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -70,6 +71,11 @@ static constexpr std::array<std::string_view, 4> kPlateFields{
 	"entity.name", "entity.hp_ratio", "entity.mana_ratio", "entity.selected"};
 static constexpr std::array<std::string_view, 4> kPlateBindings{
 	"bind_text", "bind_value", "bind_value", "bind_visible"};
+enum selection_field { selection_active, selection_name, selection_health, selection_mana };
+static constexpr std::array<std::pair<std::string_view, ui::value_type>, 4> kSelectionFields{{
+	{"selection.active", ui::value_type::boolean}, {"selection.name", ui::value_type::text},
+	{"selection.hp_ratio", ui::value_type::number}, {"selection.mana_ratio", ui::value_type::number}
+}};
 static constexpr std::array kSkillActions = {
 	"hud.skill.1", "hud.skill.2", "hud.skill.3", "hud.skill.4", "hud.skill.5", "hud.skill.6"
 };
@@ -164,6 +170,7 @@ struct hud_state
 	float ent_hp[kEntityCount] = {};
 	float ent_mp[kEntityCount] = {};
 	int selected = -1;
+	std::array<bool, kSelectionFields.size()> selection_bound{};
 	float cam_eye[3] = { 0.0f, 6.5f, 9.0f };
 	float cam_target[3] = { 0.0f, 0.0f, 0.0f };
 	float cam_fov = 50.0f;
@@ -422,6 +429,29 @@ static bool mount_design(hud_state* st, ui::runtime& design, const ui::document&
 	return true;
 }
 
+static std::string unit_name(int index)
+{
+	char name[24];
+	std::snprintf(name, sizeof(name), "Unit %02d", index + 1);
+	return name;
+}
+
+static bool publish_selection(hud_state* st)
+{
+	const auto set = [&](selection_field field, std::optional<ui::value> value) {
+		return !st->selection_bound[field] ||
+			st->design->set_data(kSelectionFields[field].first, std::move(value), ui::data_update::immediate);
+	};
+	const int index = st->selected;
+	if (index < 0)
+		return set(selection_active, ui::value{false}) && set(selection_name, std::nullopt) &&
+			set(selection_health, std::nullopt) && set(selection_mana, std::nullopt);
+	// HUD details belong to the selection, not to the nameplate's visibility.
+	return set(selection_active, ui::value{true}) && set(selection_name, ui::value{unit_name(index)}) &&
+		set(selection_health, ui::value{static_cast<double>(st->ent_hp[index])}) &&
+		set(selection_mana, ui::value{static_cast<double>(st->ent_mp[index])});
+}
+
 static bool build_nameplates(hud_state* st, const hud_input& input, font_cache_cx* cache)
 {
 	const auto& source = input.content.design;
@@ -533,9 +563,7 @@ static bool build_nameplates(hud_state* st, const hud_input& input, font_cache_c
 	{
 		auto& instance = st->plates[i];
 		instance.anchor = st->plate_design->widget(overlay.children[i]);
-		char name[24];
-		std::snprintf(name, sizeof(name), "Unit %02d", static_cast<int>(i + 1));
-		if (!st->plate_design->set_data(instance.fields[plate_name], ui::value{std::string(name)}) ||
+		if (!st->plate_design->set_data(instance.fields[plate_name], ui::value{unit_name(static_cast<int>(i))}) ||
 			!st->plate_design->set_data(instance.fields[plate_selected], ui::value{false}))
 			return false;
 	}
@@ -583,6 +611,13 @@ static bool build_hud(hud_state* st, const hud_input& input, const hud_input& na
 		return false;
 	}
 	const auto fields = ui::data_fields(document);
+	for (std::size_t i = 0; i < kSelectionFields.size(); ++i)
+	{
+		const auto [key, type] = kSelectionFields[i];
+		const auto it = fields.find(key);
+		st->selection_bound[i] = it != fields.end() && it->second == type;
+	}
+	if (!publish_selection(st)) return false;
 	for (auto& field : st->progress)
 	{
 		field.widget = require(field.id, VGUI_PROGRESS);
@@ -1027,7 +1062,7 @@ static void draw_status(hud_state* st, FpsCounter* fps, float upms, float drawms
 	vgui_widget_set_text(st->status, text);
 }
 
-static int check_hud(const hud_input& input, const hud_input& billboard, const hud_input& nameplate)
+static int check_hud(const hud_input& input, const hud_input& billboard, const hud_input& nameplate, bool bundled_hud)
 {
 	hud_state st;
 	if (!build_hud(&st, input, nameplate, nullptr, nullptr) || !build_billboard(&st, billboard, nullptr, nullptr))
@@ -1492,6 +1527,96 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 	check_selection(1);
 	check_meter(1, plate_health, 0.625);
 
+	if (bundled_hud)
+	{
+		auto* target = st.design->widget("selection_panel");
+		auto* name = st.design->widget("selection_name");
+		auto* health = st.design->widget("selection_hp");
+		auto* mana = st.design->widget("selection_mana");
+		check(target && name && health && mana && std::ranges::all_of(st.selection_bound, std::identity{}),
+			"selection HUD: bundled design must provide all four bindings");
+		if (target && name && health && mana)
+		{
+			const auto active = st.design->inspect_data("selection.active");
+			check(active && active->published == ui::value{false} && !vgui_widget_get_visible(target) &&
+				active->targets.size() == 1 && active->targets[0].authored == ui::value{false},
+				"selection HUD: start hidden with or without game data");
+			st.ent_mp[1] = 0.375f;
+			check(publish_selection(&st) && vgui_widget_get_visible(target) &&
+				std::string_view(vgui_widget_get_text(name)) == "Unit 02" &&
+				near(vgui_widget_get_value(health), 0.625f) && near(vgui_widget_get_value(mana), 0.375f),
+				"selection HUD: show details even while the selected nameplate is hidden");
+			st.ent_hp[1] = 0.75f;
+			check(publish_selection(&st) && near(vgui_widget_get_value(health), 0.75f),
+				"selection HUD: update the current target without a new pick");
+			st.ent_hp[0] = 0.125f;
+			st.ent_mp[0] = 0.875f;
+			select_unit(&st, 0);
+			check(publish_selection(&st) && vgui_widget_get_visible(target) &&
+				std::string_view(vgui_widget_get_text(name)) == "Unit 01" &&
+				near(vgui_widget_get_value(health), 0.125f) && near(vgui_widget_get_value(mana), 0.875f),
+				"selection HUD: changing the selected entity must replace both meter values");
+
+			// The previous safe-area test left nonzero insets. Measure this
+			// fixture's baseline after restoring the default viewport and insets.
+			st.pending_safe_area = hud_insets{};
+			check(layout_hud(&st, kInitialWidth, kInitialHeight), "selection HUD: could not lay out the baseline");
+			const auto default_bounds = rect(target);
+			constexpr hud_insets insets{96, 40, 32, 104};
+			st.pending_safe_area = insets;
+			check(layout_hud(&st, 1000, 700), "selection HUD: could not lay out the safe area");
+			const auto bounds = rect(target);
+			check(same_size(bounds, default_bounds) &&
+				near(1000 - insets[2] - bounds.x - bounds.width, kInitialWidth - default_bounds.x - default_bounds.width) &&
+				near(bounds.y + bounds.height * .5f, (700 + insets[1] - insets[3]) * .5f),
+				"selection HUD: stay centered along the right safe-area edge");
+			for (auto* child : {name, health, mana})
+			{
+				const auto r = rect(child);
+				check(r.width > 0 && r.height > 0 && r.x >= bounds.x && r.y >= bounds.y &&
+					r.x + r.width <= bounds.x + bounds.width && r.y + r.height <= bounds.y + bounds.height,
+					"selection HUD: show the entire label and both progress bars");
+			}
+			const auto bar = rect(health);
+			const float px = bar.x + bar.width * .5f, py = bar.y + bar.height * .5f;
+			check(bar.width > 0 && bar.height > 0 && vgui_hit_test(st.ui, px, py) == page &&
+				!vgui_widget_get_focusable(target) && !vgui_widget_get_focusable(name) &&
+				!vgui_widget_get_focusable(health) && !vgui_widget_get_focusable(mana),
+				"selection HUD: visible details must not intercept world clicks or take focus");
+			for (const auto [w, h, safe] : {std::tuple{800, 800, hud_insets{}},
+				std::tuple{1000, 400, hud_insets{100, 100, 100, 100}}})
+			{
+				st.pending_safe_area = safe;
+				check(layout_hud(&st, w, h), "selection HUD: could not lay out the compact viewport");
+				const auto r = rect(target);
+				const auto projection = hud_projection(&st, w, h);
+				const auto board = project_billboard(projection, projection * hud_view(&st), w, h);
+				check(board && !screen_rects_overlap(r, *board) && r.x >= safe[0] && r.y >= safe[1] &&
+					r.x + r.width <= w - safe[2] && r.y + r.height <= h - safe[3],
+					"selection HUD: keep the panel inside the compact safe area and clear of the billboard");
+			}
+			st.pending_safe_area = insets;
+			check(layout_hud(&st, 1000, 700), "selection HUD: could not restore the input test viewport");
+			vgui_input_mouse_move(st.ui, px, py);
+			vgui_input_mouse_down(st.ui, 3, px, py, 1);
+			vgui_input_mouse_up(st.ui, 3, px, py, 1);
+			check(st.selected == -1 && publish_selection(&st) && !vgui_widget_get_visible(target),
+				"selection HUD: right-click through the panel must clear selection and hide it");
+			for (const auto key : {"selection.name", "selection.hp_ratio", "selection.mana_ratio"})
+			{
+				const auto data = st.design->inspect_data(key);
+				check(data && !data->published && !data->targets.empty() &&
+					std::ranges::all_of(data->targets, [](const auto& item) { return item.authored == item.effective; }),
+					"selection HUD: clearing selection must restore each authored value");
+			}
+			st.pending_safe_area = hud_insets{};
+			check(layout_hud(&st, kInitialWidth, kInitialHeight), "selection HUD: could not restore viewport");
+			st.ent_hp[1] = 0.625f; // Restore the surrounding nameplate fixture's value.
+		}
+	}
+	else
+		check(publish_selection(&st), "selection HUD: optional bindings must not prevent a custom HUD from updating");
+
 	const auto board_at = [&](int w, int h) {
 		const auto p = hud_projection(&st, w, h);
 		return project_billboard(p, p * hud_view(&st), w, h);
@@ -1548,6 +1673,40 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 	check(!board_at(200, 600), "billboard: an entirely offscreen board must not reserve space");
 	st.cam_target[2] = 16;
 	check(!board_at(1000, 600), "billboard: a board behind the camera must not reserve space");
+
+	if (bundled_hud && st.design->widget("selection_panel") && st.design->widget("selection_name") &&
+		st.design->widget("selection_hp") && st.design->widget("selection_mana"))
+	{
+		// A custom HUD may bind just one supported field. A mismatched field
+		// must neither receive incompatible data nor suppress the valid field.
+		auto partial = input;
+		auto& nodes = partial.content.design.nodes;
+		nodes.at("selection_panel").props.erase("bind_visible");
+		nodes.at("selection_name").props["bind_text"] = std::string("selection.active");
+		nodes.at("selection_mana").props.erase("bind_value");
+		nodes.at("selection_hp").props["bind_value_transition_ms"] = 500.0;
+		hud_state custom;
+		if (build_hud(&custom, partial, nameplate, nullptr, nullptr))
+		{
+			auto* hp = custom.design->widget("selection_hp");
+			custom.ent_hp[0] = 0.25f;
+			custom.ent_hp[1] = 0.75f;
+			select_unit(&custom, 0);
+			check(publish_selection(&custom) && near(vgui_widget_get_value(hp), 0.25f),
+				"selection HUD: a compatible partial binding must update immediately");
+			select_unit(&custom, 1);
+			check(publish_selection(&custom) && near(vgui_widget_get_value(hp), 0.75f),
+				"selection HUD: switching targets must not tween from the previous value");
+			const auto wrong_type = custom.design->inspect_data("selection.active");
+			check(wrong_type && !wrong_type->published, "selection HUD: do not publish mismatched field types");
+			select_unit(&custom, -1);
+			check(publish_selection(&custom) && near(vgui_widget_get_value(hp), 0.0f),
+				"selection HUD: a compatible partial binding must also reset");
+		}
+		else
+			check(false, "selection HUD: could not mount a template with only one compatible field");
+		destroy_hud(&custom);
+	}
 	destroy_hud(&st);
 	if (ok) std::puts("hud design check: ok (screen HUD, world billboard and independent nameplates, no remount)");
 	return ok ? 0 : 1;
@@ -1585,7 +1744,8 @@ int main(int argc, char** argv)
 			return 2;
 		}
 	}
-	if (source.empty()) source = fs::u8path(VGUI_SOURCE_DIR) / "sample/res/game-hud.vgui.json";
+	const bool bundled_hud = source.empty();
+	if (bundled_hud) source = fs::u8path(VGUI_SOURCE_DIR) / "sample/res/game-hud.vgui.json";
 	if (billboard_source.empty()) billboard_source = fs::u8path(VGUI_SOURCE_DIR) / "sample/res/game-billboard.vgui.json";
 	if (nameplate_source.empty()) nameplate_source = fs::u8path(VGUI_SOURCE_DIR) / "sample/res/game-nameplate.vgui.json";
 	hud_input input, billboard, nameplate;
@@ -1605,7 +1765,7 @@ int main(int argc, char** argv)
 		std::fprintf(stderr, "nameplate: cannot load design (%s): %s\n", error.path.c_str(), error.message.c_str());
 		return 1;
 	}
-	if (check) return check_hud(input, billboard, nameplate);
+	if (check) return check_hud(input, billboard, nameplate, bundled_hud);
 
 	auto* wg = new app_mgr();
 	// Runtime apps bundle their fonts (sample/res/fonts, see
@@ -1686,6 +1846,23 @@ int main(int argc, char** argv)
 	int smoke_frames = 0;
 	bool ok = billboard_texture != nullptr;
 	float upms = 0.0f, drawms = 0.0f;
+	const auto smoke_selection_matches = [&] {
+		if (!bundled_hud) return true;
+		auto* target = st.design->widget("selection_panel");
+		if (!target || bool(vgui_widget_get_visible(target)) != (st.selected >= 0)) return false;
+		const auto name = st.design->inspect_data("selection.name");
+		const auto hp = st.design->inspect_data("selection.hp_ratio");
+		const auto mana = st.design->inspect_data("selection.mana_ratio");
+		if (!name || !hp || !mana) return false;
+		if (st.selected < 0) return !name->published && !hp->published && !mana->published;
+		const auto matches = [](const ui::data_field_snapshot& field, const ui::value& expected) {
+			return field.published == expected && !field.targets.empty() &&
+				std::ranges::all_of(field.targets, [&](const auto& t) { return t.effective == expected; });
+		};
+		return matches(*name, ui::value{unit_name(st.selected)}) &&
+			matches(*hp, ui::value{static_cast<double>(st.ent_hp[st.selected])}) &&
+			matches(*mana, ui::value{static_cast<double>(st.ent_mp[st.selected])});
+	};
 
 	// Startup mode can be pinned with VGUI_HUD_MODE=0/1; with it set the smoke
 	// run stays on one compositing path (handy for regression tests).
@@ -1727,7 +1904,7 @@ int main(int argc, char** argv)
 		st.design->service_modals();
 		apply_hud_actions(&st);
 		simulate(&st, delta);
-		if (!update_nameplates(&st, cw, ch) || !publish_billboard(&st))
+		if (!publish_selection(&st) || !update_nameplates(&st, cw, ch) || !publish_billboard(&st))
 		{
 			std::fputs("hud: could not publish world UI data\n", stderr);
 			ok = false;
@@ -1837,9 +2014,9 @@ int main(int argc, char** argv)
 			}
 			if (smoke_frames == 15)
 			{
-				ok = ok && st.selected >= 0;
-				std::printf("pick self-test: %s (selected=%d)\n",
-					st.selected >= 0 ? "ok" : "FAIL", st.selected);
+				const bool pass = st.selected >= 0 && smoke_selection_matches();
+				ok = ok && pass;
+				std::printf("pick self-test: %s (selected=%d)\n", pass ? "ok" : "FAIL", st.selected);
 			}
 			if (smoke_frames == 18)
 			{
@@ -1849,9 +2026,9 @@ int main(int argc, char** argv)
 			}
 			if (smoke_frames == 19)
 			{
-				ok = ok && st.selected == -1;
-				std::printf("deselect self-test: %s (selected=%d)\n",
-					st.selected == -1 ? "ok" : "FAIL", st.selected);
+				const bool pass = st.selected == -1 && smoke_selection_matches();
+				ok = ok && pass;
+				std::printf("deselect self-test: %s (selected=%d)\n", pass ? "ok" : "FAIL", st.selected);
 			}
 			// Exercise both modes before exiting (unless pinned).
 			if (!mode_pinned && st.frames == 20) st.mode = 1;
