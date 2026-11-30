@@ -334,6 +334,12 @@ add_test(NAME ui_designer_modal_return COMMAND vgui_ui_designer --smoke-modal-re
 set_tests_properties(ui_designer_game_data ui_designer_navigation ui_designer_modal_return PROPERTIES
     RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 40)
 if(WIN32)
+    # SDL's Windows window class and Explorer both use the first EXE icon group.
+    set(designer_app_icon_dir "${CMAKE_CURRENT_SOURCE_DIR}/res/ui-designer/app-icon")
+    set(designer_app_icon_rc "${designer_app_icon_dir}/vgui_ui_designer.rc")
+    target_sources(vgui_ui_designer PRIVATE "${designer_app_icon_rc}")
+    set_property(SOURCE "${designer_app_icon_rc}" APPEND PROPERTY OBJECT_DEPENDS
+        "${designer_app_icon_dir}/vgui_ui_designer.ico")
     target_sources(vgui_ui_designer PRIVATE ui_designer_native_dialog_exit_smoke.cpp)
     add_test(NAME ui_designer_native_open_exit COMMAND vgui_ui_designer --smoke-native-open-exit)
     add_test(NAME ui_designer_native_save_exit COMMAND vgui_ui_designer --smoke-native-save-exit)
