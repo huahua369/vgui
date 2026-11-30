@@ -35,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -80,6 +81,10 @@ static constexpr std::array kSkillActions = {
 	"hud.skill.1", "hud.skill.2", "hud.skill.3", "hud.skill.4", "hud.skill.5", "hud.skill.6"
 };
 static constexpr char kPauseDialog[] = "pause_dialog";
+static constexpr char kSafeAreaText[] = "hud.safe_area.current";
+static constexpr std::array<std::pair<std::string_view, int>, 3> kSafeAreaLevels{{
+	{"hud.safe_area.0", 0}, {"hud.safe_area.60", 60}, {"hud.safe_area.100", 100}
+}};
 enum hud_progress_index { hp_progress, shield_progress, ult_progress, first_skill_progress };
 
 struct hud_progress
@@ -174,7 +179,10 @@ struct hud_state
 
 	// R4-2 demo: radial ultimate cooldown + safe-area cycling.
 	float ult_cd = 0.0f;
-	std::size_t safe_level = 0;
+	std::size_t safe_confirmed = 0;
+	std::optional<std::size_t> safe_draft; // Engaged only during this opening of pause_dialog.
+	bool safe_text_bound = false;
+	std::optional<std::pair<std::size_t, std::size_t>> shown_safe_area;
 	std::optional<hud_insets> pending_safe_area;
 
 	// World-anchored nameplates: name + health bar + mana bar per entity,
@@ -313,6 +321,35 @@ static void activate_skill(hud_state* st, int slot)
 
 static int pick_unit(const hud_state* st, float mx, float my);
 
+static bool game_paused(const hud_state* st)
+{
+	return st->pause_dialog && vgui_modal_panel(st->ui) == st->pause_dialog;
+}
+
+static void on_hud_action(std::string_view id, std::string_view action, void* user) noexcept
+{
+	auto* st = static_cast<hud_state*>(user);
+	for (std::size_t i = 0; i < kSkillActions.size(); ++i)
+	{
+		if (action != kSkillActions[i]) continue;
+		st->pending.skills[i] = true;
+		return;
+	}
+	if (!action.starts_with("hud.safe_area.") || !st->safe_draft || !game_paused(st)) return;
+	auto* source = st->design->widget(id);
+	if (!source || vgui_widget_get_kind(source) != VGUI_BUTTON) return;
+	auto* ancestor = vgui_widget_get_parent(source);
+	while (ancestor && ancestor != st->pause_dialog) ancestor = vgui_widget_get_parent(ancestor);
+	if (!ancestor) return;
+
+	// Keep the order of actions in this input batch, without touching layout.
+	if (action == "hud.safe_area.apply")
+		st->safe_confirmed = *st->safe_draft;
+	else
+		for (std::size_t i = 0; i < kSafeAreaLevels.size(); ++i)
+			if (action == kSafeAreaLevels[i].first) st->safe_draft = i;
+}
+
 // R5-2: clicks that miss every HUD widget land on the root panel; unproject
 // them into the scene and select the entity under the cursor.  Right click
 // clears the selection.  Nameplates are input-disabled so clicks over them
@@ -361,10 +398,7 @@ static int on_key(vgui_context*, int key, int down, int, void* user)
 	}
 	if (key == 'B')
 	{
-		static constexpr std::array kMargins = {0, 60, 100};
-		st->safe_level = (st->safe_level + 1) % kMargins.size();
-		const int inset = kMargins[st->safe_level];
-		st->pending_safe_area = hud_insets{inset, inset, inset, inset};
+		st->safe_confirmed = (st->safe_confirmed + 1) % kSafeAreaLevels.size();
 		return 1;
 	}
 	return 0;
@@ -388,6 +422,38 @@ static bool layout_hud(hud_state* st, int width, int height)
 	st->pending_safe_area.reset();
 	st->last_w = width;
 	st->last_h = height;
+	return true;
+}
+
+static bool show_hud_safe_area(hud_state* st)
+{
+	const auto effective = st->safe_draft.value_or(st->safe_confirmed);
+	const auto display = std::pair{effective, st->safe_confirmed};
+	if (st->shown_safe_area == display) return true;
+
+	const int inset = kSafeAreaLevels[effective].second;
+	const hud_insets target{inset, inset, inset, inset};
+	hud_insets actual{};
+	vgui_context_get_safe_area(st->ui, &actual[0], &actual[1], &actual[2], &actual[3]);
+	if (actual != target) st->pending_safe_area = target;
+
+	if (st->safe_text_bound)
+	{
+		const auto saved = kSafeAreaLevels[st->safe_confirmed].second;
+		char text[80];
+		if (effective == st->safe_confirmed)
+			std::snprintf(text, sizeof(text), "HUD safe area: %d px", inset);
+		else
+			std::snprintf(text, sizeof(text), "Preview: %d px (confirmed: %d px)", inset, saved);
+		if (!st->design->set_data(kSafeAreaText, ui::value{std::string(text)})) return false;
+	}
+	if (st->pending_safe_area)
+	{
+		if (!layout_hud(st, st->last_w, st->last_h)) return false;
+	}
+	else if (st->safe_text_bound)
+		vgui_layout(st->ui); // Confirm can change the readout without changing the insets.
+	st->shown_safe_area = display;
 	return true;
 }
 
@@ -600,12 +666,7 @@ static bool build_hud(hud_state* st, const hud_input& input, const hud_input& na
 	if (!build_nameplates(st, nameplate, cache)) return false;
 	st->design = std::make_unique<ui::runtime>(st->ui);
 	const auto& document = input.content.design;
-	if (!mount_design(st, *st->design, document, input, cache, "hud",
-		[](std::string_view, std::string_view action, void* user) noexcept {
-			auto* state = static_cast<hud_state*>(user);
-			for (std::size_t i = 0; i < kSkillActions.size(); ++i)
-				if (action == kSkillActions[i]) state->pending.skills[i] = true;
-		})) return false;
+	if (!mount_design(st, *st->design, document, input, cache, "hud", on_hud_action)) return false;
 
 	if (const auto pause = document.nodes.find(kPauseDialog);
 		pause != document.nodes.end() && ui::is_modal_panel(pause->second))
@@ -636,6 +697,8 @@ static bool build_hud(hud_state* st, const hud_input& input, const hud_input& na
 		return false;
 	}
 	const auto fields = ui::data_fields(document);
+	const auto safe_text = fields.find(kSafeAreaText);
+	st->safe_text_bound = safe_text != fields.end() && safe_text->second == ui::value_type::text;
 	for (std::size_t i = 0; i < kSelectionFields.size(); ++i)
 	{
 		const auto [key, type] = kSelectionFields[i];
@@ -712,7 +775,7 @@ static bool build_hud(hud_state* st, const hud_input& input, const hud_input& na
 	vgui_widget_on_event(page, on_root_event, st); // The loaded panel covers the built-in root.
 
 	vgui_context_add_key_handler(st->ui, on_key, st);
-	if (!layout_hud(st, kInitialWidth, kInitialHeight)) return false;
+	if (!layout_hud(st, kInitialWidth, kInitialHeight) || !show_hud_safe_area(st)) return false;
 	st->design->focus_default();
 	vgui_update(st->ui, 0.0f);
 	return true;
@@ -1027,29 +1090,28 @@ static void simulate(hud_state* st, float delta)
 	}
 }
 
-static bool game_paused(const hud_state* st)
+static bool finish_hud_frame(hud_state* st, bool was_paused, bool drawable,
+	std::optional<float> simulation_step = {})
 {
-	return st->pause_dialog && vgui_modal_panel(st->ui) == st->pause_dialog;
-}
-
-static bool finish_hud_input(hud_state* st, bool was_paused, bool drawable)
-{
+	// Escape can close the old session before a queued reopen of the same panel.
+	if (!game_paused(st)) st->safe_draft.reset();
 	st->design->service_modals();
+	const bool paused = game_paused(st);
+	if (!paused) st->safe_draft.reset();
+	else if (!st->safe_draft) st->safe_draft = st->safe_confirmed;
+
 	const auto actions = std::exchange(st->pending, {});
+	if (drawable && !show_hud_safe_area(st)) return false;
 	// Buttons defer modal changes; Escape/B may already have closed the modal
 	// inside the event pump. Don't carry game input or time across either edge.
-	if (!drawable || was_paused || game_paused(st)) return false;
+	if (!drawable || was_paused || paused) return true;
 
 	for (std::size_t i = 0; i < actions.skills.size(); ++i)
 		if (actions.skills[i]) activate_skill(st, static_cast<int>(i));
 	if (actions.ultimate) st->ult_cd = 5.0f;
 	if (actions.selection) select_unit(st, *actions.selection);
+	if (simulation_step) simulate(st, *simulation_step);
 	return true;
-}
-
-static void finish_hud_frame(hud_state* st, bool was_paused, bool drawable, float dt)
-{
-	if (finish_hud_input(st, was_paused, drawable)) simulate(st, dt);
 }
 
 static void feed_scene(hud_state* st)
@@ -1266,6 +1328,261 @@ static void click_hud(hud_state& st, vgui_widget* widget)
 	click_hud(st, 1, x + w * .5f, y + h * .5f);
 }
 
+static bool hud_safe_area_matches(hud_state& st, int inset, std::string_view text)
+{
+	hud_insets actual{};
+	vgui_context_get_safe_area(st.ui, &actual[0], &actual[1], &actual[2], &actual[3]);
+	auto* label = st.design->widget("pause_safe_value");
+	return actual == hud_insets{inset, inset, inset, inset} &&
+		(text.empty() || (label && vgui_widget_get_text(label) == text));
+}
+
+static bool check_hud_safe_area(const hud_input& input, const hud_input& nameplate, bool check_edges)
+{
+	bool ok = true;
+	const auto check = [&](bool pass, const char* message) {
+		if (!pass) std::fprintf(stderr, "hud safe area check: %s\n", message);
+		ok = ok && pass;
+	};
+	hud_state st;
+	const auto mount = [&](const hud_input& data) { return build_hud(&st, data, nameplate, nullptr, nullptr); };
+	if (!mount(input))
+	{
+		destroy_hud(&st);
+		return false;
+	}
+	const auto widget = [&](std::string_view id) { return st.design->widget(id); };
+	const auto commit = [&](bool was_paused, bool drawable = true) {
+		check(finish_hud_frame(&st, was_paused, drawable, .25f), "could not finish HUD frame");
+	};
+	const auto open = [&] { click_hud(st, widget("pause_button")); commit(false); };
+	const auto click = [&](std::string_view id) { click_hud(st, widget(id)); };
+	const auto key = [&](int code, int mods = 0) { vgui_input_key(st.ui, code, 1, mods); };
+	const auto matches = [&](int inset, std::string_view text) { return hud_safe_area_matches(st, inset, text); };
+	const auto bounds = [&](std::string_view id) {
+		ui::pixel_rect r{};
+		vgui_widget_get_rect(widget(id), &r.x, &r.y, &r.width, &r.height);
+		return r;
+	};
+	const auto vitals = bounds("vitals");
+	const auto reticle = bounds("crosshair");
+	const auto before_time = st.time;
+	const auto focused = [&](std::string_view id) {
+		return widget(id) && vgui_get_focus(st.ui) == widget(id);
+	};
+	const auto closed = [&](int inset, std::string_view text) {
+		return !game_paused(&st) && focused("skill1") && matches(inset, text);
+	};
+	open();
+	const auto dialog = bounds(kPauseDialog);
+	check(game_paused(&st) && focused("pause_close") && matches(0, "HUD safe area: 0 px"),
+		"opening must read the default confirmed inset and focus Return");
+	key(VGUI_KEY_TAB);
+	check(focused("pause_safe_0"), "Tab from Return must start at the first preset");
+	key(VGUI_KEY_TAB);
+	check(focused("pause_safe_60") && matches(0, "HUD safe area: 0 px"), "focus must not edit the inset");
+	key(' ');
+	check(matches(0, "HUD safe area: 0 px"), "preset must not change layout inside event dispatch");
+	commit(true);
+	check(matches(60, "Preview: 60 px (confirmed: 0 px)") && st.safe_confirmed == 0 &&
+		bounds("vitals").x == vitals.x + 60 && bounds("vitals").y == vitals.y + 60 &&
+		bounds("crosshair").x == reticle.x && bounds("crosshair").y == reticle.y &&
+		bounds(kPauseDialog).x == dialog.x && bounds(kPauseDialog).y == dialog.y && st.time == before_time,
+		"preview must move anchored HUD only, leaving the confirmed value and scene alone");
+	click("pause_safe_apply");
+	commit(true);
+	check(game_paused(&st) && st.time == before_time && matches(60, "HUD safe area: 60 px"),
+		"Apply must update the readout even when geometry is unchanged, without resuming");
+	click("pause_safe_100");
+	commit(true);
+	check(matches(100, "Preview: 100 px (confirmed: 60 px)"), "second preview must not overwrite Apply");
+	key(VGUI_KEY_ESCAPE);
+	commit(true);
+	check(closed(60, "HUD safe area: 60 px") && st.time == before_time, "Escape must restore the last confirmed value");
+
+	if (check_edges)
+	{
+		check(layout_hud(&st, 1000, 700), "could not resize the view");
+		open();
+		click("pause_safe_100");
+		key(VGUI_KEY_ESCAPE);
+		commit(true);
+		check(closed(60, "HUD safe area: 60 px"), "a same-batch Escape must discard the unpainted preview");
+		open();
+		click("pause_safe_0");
+		click("pause_safe_apply");
+		click("pause_safe_100");
+		key(VGUI_KEY_ESCAPE);
+		commit(true);
+		check(closed(0, "HUD safe area: 0 px"), "a same-batch Apply must save the selected value at the time of Apply");
+		open();
+		click("pause_safe_apply");
+		click("pause_safe_100");
+		key(VGUI_KEY_ESCAPE);
+		commit(true);
+		check(closed(0, "HUD safe area: 0 px"), "Apply before any preview must not keep later input");
+
+		open();
+		click("pause_safe_100");
+		commit(true);
+		key(VGUI_KEY_ESCAPE);
+		click("pause_button");
+		commit(true);
+		check(game_paused(&st) && focused("pause_close") && st.time == before_time &&
+			matches(0, "HUD safe area: 0 px"), "same-batch reopen must not inherit the old visible draft");
+
+		const ui::viewport view{st.last_w, st.last_h, 1.0f};
+		const auto layout_before = st.design->layout(view);
+		click("pause_safe_0");
+		commit(true);
+		const auto layout_after = st.design->layout(view);
+		check(layout_before && layout_after && layout_after->serial == layout_before->serial + 1,
+			"a duplicate preset must not run an extra runtime layout");
+
+		click("pause_safe_100");
+		click("pause_close");
+		commit(true);
+		const auto layout_after_return = st.design->layout(view);
+		check(layout_after && layout_after_return && layout_after_return->serial == layout_after->serial + 1,
+			"same-batch Return must not lay out its unpainted preview");
+		check(closed(0, "HUD safe area: 0 px"), "same-batch Return must discard its unpainted preview");
+		open();
+		click("pause_safe_60");
+		click("pause_close"); // Explicit widget close is deferred, unlike Escape.
+		click("pause_safe_apply");
+		commit(true);
+		check(closed(60, "HUD safe area: 60 px"), "an Apply delivered before the deferred close must count");
+
+		open();
+		click("pause_safe_100");
+		commit(true, false);
+		check(matches(60, "HUD safe area: 60 px"), "no swapchain must not materialize a preview");
+		click("pause_safe_apply");
+		commit(true, false);
+		click("pause_safe_0");
+		key(VGUI_KEY_ESCAPE);
+		commit(true, false);
+		check(matches(60, "HUD safe area: 60 px"), "no swapchain must leave layout and readout untouched");
+		commit(false);
+		check(closed(100, "HUD safe area: 100 px") && st.time == before_time + .25f,
+			"drawable recovery must keep the unpainted Apply without replaying the canceled draft");
+
+		key('B');
+		commit(false);
+		check(matches(0, "HUD safe area: 0 px"), "keyboard B must cycle from the latest confirmed value");
+		open();
+		// Inject the host-facing action payload to exercise validation even for
+		// sources that an authored runtime would not send as normal buttons.
+		on_hud_action("pause_safe_0", "hud.safe_area.unknown", &st);
+		on_hud_action("skill1", "hud.safe_area.100", &st);
+		on_hud_action("pause_safe_value", "hud.safe_area.100", &st);
+		commit(true);
+		check(matches(0, "HUD safe area: 0 px"), "unknown, outside and non-button sources must be ignored");
+	}
+	destroy_hud(&st);
+	if (!check_edges) return ok;
+
+	auto variant = input;
+	auto& nodes = variant.content.design.nodes;
+	nodes.at("pause_safe_value").props.erase("bind_text");
+	for (const bool wrong_type : {false, true})
+	{
+		if (wrong_type) nodes.at("skill2").props["bind_enabled"] = std::string(kSafeAreaText);
+		hud_state old;
+		if (build_hud(&old, variant, nameplate, nullptr, nullptr))
+		{
+			click_hud(old, old.design->widget("pause_button"));
+			finish_hud_frame(&old, false, true);
+			click_hud(old, old.design->widget("pause_safe_60"));
+			click_hud(old, old.design->widget("pause_safe_apply"));
+			const bool applied = finish_hud_frame(&old, true, true);
+			const auto text = old.design->inspect_data(kSafeAreaText);
+			check(applied && hud_safe_area_matches(old, 60, "HUD safe area: 0 px") &&
+				!old.safe_text_bound && old.safe_confirmed == 1,
+				"missing or non-text readout must not block Apply");
+			check(wrong_type ? text && text->type == ui::value_type::boolean && !text->published : !text,
+				"Apply must not publish to a missing or non-text readout field");
+		}
+		else
+			check(false, "could not mount compatible readout fixture");
+		destroy_hud(&old);
+	}
+	nodes.at("skill2").props.erase("bind_enabled");
+	nodes.at("pause_close").props.erase("nav_up");
+	nodes.at("pause_close").props.erase("nav_left");
+	nodes.at(kPauseDialog).children = {"pause_title", "pause_hint", "pause_close"};
+	for (const auto id : {"pause_safe_value", "pause_safe_presets", "pause_safe_footer",
+		"pause_safe_0", "pause_safe_60", "pause_safe_100", "pause_safe_apply"}) nodes.erase(id);
+	hud_state legacy;
+	if (build_hud(&legacy, variant, nameplate, nullptr, nullptr))
+	{
+		vgui_input_key(legacy.ui, 'B', 1, 0);
+		finish_hud_frame(&legacy, false, true);
+		click_hud(legacy, legacy.design->widget("pause_button"));
+		finish_hud_frame(&legacy, false, true);
+		check(game_paused(&legacy), "older design must still open its pause menu");
+		vgui_input_key(legacy.ui, VGUI_KEY_ESCAPE, 1, 0);
+		check(finish_hud_frame(&legacy, true, true) && !game_paused(&legacy) &&
+			vgui_get_focus(legacy.ui) == legacy.design->widget("skill1") && hud_safe_area_matches(legacy, 60, {}),
+			"older design must still return, focus the skill and preserve keyboard insets");
+	}
+	else
+		check(false, "could not mount the older pause menu");
+	destroy_hud(&legacy);
+	return ok;
+}
+
+static bool check_packaged_hud_safe_area(const hud_input& input, const hud_input& nameplate)
+{
+	struct temporary_directory
+	{
+		fs::path path;
+		~temporary_directory()
+		{
+			std::error_code ignored;
+			if (!path.empty()) fs::remove_all(path, ignored);
+		}
+	} temporary;
+	std::error_code ec;
+	const auto parent = fs::temp_directory_path(ec);
+	if (!ec)
+	{
+		std::random_device random;
+		for (int attempt = 0; attempt < 32; ++attempt)
+		{
+			auto candidate = parent / ("vgui-hud-check-" + std::to_string(random()) + "-" + std::to_string(random()));
+			if (fs::create_directory(candidate, ec))
+			{
+				temporary.path = std::move(candidate);
+				break;
+			}
+			if (ec) break;
+		}
+	}
+	if (temporary.path.empty())
+	{
+		std::fputs("hud safe area check: could not reserve a package test directory\n", stderr);
+		return false;
+	}
+
+	const auto directory = temporary.path / "hud";
+	const auto package = temporary.path / ("hud" + std::string(ui::json_delivery_suffix));
+	const auto& authored = input.content.design;
+	ui::diagnostic error;
+	hud_input delivered, embedded;
+	if (!ui::export_delivery(authored, input.project_root, directory, &error) ||
+		!ui::export_json_delivery(authored, input.project_root, package, &error) ||
+		!read_design(directory, delivered, error) || !read_design(package, embedded, error))
+	{
+		std::fprintf(stderr, "hud safe area check: package round-trip failed (%s): %s\n",
+			error.path.c_str(), error.message.c_str());
+		return false;
+	}
+	const bool directory_ok = check_hud_safe_area(delivered, nameplate, false);
+	const bool embedded_ok = check_hud_safe_area(embedded, nameplate, false);
+	return directory_ok && embedded_ok;
+}
+
 static bool check_hud_pause(const hud_input& input, const hud_input& nameplate)
 {
 	bool ok = true;
@@ -1360,10 +1677,19 @@ static bool check_hud_pause(const hud_input& input, const hud_input& nameplate)
 		hud_state custom;
 		if (build_hud(&custom, variant, nameplate, nullptr, nullptr))
 		{
-			if (other_modal) check(custom.design->open_modal(other_modal), "could not open the non-pause modal");
+			if (other_modal)
+			{
+				check(custom.design->open_modal(other_modal), "could not open the non-pause modal");
+				click_hud(custom, custom.design->widget("pause_safe_100"));
+				click_hud(custom, custom.design->widget("pause_safe_apply"));
+			}
 			finish_hud_frame(&custom, game_paused(&custom), true, .25f);
 			check(!custom.pause_dialog && !game_paused(&custom) && custom.time == .25f,
 				"HUD without a declared pause_dialog must keep simulating");
+			if (other_modal)
+				check(vgui_modal_panel(custom.ui) == custom.design->widget(other_modal) &&
+					hud_safe_area_matches(custom, 0, "HUD safe area: 0 px"),
+					"safe-area actions in a different modal must leave the inset unchanged");
 		}
 		else
 			check(false, "could not mount a compatible HUD");
@@ -1625,6 +1951,7 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 		constexpr int wide_width = 2520, wide_height = 1080; // 21:9
 		check_layout(wide_width, wide_height, {});
 		check(vgui_input_key(st.ui, 'B', 1, 0) != 0, "B must cycle the safe-area preset");
+		check(finish_hud_frame(&st, false, true), "could not apply the safe-area preset");
 		check_layout(wide_width, wide_height, {60, 60, 60, 60});
 		constexpr hud_insets asymmetric{96, 40, 32, 104};
 		st.pending_safe_area = asymmetric;
@@ -2042,7 +2369,7 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 			vgui_input_mouse_move(st.ui, px, py);
 			vgui_input_mouse_down(st.ui, 3, px, py, 1);
 			vgui_input_mouse_up(st.ui, 3, px, py, 1);
-			finish_hud_input(&st, false, true);
+			check(finish_hud_frame(&st, false, true), "selection HUD: could not service input");
 			check(st.selected == -1 && publish_selection(&st) && !vgui_widget_get_visible(target),
 				"selection HUD: right-click through the panel must clear selection and hide it");
 			for (const auto key : {"selection.name", "selection.hp_ratio", "selection.mana_ratio"})
@@ -2170,7 +2497,7 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 		check(st.selected == -1, "scene picking must wait for the click to complete");
 		vgui_input_mouse_up(st.ui, 1, x, y, 1);
 		check(st.selected == -1 && st.pending.selection == 1, "scene picking must defer publishing the hit");
-		finish_hud_input(&st, false, true);
+		check(finish_hud_frame(&st, false, true), "picking: could not service input");
 		check(st.selected == 1, "clicking the reticle dot must select the cube behind it");
 
 		auto variant = input;
@@ -2247,7 +2574,15 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 		destroy_hud(&custom);
 	}
 	destroy_hud(&st);
-	if (bundled_hud) ok = check_hud_pause(input, nameplate) && ok;
+	if (bundled_hud)
+	{
+		ok = check_hud_pause(input, nameplate) && ok;
+		const bool authored = check_hud_safe_area(input, nameplate, true);
+		const bool packaged = check_packaged_hud_safe_area(input, nameplate);
+		if (authored && packaged)
+			std::puts("hud safe area check: ok (preview, Apply, rollback, directory and single-file packages)");
+		ok = authored && packaged && ok;
+	}
 	if (ok) std::puts("hud design check: ok (screen HUD, world billboard and independent nameplates, no remount)");
 	return ok ? 0 : 1;
 }
@@ -2300,27 +2635,42 @@ static bool smoke_pause_gamepad(app_mgr& host, SDL_Window* window, hud_state& st
 		{
 			host.pump_gamepad(); // Sample neutral first, even after a previous device was held.
 			click_hud(st, open);
-			finish_hud_frame(&st, false, true, 1.0f / 60.0f);
-			const bool was_paused = game_paused(&st);
+			const bool opened = finish_hud_frame(&st, false, true, 1.0f / 60.0f) && game_paused(&st);
 			const float paused_time = st.time;
 			const auto gamepad = SDL_GetGamepadFromID(id);
-			if (was_paused && gamepad && SDL_SetJoystickVirtualButton(pad.get(), SDL_GAMEPAD_BUTTON_EAST, true))
-			{
+			const auto focused = [&](std::string_view target) {
+				auto* widget = st.design->widget(target);
+				return widget && vgui_get_focus(st.ui) == widget;
+			};
+			const auto tap = [&](SDL_GamepadButton button) {
+				if (SDL_GetKeyboardFocus() != window ||
+					!SDL_SetJoystickVirtualButton(pad.get(), button, true)) return false;
+				const bool was_paused = game_paused(&st);
 				SDL_UpdateJoysticks();
-				const bool pressed = SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_EAST);
-				host.pump_gamepad(); // Real SDL state goes through the production B mapping.
-				finish_hud_frame(&st, was_paused, true, 1.0f / 60.0f);
-				const bool released = SDL_SetJoystickVirtualButton(pad.get(), SDL_GAMEPAD_BUTTON_EAST, false);
+				const bool pressed = SDL_GetGamepadButton(gamepad, button);
+				host.pump_gamepad();
+				const bool finished = finish_hud_frame(&st, was_paused, true, 1.0f / 60.0f);
+				const bool released = SDL_SetJoystickVirtualButton(pad.get(), button, false);
 				SDL_UpdateJoysticks();
 				host.pump_gamepad();
-				ok = pressed && released && !game_paused(&st) && vgui_get_focus(st.ui) == skill &&
-					st.time == paused_time;
-			}
+				return pressed && released && !SDL_GetGamepadButton(gamepad, button) && finished;
+			};
+			ok = opened && gamepad && focused("pause_close") &&
+				tap(SDL_GAMEPAD_BUTTON_DPAD_UP) && focused("pause_safe_60") &&
+				hud_safe_area_matches(st, 0, "HUD safe area: 0 px") &&
+				tap(SDL_GAMEPAD_BUTTON_SOUTH) && hud_safe_area_matches(st, 60, "Preview: 60 px (confirmed: 0 px)") &&
+				tap(SDL_GAMEPAD_BUTTON_DPAD_DOWN) && focused("pause_safe_apply") &&
+				tap(SDL_GAMEPAD_BUTTON_SOUTH) && game_paused(&st) && hud_safe_area_matches(st, 60, "HUD safe area: 60 px") &&
+				tap(SDL_GAMEPAD_BUTTON_DPAD_UP) && tap(SDL_GAMEPAD_BUTTON_DPAD_RIGHT) && focused("pause_safe_100") &&
+				tap(SDL_GAMEPAD_BUTTON_SOUTH) && hud_safe_area_matches(st, 100, "Preview: 100 px (confirmed: 60 px)") &&
+				tap(SDL_GAMEPAD_BUTTON_EAST) && !game_paused(&st) && vgui_get_focus(st.ui) == skill &&
+				hud_safe_area_matches(st, 60, "HUD safe area: 60 px") && st.time == paused_time;
 		}
 	}
 	if (id && !SDL_DetachVirtualJoystick(id)) ok = false;
 	host.pump_gamepad(); // Release the backend's disconnected handle before SDL shutdown.
-	std::printf("hud pause gamepad smoke: %s (virtual B closes pause and restores skill focus)\n", ok ? "ok" : "FAIL");
+	std::printf("hud pause gamepad smoke: %s (%dx%d, virtual directions/A preview and Apply; B rolls back and refocuses Q)\n",
+		ok ? "ok" : "FAIL", st.last_w, st.last_h);
 	return ok;
 }
 
@@ -2538,7 +2888,12 @@ int main(int argc, char** argv)
 		if (smoke && smoke_frames == 19) click_hud(st, 3, 4, 4);
 
 		// Keep the smoke test's click pose independent of GPU and window startup time.
-		finish_hud_frame(&st, was_paused, true, smoke ? 1.0f / 60.0f : delta);
+		if (!finish_hud_frame(&st, was_paused, true, smoke ? 1.0f / 60.0f : delta))
+		{
+			std::fputs("hud: could not lay out the safe-area preview\n", stderr);
+			ok = false;
+			break;
+		}
 		if (!publish_selection(&st) || !update_nameplates(&st, cw, ch) || !publish_billboard(&st))
 		{
 			std::fputs("hud: could not publish world UI data\n", stderr);

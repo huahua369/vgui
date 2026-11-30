@@ -125,13 +125,36 @@
       "bind_value": "selection.mana_ratio", "accent_color": "#6399F0"}},
     "pause_dialog": {"type": "panel", "name": "Pause menu", "props": {
       "modal": true, "modal_start_focus": "pause_close", "modal_return_focus": "skill1", "anchor_x": "center", "anchor_y": "center",
-      "width": 360, "height": 176, "layout": "column", "align_items": "stretch",
+      "width": 400, "height": 216, "layout": "column", "align_items": "stretch",
       "pad_left": 20, "pad_top": 17, "pad_right": 20, "pad_bottom": 17, "gap": 10,
       "background": "#263144", "border_color": "#638AB0", "border_width": 1},
-      "children": ["pause_title", "pause_hint", "pause_close"]},
+      "children": ["pause_title", "pause_safe_value", "pause_safe_presets", "pause_hint", "pause_safe_footer"]},
     "pause_title": {"type": "label", "props": {"text": "Pause menu", "font_size": 22}},
-    "pause_hint": {"type": "label", "props": {"text": "Esc / B to go back", "font_size": 15}},
-    "pause_close": {"type": "button", "props": {"text": "Back to skills", "height": 38, "close_modal": true, "focus_alpha": 1}}
+    "pause_safe_value": {"type": "label", "props": {
+      "text": "HUD safe area: 0 px", "bind_text": "hud.safe_area.current", "font_size": 16}},
+    "pause_safe_presets": {"type": "panel", "name": "HUD safe area presets", "props": {
+      "layout": "row", "height": 34, "align_items": "stretch", "gap": 8, "background": "#00000000"},
+      "children": ["pause_safe_0", "pause_safe_60", "pause_safe_100"]},
+    "pause_safe_0": {"type": "button", "props": {
+      "text": "0 px", "grow": 1, "action": "hud.safe_area.0", "focus_alpha": 1,
+      "nav_right": "pause_safe_60", "nav_down": "pause_safe_apply"}},
+    "pause_safe_60": {"type": "button", "props": {
+      "text": "60 px", "grow": 1, "action": "hud.safe_area.60", "focus_alpha": 1,
+      "nav_left": "pause_safe_0", "nav_right": "pause_safe_100", "nav_down": "pause_safe_apply"}},
+    "pause_safe_100": {"type": "button", "props": {
+      "text": "100 px", "grow": 1, "action": "hud.safe_area.100", "focus_alpha": 1,
+      "nav_left": "pause_safe_60", "nav_down": "pause_close"}},
+    "pause_hint": {"type": "label", "props": {
+      "text": "Apply to keep. Esc / B discards preview.", "font_size": 14}},
+    "pause_safe_footer": {"type": "panel", "props": {
+      "layout": "row", "height": 38, "align_items": "stretch", "gap": 8, "background": "#00000000"},
+      "children": ["pause_safe_apply", "pause_close"]},
+    "pause_safe_apply": {"type": "button", "props": {
+      "text": "Apply", "grow": 1, "action": "hud.safe_area.apply", "focus_alpha": 1,
+      "nav_up": "pause_safe_60", "nav_right": "pause_close"}},
+    "pause_close": {"type": "button", "props": {
+      "text": "Return to game", "grow": 1, "close_modal": true, "focus_alpha": 1,
+      "nav_up": "pause_safe_60", "nav_left": "pause_safe_apply"}}
   },
   "resources": {}
 }

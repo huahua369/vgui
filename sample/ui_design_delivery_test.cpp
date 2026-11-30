@@ -454,9 +454,25 @@ void test_hud_delivery() {
     std::unique_ptr<vgui_context, decltype(&vgui_destroy)> ctx(vgui_create(nullptr, 16), &vgui_destroy);
     check(bool(ctx), "create HUD delivery context");
     vgui_context_set_safe_area(ctx.get(), 44, 3, 16, 30);
+    struct action_log {
+        int calls = 0;
+        std::string id, action;
+    } log;
     ui::runtime runtime(ctx.get());
+    ui::runtime_bindings bindings;
+    bindings.on_action = [](std::string_view id, std::string_view action, void* user) noexcept {
+        auto& received = *static_cast<action_log*>(user);
+        ++received.calls;
+        received.id = id;
+        received.action = action;
+    };
+    bindings.user = &log;
+    const auto press_key = [&](int key) {
+        vgui_input_key(ctx.get(), key, 1, VGUI_MOD_NONE);
+        vgui_input_key(ctx.get(), key, 0, VGUI_MOD_NONE);
+    };
     const auto mount_live_hud = [&](const ui::document& doc, bool smooth) {
-        check(runtime.mount(doc, 1, {}, &error) && runtime.layout({1720, 720, 1.5f}), "mount delivered HUD");
+        check(runtime.mount(doc, 1, bindings, &error) && runtime.layout({1720, 720, 1.5f}), "mount delivered HUD");
         check(runtime.focus_default() && vgui_get_focus(ctx.get()) == runtime.widget("skill1"),
             "delivered HUD must keep its initial skill focus");
         check(vgui_focus_navigate(ctx.get(), VGUI_NAV_LEFT) && vgui_get_focus(ctx.get()) == runtime.widget("skill6") &&
@@ -464,11 +480,45 @@ void test_hud_delivery() {
             "delivered HUD must round-trip focus links");
         check(runtime.has_modals() && vgui_focus_navigate(ctx.get(), VGUI_NAV_UP) &&
             vgui_get_focus(ctx.get()) == runtime.widget("pause_button"), "delivered HUD must keep the pause opener reachable");
-        vgui_input_key(ctx.get(), VGUI_KEY_ENTER, 1, 0);
+        press_key(VGUI_KEY_ENTER);
         runtime.service_modals();
-        check(vgui_modal_panel(ctx.get()) == runtime.widget("pause_dialog") &&
+        auto* pause = runtime.widget("pause_dialog");
+        check(pause && vgui_modal_panel(ctx.get()) == pause &&
             vgui_get_focus(ctx.get()) == runtime.widget("pause_close"), "delivered pause dialog must open and take focus");
-        vgui_input_key(ctx.get(), VGUI_KEY_ESCAPE, 1, 0);
+        auto* readout = runtime.widget("pause_safe_value");
+        check(readout && vgui_widget_get_kind(readout) == VGUI_LABEL &&
+            std::string_view(vgui_widget_get_text(readout)) == "HUD safe area: 0 px",
+            "delivered pause dialog must keep the authored safe-area readout");
+        const auto move_focus = [&](vgui_nav_direction direction, std::string_view id) {
+            const int before = log.calls;
+            check(vgui_focus_navigate(ctx.get(), direction) && vgui_get_focus(ctx.get()) == runtime.widget(id),
+                "delivered safe-area focus must reach "s + std::string(id));
+            check(log.calls == before, "moving safe-area focus must not dispatch an action");
+        };
+        const auto activate = [&](std::string_view id, std::string_view action) {
+            const int before = log.calls;
+            press_key(VGUI_KEY_ENTER);
+            check(log.calls == before + 1 && log.id == id && log.action == action,
+                "delivered action must carry its source ID and action: "s + std::string(id));
+            runtime.service_modals();
+            check(vgui_modal_panel(ctx.get()) == pause, "safe-area actions must not close the pause dialog");
+        };
+        move_focus(VGUI_NAV_UP, "pause_safe_60");
+        activate("pause_safe_60", "hud.safe_area.60");
+        move_focus(VGUI_NAV_LEFT, "pause_safe_0");
+        activate("pause_safe_0", "hud.safe_area.0");
+        move_focus(VGUI_NAV_RIGHT, "pause_safe_60");
+        move_focus(VGUI_NAV_RIGHT, "pause_safe_100");
+        activate("pause_safe_100", "hud.safe_area.100");
+        constexpr std::string_view preview = "Preview: 100 px (confirmed: 0 px)";
+        check(runtime.set_data("hud.safe_area.current", ui::value{std::string(preview)}) &&
+            runtime.widget("pause_safe_value") == readout && std::string_view(vgui_widget_get_text(readout)) == preview,
+            "delivered safe-area binding must update the mounted label");
+        move_focus(VGUI_NAV_LEFT, "pause_safe_60");
+        move_focus(VGUI_NAV_DOWN, "pause_safe_apply");
+        activate("pause_safe_apply", "hud.safe_area.apply");
+        move_focus(VGUI_NAV_RIGHT, "pause_close");
+        press_key(VGUI_KEY_ESCAPE);
         check(!vgui_modal_active(ctx.get()) && vgui_get_focus(ctx.get()) == runtime.widget("skill1"),
             "delivered pause dialog must restore authored focus on return");
         ui::pixel_rect radar{}, reticle{};
