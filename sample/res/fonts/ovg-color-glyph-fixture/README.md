@@ -46,7 +46,7 @@ python sample/res/fonts/ovg-color-glyph-fixture/regenerate.py --check
 混合 COLR/CPAL 记录以及 SHA-256，并在内存中重建核对字节一致性，不写磁盘。
 
 - 文件大小：1948 字节
-- GPU 基线：构建 `ovg_color_glyph_test` 后运行 `out/build/x64-page-nav/bin/ovg_color_glyph_test.exe`（路径按构建目录调整）。旧 OVG 在 400 px 的保色断言预期失败，暂不注册到 CTest；实现 O1 保色后再注册同一断言。退出码 1 表示像素断言失败，2 表示夹具或探针出错，77 表示无可用 SDL 视频／Vulkan 设备。
+- GPU 回归：构建 `ovg_color_glyph_test` 和 `vgui_color_glyph_test` 后运行 `ctest --test-dir <构建目录> -R '^(ovg|vgui)_color_glyph_gpu$' -V`。同一组断言分别走 OVG 和 VGUI 的 SDL3 后端；还检测保序、裁剪、预算降级、提交失败和缓存清理。旧 OVG 在 400 px 的保色断言预期失败。退出码 1 表示断言失败，2 表示夹具或探针出错，77 表示无可用 SDL 视频／Vulkan 设备或必要的渲染格式。
 - SHA-256：`f1fa6a2202527fba1bba0fa60b57222046d85a76ac8d0ba8d21b3847d4662036`
 - API 核对（2026-11-30）：[FontTools 4.61.1 发布说明](https://github.com/fonttools/fonttools/releases/tag/4.61.1)
   （2025-12-12）、同版 [`FontBuilder`](https://github.com/fonttools/fonttools/blob/4.61.1/Lib/fontTools/fontBuilder.py)

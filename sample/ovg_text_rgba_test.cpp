@@ -2,6 +2,7 @@
 #include "pch.h" // ovg_c.h uses glm types
 #include <ovg_c.h>
 #include <ovg_fonts.h>
+#include <ovg_color_glyph.h>
 #include <hb-raster.h>
 #include <algorithm>
 #include <array>
@@ -135,7 +136,85 @@ static void test_layout(font_cache_cx* cache, const char* path) {
         pixels == saved, "reject layout whose font cache has been cleared, without writes");
 }
 
+static void test_color_glyph_fallback() {
+    const auto name = "RgbaColorFixture";
+    const auto path = std::string(VGUI_SOURCE_DIR) +
+        "/sample/res/fonts/ovg-color-glyph-fixture/OvgColorGlyphFixture.ttf";
+    const std::unique_ptr<font_cache_cx, decltype(&free_font_cache)> cache(new_font_cache(), free_font_cache);
+    const std::unique_ptr<font_familys_t, decltype(&delete_font_family)> family(
+        cache && load_font_from_path(cache.get(), path.c_str(), name)
+            ? new_font_family(cache.get(), name, nullptr) : nullptr, delete_font_family);
+    if (!family || family->count != 1) {
+        check(false, "resolve COLR fixture for RGBA and budget tests");
+        return;
+    }
+
+    auto& budget = *cache->color_tile_budget;
+    constexpr int size = 400, w = 440, h = 440, pen = 16;
+    std::vector<uint8_t> pixels(w * h * 4);
+    const auto at = [&](int x, int y) {
+        const auto* p = pixels.data() + 4 * ((pen + size - y) * w + pen + x);
+        return std::array{p[0], p[1], p[2], p[3]};
+    };
+    const auto render = [&](const char* str) {
+        std::fill(pixels.begin(), pixels.end(), 0);
+        text_st_t text{};
+        text.pos = {pen, pen}; text.size = {w - pen, h - pen};
+        text.text = str; text.text_len = -1;
+        text_style_t style{};
+        style.family = family.get(); style.fontsize = size; style.color = 0xff29c1e1;
+        text_box_rt box{};
+        box.baseline = size;
+        return vg_render_text_rgba8(&text, &style, &box, pixels.data(), w, h, w * 4, nullptr);
+    };
+    const std::array<uint8_t, 4> red{255, 0, 0, 255}, green{0, 255, 0, 255}, blue{0, 0, 255, 255};
+    budget.cpu_limit = 0;
+    check(render("\xf0\x9f\x98\x83") && at(80, 40) == red && at(200, 140) == blue,
+        "CPU RGBA independently paints full-size COLRv0");
+    check(render("\xf0\x9f\x98\x84") && at(80, 40) == green && at(270, 190) == blue,
+        "CPU RGBA paints full-size COLRv1 without a base outline");
+    check(budget.cpu_bytes == 0 && budget.rejected == 0, "CPU RGBA does not draw from the GPU fallback pool");
+
+    auto* font = family->familys[0]->font;
+    hb_codepoint_t first = 0, second = 0, third = 0;
+    if (!hb_font_get_nominal_glyph(font, 0x1f603, &first) ||
+        !hb_font_get_nominal_glyph(font, 0x1f604, &second) ||
+        !hb_font_get_nominal_glyph(font, 0x1f600, &third)) {
+        check(false, "resolve budget test glyphs");
+        return;
+    }
+    budget.cpu_limit = 12 * 1024;
+    auto tile = cache->get_color_tile(font, first, 1600);
+    check(tile && tile->raster_size < size && tile->width <= 512 && tile->height <= 512 &&
+        budget.cpu_bytes > 0 && budget.cpu_bytes <= budget.cpu_limit, "paint only the preflighted low-density tile");
+    check(tile && cache->get_color_tile(font, first, 400) == tile &&
+        cache->get_color_tile(font, first, 800) == tile, "reuse the same immutable tile across large sizes");
+    const auto charged = budget.cpu_bytes.load();
+    check(!cache->get_color_tile(font, second, size) && budget.rejected == 1,
+        "refuse a second tile when its minimum raster size cannot fit");
+    check(!cache->get_color_tile(font, second, 800) && budget.rejected == 1 && budget.cpu_bytes == charged,
+        "do not retry or charge a rejected glyph on redraw");
+
+    budget.cpu_limit = 4 * 1024 * 1024;
+    cache->create_color_paint = +[]() -> hb_raster_paint_t* { return nullptr; };
+    check(!cache->get_color_tile(font, third, size) && budget.raster_failures == 1 &&
+        budget.cpu_bytes == charged, "raster allocation failure releases the reservation");
+    cache->create_color_paint = nullptr;
+    check(!cache->get_color_tile(font, third, size) && budget.raster_failures == 1,
+        "raster allocation failure is cached, even after the allocator recovers");
+    cache->color_tile_entry_limit = 3;
+    hb_codepoint_t ordinary = 0;
+    check(hb_font_get_nominal_glyph(font, 'A', &ordinary) &&
+        !cache->get_color_tile(font, ordinary, size) && budget.rejected == 2 &&
+        budget.raster_failures == 1, "metadata cap prevents new raster work");
+    cache->clear_load();
+    check(charged && budget.cpu_bytes == charged, "cache reset retains the bytes still held by a frame");
+    tile.reset();
+    check(budget.cpu_bytes == 0, "dropping the last frame reference releases its tile");
+}
+
 int main() {
+    test_color_glyph_fallback();
     font_cache_cx* cache = new_font_cache();
     check(cache != nullptr, "font cache");
     if (!cache) return 1;

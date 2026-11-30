@@ -25,6 +25,7 @@ gui实现
 #include <unordered_set>
 
 #include <ovg_c.h>
+#include "ovg_color_glyph.h"
 #include <unicode/ubrk.h>
 #include <unicode/utext.h>
 #include <unicode/utf8.h>
@@ -16710,9 +16711,8 @@ static void vgui_draw_widget(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg,
 		++ctx->recording_depth;
 		vgui_draw_widget_inner(w, cb, vg, clips);
 		--ctx->recording_depth;
-		// R3-1: stop_recording reuses the previous recording in place
-		// (its second parameter), so the re-record path never calls
-		// recording_destroy -- the internal buffers are recycled.
+		// R3-1: on success stop_recording reuses the previous recording in
+		// place. If the new draw cannot be recorded, discard the old snapshot.
 		if (ovg_recording_t* rec = cb->stop_recording(vg,
 			(ovg_recording_t*)w->cached_recording))
 		{
@@ -16728,6 +16728,14 @@ static void vgui_draw_widget(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg,
 				memcpy(w->cache_clip, &clips->stack.back(),
 					sizeof(glm::ivec4));
 			w->cache_dirty = false;
+		}
+		else if (w->cached_recording)
+		{
+			// A draw containing unsupported geometry is valid for this frame
+			// but must not leave a stale recording available for replay.
+			cb->recording_destroy((ovg_recording_t*)w->cached_recording);
+			w->cached_recording = nullptr;
+			w->cache_dirty = true;
 		}
 		return;
 	}
@@ -23444,7 +23452,12 @@ extern "C" {
 		if (!ctx)
 			return;
 		ovg_draw_data_t dd = get_draw_list(vg);
-		if (dd.image_desc_count == 0)
+		// Immutable COLR tile descriptors identify frame resources, not atlas
+		// updates. They do not invalidate unrelated widget recordings.
+		if (dd.image_desc_count == 0 || std::all_of(dd.image_desc, dd.image_desc + dd.image_desc_count,
+			[](const vg_image_desc_t* desc) {
+				return desc && desc->idx == ovg_color_tile_tag && ovg_find_color_tile(desc->img);
+			}))
 			return;
 		++ctx->style_epoch;
 		// Mark dirty only -- the next re-record reuses the recordings in

@@ -17,6 +17,7 @@
  */
 
 #include <vgui/backend/vgui_renderer_sdl3.h>
+#include "ovg_color_glyph_sdl3.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
@@ -310,6 +311,7 @@ struct vgpu_device_t {
 	SDL_GPUShader* geom_vert = nullptr;
 	SDL_GPUShader* geom_frag = nullptr;
 	vgpu_texture_t* empty_texture = nullptr;
+	ovg_sdl3_color_tiles::retirement* retired_color_tiles = nullptr;
 };
 
 struct vgpu_ctx_t {
@@ -322,6 +324,7 @@ struct vgpu_ctx_t {
 	std::unordered_map<uint64_t, vg_pipeline_set> alt_vg_pipelines;
 
 	std::unordered_map<uint32_t, vgpu_texture_t*> textures;
+	ovg_sdl3_color_tiles color_tiles;
 	std::vector<vgpu_texture_t*> pending_destroy;
 	uint32_t next_image_id = 1;
 
@@ -471,6 +474,7 @@ void submit_with_fence(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd)
 	staging_collect(ctx);
 	SDL_GPUFence* fence =
 		SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+	ctx->color_tiles.submitted(fence != nullptr);
 	if (!fence)
 	{
 		// 提交失败：本帧编码的上传不会被 GPU 读取，槽位可立即归还。
@@ -865,6 +869,16 @@ void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 			vg_image_desc_t* desc = data->image_desc[i];
 			if (!desc || !desc->img)
 				continue;
+			if (desc->idx == ovg_color_tile_tag) {
+				if (auto tile = ovg_find_color_tile(desc->img)) {
+					if (copy) {
+						SDL_EndGPUCopyPass(copy);
+						copy = nullptr;
+					}
+					ctx->color_tiles.prepare(ctx->device->gpu_device, cmd, ctx->device->retired_color_tiles, tile);
+					continue;
+				}
+			}
 
 			vgpu_texture_t* texture = nullptr;
 			const uint32_t old_id = desc->img->id;
@@ -1883,10 +1897,12 @@ void draw_geom(vg_fbo_t* fbo, SDL_GPURenderPass* pass, geom_cmd_t* cmd,
 	};
 	if (cmd->texture) {
 		auto* image = static_cast<vg_image_t*>(cmd->texture);
-		auto it = ctx->textures.find(image->id);
-		if (it != ctx->textures.end() && it->second->texture) {
-			binding.texture = it->second->texture;
-			binding.sampler = it->second->sampler ? it->second->sampler : ctx->device->empty_texture->sampler;
+		if (!ctx->color_tiles.bind(image, binding)) {
+			const auto it = ctx->textures.find(image->id);
+			if (it != ctx->textures.end() && it->second->texture) {
+				binding.texture = it->second->texture;
+				binding.sampler = it->second->sampler ? it->second->sampler : ctx->device->empty_texture->sampler;
+			}
 		}
 	}
 	SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
@@ -2032,6 +2048,7 @@ vgpu_device_t* vgpu_create_device(SDL_GPUDevice* gpu_device)
 
 	auto* device = new vgpu_device_t();
 	device->gpu_device = gpu_device;
+	device->retired_color_tiles = ovg_sdl3_color_tiles::retirement::attach(gpu_device);
 
 	device->vg_vert = compile_shader(gpu_device, SDL_GPU_SHADERSTAGE_VERTEX,
 		vg_vert, sizeof(vg_vert), 0, 1, 0, 0);
@@ -2059,8 +2076,10 @@ void vgpu_destroy_device(vgpu_device_t* device)
 {
 	if (!device)
 		return;
-	if (device->gpu_device)
-		SDL_WaitForGPUIdle(device->gpu_device);
+	if (device->gpu_device) {
+		if (device->retired_color_tiles) device->retired_color_tiles->detach(device->gpu_device);
+		else SDL_WaitForGPUIdle(device->gpu_device);
+	}
 	if (device->empty_texture) {
 		destroy_texture(device->empty_texture);
 		device->empty_texture = nullptr;
@@ -2129,8 +2148,6 @@ void vgpu_destroy_context(vgpu_ctx_t* ctx)
 		return;
 
 	SDL_GPUDevice* device = ctx->device ? ctx->device->gpu_device : nullptr;
-	if (device)
-		SDL_WaitForGPUIdle(device);
 
 	if (ctx->pass) {
 		SDL_EndGPURenderPass(ctx->pass);
@@ -2144,6 +2161,7 @@ void vgpu_destroy_context(vgpu_ctx_t* ctx)
 		ctx->current_cmd = nullptr;
 	}
 	ctx->swapchain_acquired = false;
+	if (device) ctx->color_tiles.close(device, ctx->device->retired_color_tiles);
 
 	for (SDL_GPUGraphicsPipeline* pipeline : ctx->vg_pipelines) {
 		if (pipeline && device)
@@ -2588,6 +2606,7 @@ void vgpu_render_frame(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_t count)
 		return;
 
 	staging_collect(ctx);
+	ctx->color_tiles.collect(ctx->device->gpu_device, ctx->device->retired_color_tiles);
 
 	if (count == 0 || !data) {
 		if (ctx->current_cmd) {
@@ -2767,5 +2786,5 @@ void vgpu_wait_idle(vgpu_ctx_t* ctx)
 {
 	if (!ctx || !ctx->device || !ctx->device->gpu_device)
 		return;
-	SDL_WaitForGPUIdle(ctx->device->gpu_device);
+	ctx->color_tiles.collect(ctx->device->gpu_device, ctx->device->retired_color_tiles, true);
 }
