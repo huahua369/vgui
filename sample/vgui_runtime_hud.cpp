@@ -79,6 +79,7 @@ static constexpr std::array<std::pair<std::string_view, ui::value_type>, 4> kSel
 static constexpr std::array kSkillActions = {
 	"hud.skill.1", "hud.skill.2", "hud.skill.3", "hud.skill.4", "hud.skill.5", "hud.skill.6"
 };
+static constexpr char kPauseDialog[] = "pause_dialog";
 enum hud_progress_index { hp_progress, shield_progress, ult_progress, first_skill_progress };
 
 struct hud_progress
@@ -129,6 +130,24 @@ struct hud_mount_assets
 
 using hud_insets = std::array<int, 4>; // Logical left, top, right, bottom.
 
+struct hud_actions
+{
+	std::array<bool, kSkillActions.size()> skills{};
+	bool ultimate = false;
+	std::optional<int> selection; // -1 clears; no value leaves the selection alone.
+};
+
+struct hud_frame_clock
+{
+	std::optional<Uint64> previous;
+
+	float sample(Uint64 ticks)
+	{
+		const auto last = std::exchange(previous, ticks);
+		return last ? static_cast<float>(ticks - *last) / 1000.f : 0.f;
+	}
+};
+
 struct hud_state
 {
 	vgui_context* ui = nullptr;
@@ -150,7 +169,8 @@ struct hud_state
 		{"cooldown6", "skill.6.cooldown"},
 	}};
 	vgui_widget* status = nullptr;
-	std::array<bool, kSkillActions.size()> pending_skills{};
+	vgui_widget* pause_dialog = nullptr;
+	hud_actions pending;
 
 	// R4-2 demo: radial ultimate cooldown + safe-area cycling.
 	float ult_cd = 0.0f;
@@ -291,15 +311,7 @@ static void activate_skill(hud_state* st, int slot)
 	vgui_spawn_float_text(st->ui, x + width * 0.5f, y - 6.0f, "3.0s", 0xFFFFE080, 1.2f, 26.0f);
 }
 
-static void apply_hud_actions(hud_state* st)
-{
-	// The JSON callback runs during input dispatch; update live widgets afterward.
-	for (int i = 0; i < (int)st->pending_skills.size(); ++i)
-		if (std::exchange(st->pending_skills[i], false)) activate_skill(st, i);
-}
-
 static int pick_unit(const hud_state* st, float mx, float my);
-static void select_unit(hud_state* st, int index);
 
 // R5-2: clicks that miss every HUD widget land on the root panel; unproject
 // them into the scene and select the entity under the cursor.  Right click
@@ -312,14 +324,15 @@ static void on_root_event(vgui_widget*, const vgui_event* e, void* user)
 		return;
 	if (e->button == 3)
 	{
-		select_unit(st, -1);
+		st->pending.selection = -1;
 		return;
 	}
 	if (e->button == 1)
 	{
+		// Pick with the camera/viewport of the click, not of the next frame.
 		const int hit = pick_unit(st, e->x, e->y);
 		if (hit >= 0)
-			select_unit(st, hit);
+			st->pending.selection = hit;
 	}
 }
 
@@ -337,13 +350,13 @@ static int on_key(vgui_context*, int key, int down, int, void* user)
 	{
 		if (key == (int)(unsigned char)kSkillKeys[i])
 		{
-			st->pending_skills[i] = true;
+			st->pending.skills[i] = true;
 			return 1;
 		}
 	}
 	if (key == 'U')
 	{
-		st->ult_cd = 5.0f;
+		st->pending.ultimate = true;
 		return 1;
 	}
 	if (key == 'B')
@@ -591,8 +604,12 @@ static bool build_hud(hud_state* st, const hud_input& input, const hud_input& na
 		[](std::string_view, std::string_view action, void* user) noexcept {
 			auto* state = static_cast<hud_state*>(user);
 			for (std::size_t i = 0; i < kSkillActions.size(); ++i)
-				if (action == kSkillActions[i]) state->pending_skills[i] = true;
+				if (action == kSkillActions[i]) state->pending.skills[i] = true;
 		})) return false;
+
+	if (const auto pause = document.nodes.find(kPauseDialog);
+		pause != document.nodes.end() && ui::is_modal_panel(pause->second))
+		st->pause_dialog = st->design->widget(kPauseDialog);
 
 	const auto require = [&](const char* id, vgui_widget_kind kind) -> vgui_widget* {
 		auto* w = st->design->widget(id);
@@ -1010,6 +1027,31 @@ static void simulate(hud_state* st, float delta)
 	}
 }
 
+static bool game_paused(const hud_state* st)
+{
+	return st->pause_dialog && vgui_modal_panel(st->ui) == st->pause_dialog;
+}
+
+static bool finish_hud_input(hud_state* st, bool was_paused, bool drawable)
+{
+	st->design->service_modals();
+	const auto actions = std::exchange(st->pending, {});
+	// Buttons defer modal changes; Escape/B may already have closed the modal
+	// inside the event pump. Don't carry game input or time across either edge.
+	if (!drawable || was_paused || game_paused(st)) return false;
+
+	for (std::size_t i = 0; i < actions.skills.size(); ++i)
+		if (actions.skills[i]) activate_skill(st, static_cast<int>(i));
+	if (actions.ultimate) st->ult_cd = 5.0f;
+	if (actions.selection) select_unit(st, *actions.selection);
+	return true;
+}
+
+static void finish_hud_frame(hud_state* st, bool was_paused, bool drawable, float dt)
+{
+	if (finish_hud_input(st, was_paused, drawable)) simulate(st, dt);
+}
+
 static void feed_scene(hud_state* st)
 {
 	phase0_instance insts[kEntityCount] = {};
@@ -1209,6 +1251,140 @@ struct minimap_draw_probe
 		return std::move(result);
 	}
 };
+
+static void click_hud(hud_state& st, int button, float x, float y)
+{
+	vgui_input_mouse_move(st.ui, x, y);
+	vgui_input_mouse_down(st.ui, button, x, y, 1);
+	vgui_input_mouse_up(st.ui, button, x, y, 1);
+}
+
+static void click_hud(hud_state& st, vgui_widget* widget)
+{
+	float x, y, w, h;
+	vgui_widget_get_rect(widget, &x, &y, &w, &h);
+	click_hud(st, 1, x + w * .5f, y + h * .5f);
+}
+
+static bool check_hud_pause(const hud_input& input, const hud_input& nameplate)
+{
+	bool ok = true;
+	const auto check = [&](bool pass, const char* message) {
+		if (!pass) std::fprintf(stderr, "hud pause check: %s\n", message);
+		ok = ok && pass;
+	};
+	hud_state st;
+	if (!build_hud(&st, input, nameplate, nullptr, nullptr))
+	{
+		destroy_hud(&st);
+		return false;
+	}
+	auto* open = st.design->widget("pause_button");
+	auto* resume = st.design->widget("pause_close");
+	auto* skill = st.design->widget("skill1");
+	if (!open || !resume || !skill || !st.pause_dialog)
+	{
+		std::fputs("hud pause check: missing bundled pause controls\n", stderr);
+		destroy_hud(&st);
+		return false;
+	}
+	const auto key = [&](int code) { vgui_input_key(st.ui, code, 1, 0); };
+	key('Q');
+	key('U');
+	finish_hud_frame(&st, false, true, .25f);
+	check(st.skill_cd[0] == 2.75f && st.ult_cd == 4.75f, "normal input must start both cooldowns");
+	select_unit(&st, 2);
+	// Place a known target behind the reticle for a same-batch click.
+	st.cam_eye[1] = st.cam_target[1] = kEntityCenterY;
+	std::ranges::fill(st.ent_z, 20.f);
+	st.ent_x[0] = st.ent_z[0] = 0;
+	const auto state = [&] {
+		return std::tuple{st.time, st.selected, st.hp_value, st.shield_value, st.ult_cd,
+			std::to_array(st.skill_cd), std::to_array(st.ent_x), std::to_array(st.ent_z),
+			std::to_array(st.ent_hp), std::to_array(st.ent_mp)};
+	};
+	const auto frozen = state();
+	const auto begin_open = [&] {
+		const bool was_paused = game_paused(&st);
+		click_hud(st, open);
+		check(!game_paused(&st), "opening via button is deferred until after dispatch");
+		return was_paused;
+	};
+	bool was_paused = begin_open();
+	key('W');
+	key('U');
+	click_hud(st, 1, st.last_w * .5f, st.last_h * .5f);
+	check(st.pending.skills[1] && st.pending.ultimate && st.pending.selection == 0 && state() == frozen,
+		"opening batch must receive real game input but defer writes");
+	finish_hud_frame(&st, was_paused, true, .5f);
+	check(game_paused(&st) && vgui_get_focus(st.ui) == resume && state() == frozen,
+		"opening must freeze the game and focus the resume button without committing gameplay");
+	check(layout_hud(&st, 1000, 700), "resize while paused failed");
+	finish_hud_frame(&st, game_paused(&st), true, 8.0f);
+	check(state() == frozen && game_paused(&st), "paused frames must not advance any gameplay state");
+
+	was_paused = game_paused(&st);
+	key(VGUI_KEY_ESCAPE);
+	check(!game_paused(&st) && vgui_get_focus(st.ui) == skill, "Esc must synchronously restore the skill focus");
+	key('E');
+	key('U');
+	click_hud(st, 3, 4, 4);
+	check(st.pending.skills[2] && st.pending.ultimate && st.pending.selection == -1,
+		"remaining events after Esc must reach the gameplay queue");
+	finish_hud_frame(&st, was_paused, true, .5f);
+	check(state() == frozen, "the synchronous close batch must discard its gameplay actions and time");
+
+	finish_hud_frame(&st, begin_open(), true, .5f);
+	was_paused = game_paused(&st);
+	vgui_layout(st.ui);
+	click_hud(st, resume);
+	check(game_paused(&st), "resume button must queue the modal close instead of closing during dispatch");
+	hud_frame_clock clock;
+	clock.sample(100);
+	finish_hud_frame(&st, was_paused, false, clock.sample(850)); // Acquire took 750 ms before failing.
+	check(!game_paused(&st) && vgui_get_focus(st.ui) == skill && state() == frozen,
+		"resume button must close, restore focus and freeze even without a swapchain");
+
+	key('R');
+	key('U');
+	click_hud(st, 3, 4, 4);
+	finish_hud_frame(&st, false, false, clock.sample(1350));
+	check(state() == frozen, "a non-drawable game batch must not commit its queued input");
+	finish_hud_frame(&st, false, true, clock.sample(1475));
+	check(st.time == .375f && st.ult_cd == 4.625f && st.skill_cd[0] == 2.625f &&
+		st.skill_cd[1] == 0 && st.skill_cd[2] == 0 && st.skill_cd[3] == 0 && st.selected == 2,
+		"resume must use only the new step and never replay discarded inputs");
+	destroy_hud(&st);
+
+	const auto check_compatible = [&](const hud_input& variant, const char* other_modal) {
+		hud_state custom;
+		if (build_hud(&custom, variant, nameplate, nullptr, nullptr))
+		{
+			if (other_modal) check(custom.design->open_modal(other_modal), "could not open the non-pause modal");
+			finish_hud_frame(&custom, game_paused(&custom), true, .25f);
+			check(!custom.pause_dialog && !game_paused(&custom) && custom.time == .25f,
+				"HUD without a declared pause_dialog must keep simulating");
+		}
+		else
+			check(false, "could not mount a compatible HUD");
+		destroy_hud(&custom);
+	};
+	auto variant = input;
+	auto& design = variant.content.design;
+	auto& nodes = design.nodes;
+	auto& children = nodes.at(design.root).children;
+	auto other = nodes.extract(kPauseDialog);
+	other.key() = "ordinary_dialog";
+	nodes.insert(std::move(other));
+	std::ranges::replace(children, std::string(kPauseDialog), std::string("ordinary_dialog"));
+	nodes.at("pause_button").props["open_modal"] = std::string("ordinary_dialog");
+	check_compatible(variant, "ordinary_dialog");
+	nodes.emplace(kPauseDialog, ui::node{"panel", {}, {}, {}});
+	children.push_back(kPauseDialog);
+	check_compatible(variant, "ordinary_dialog");
+	if (ok) std::puts("hud pause check: ok (game clock, input batches, resize, swapchain miss, compatible templates)");
+	return ok;
+}
 
 static int check_hud(const hud_input& input, const hud_input& billboard, const hud_input& nameplate, bool bundled_hud)
 {
@@ -1420,14 +1596,13 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 		const float y = button.y + button.height * 0.5f;
 		vgui_input_mouse_move(st.ui, x, y);
 		vgui_input_mouse_down(st.ui, 1, x, y, 1);
-		check(!st.pending_skills[0], "skill cannot activate until the click completes");
+		check(!st.pending.skills[0], "skill cannot activate until the click completes");
 		vgui_input_mouse_up(st.ui, 1, x, y, 1);
-		check(st.pending_skills[0] && st.skill_cd[0] == 0, "click must queue the JSON action without updating in dispatch");
-		apply_hud_actions(&st);
+		check(st.pending.skills[0] && st.skill_cd[0] == 0, "click must queue the JSON action without updating in dispatch");
 		for (std::size_t i = 1; i < kSkillActions.size(); ++i)
 			st.skill_cd[i] = 1.0f + 0.25f * static_cast<float>(i);
 		st.ult_cd = 4.0f;
-		simulate(&st, 0.1f);
+		finish_hud_frame(&st, false, true, 0.1f);
 		expected[hp_progress] = st.hp_value;
 		expected[shield_progress] = st.shield_value;
 		expected[ult_progress] = st.ult_cd / 5.0f;
@@ -1867,6 +2042,7 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 			vgui_input_mouse_move(st.ui, px, py);
 			vgui_input_mouse_down(st.ui, 3, px, py, 1);
 			vgui_input_mouse_up(st.ui, 3, px, py, 1);
+			finish_hud_input(&st, false, true);
 			check(st.selected == -1 && publish_selection(&st) && !vgui_widget_get_visible(target),
 				"selection HUD: right-click through the panel must clear selection and hide it");
 			for (const auto key : {"selection.name", "selection.hp_ratio", "selection.mana_ratio"})
@@ -1993,6 +2169,8 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 		vgui_input_mouse_down(st.ui, 1, x, y, 1);
 		check(st.selected == -1, "scene picking must wait for the click to complete");
 		vgui_input_mouse_up(st.ui, 1, x, y, 1);
+		check(st.selected == -1 && st.pending.selection == 1, "scene picking must defer publishing the hit");
+		finish_hud_input(&st, false, true);
 		check(st.selected == 1, "clicking the reticle dot must select the cube behind it");
 
 		auto variant = input;
@@ -2069,8 +2247,81 @@ static int check_hud(const hud_input& input, const hud_input& billboard, const h
 		destroy_hud(&custom);
 	}
 	destroy_hud(&st);
+	if (bundled_hud) ok = check_hud_pause(input, nameplate) && ok;
 	if (ok) std::puts("hud design check: ok (screen HUD, world billboard and independent nameplates, no remount)");
 	return ok ? 0 : 1;
+}
+
+static bool smoke_pause_gamepad(app_mgr& host, SDL_Window* window, hud_state& st)
+{
+	// pump_gamepad uses the first device, not a supplied ID. Keep that device
+	// list stable while the probe is attached and driving the production pump.
+	struct joystick_lock
+	{
+		joystick_lock() { SDL_LockJoysticks(); }
+		~joystick_lock() { SDL_UnlockJoysticks(); }
+	} lock;
+	int count = 0;
+	auto* pads = SDL_GetGamepads(&count);
+	if (!pads)
+	{
+		std::fprintf(stderr, "hud pause gamepad smoke: %s\n", SDL_GetError());
+		return false;
+	}
+	SDL_free(pads);
+	if (count > 0)
+	{
+		// The demo backend uses the first pad; don't take over another device.
+		std::puts("hud pause gamepad smoke: skipped (a controller is already connected)");
+		return true;
+	}
+	if (SDL_GetKeyboardFocus() != window)
+	{
+		std::puts("hud pause gamepad smoke: skipped (window has no keyboard focus)");
+		return true;
+	}
+	host.pump_gamepad(); // Drop any previously disconnected controller.
+
+	SDL_VirtualJoystickDesc desc;
+	SDL_INIT_INTERFACE(&desc);
+	desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+	desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+	desc.button_mask = (Uint32{1} << SDL_GAMEPAD_BUTTON_COUNT) - 1;
+	desc.name = "VGUI HUD pause smoke";
+	const auto id = SDL_AttachVirtualJoystick(&desc);
+	auto* open = st.design->widget("pause_button");
+	const auto* skill = st.design->widget("skill1");
+	bool ok = false;
+	if (id)
+	{
+		const std::unique_ptr<SDL_Joystick, decltype(&SDL_CloseJoystick)> pad(SDL_OpenJoystick(id), SDL_CloseJoystick);
+		const std::unique_ptr<SDL_JoystickID, decltype(&SDL_free)> available(SDL_GetGamepads(&count), SDL_free);
+		if (pad && available && count == 1 && *available == id && open && skill)
+		{
+			host.pump_gamepad(); // Sample neutral first, even after a previous device was held.
+			click_hud(st, open);
+			finish_hud_frame(&st, false, true, 1.0f / 60.0f);
+			const bool was_paused = game_paused(&st);
+			const float paused_time = st.time;
+			const auto gamepad = SDL_GetGamepadFromID(id);
+			if (was_paused && gamepad && SDL_SetJoystickVirtualButton(pad.get(), SDL_GAMEPAD_BUTTON_EAST, true))
+			{
+				SDL_UpdateJoysticks();
+				const bool pressed = SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_EAST);
+				host.pump_gamepad(); // Real SDL state goes through the production B mapping.
+				finish_hud_frame(&st, was_paused, true, 1.0f / 60.0f);
+				const bool released = SDL_SetJoystickVirtualButton(pad.get(), SDL_GAMEPAD_BUTTON_EAST, false);
+				SDL_UpdateJoysticks();
+				host.pump_gamepad();
+				ok = pressed && released && !game_paused(&st) && vgui_get_focus(st.ui) == skill &&
+					st.time == paused_time;
+			}
+		}
+	}
+	if (id && !SDL_DetachVirtualJoystick(id)) ok = false;
+	host.pump_gamepad(); // Release the backend's disconnected handle before SDL shutdown.
+	std::printf("hud pause gamepad smoke: %s (virtual B closes pause and restores skill focus)\n", ok ? "ok" : "FAIL");
+	return ok;
 }
 
 int main(int argc, char** argv)
@@ -2207,6 +2458,7 @@ int main(int argc, char** argv)
 
 	vg_fbo_t* fbo = &form->fbo;
 	FpsCounter fps;
+	hud_frame_clock clock;
 	runtime_cx rtc;
 	int smoke_frames = 0;
 	bool ok = billboard_texture != nullptr;
@@ -2240,12 +2492,20 @@ int main(int argc, char** argv)
 
 	while (billboard_texture && !st.quit)
 	{
-		const float delta = fps.tick();
+		fps.tick();
+		const bool was_paused = game_paused(&st);
 		if (wg->get_event() < 0)
 			break;
 
-		if (!vgpu_acquire_swapchain(wg->vgctx, fbo, 1, true))
+		const bool drawable = vgpu_acquire_swapchain(wg->vgctx, fbo, 1, true) != 0;
+		// Sample *after* acquire so that even a slow failed acquire drops
+		// its elapsed time rather than adding it to the next successful step.
+		const float delta = clock.sample(SDL_GetTicks());
+		if (!drawable)
+		{
+			finish_hud_frame(&st, was_paused, false, 0.0f);
 			continue;
+		}
 
 		const int cw = (int)fbo->display_size.x;
 		const int ch = (int)fbo->display_size.y;
@@ -2266,10 +2526,19 @@ int main(int argc, char** argv)
 		if (st.mode == 1)
 			sync_ui_fbo(wg->vgctx, &st, cw, ch);
 
-		st.design->service_modals();
-		apply_hud_actions(&st);
+		// Exercise picking in a drawable batch. A real failed acquire
+		// intentionally discards input and is covered by the headless probe.
+		if (smoke && smoke_frames == 15)
+		{
+			float px = 0.0f, py = 0.0f;
+			const auto pv = build_view_projection(&st, cw, ch);
+			if (project_point(entity_center(&st, 0), pv, cw, ch, &px, &py))
+				click_hud(st, 1, px, py);
+		}
+		if (smoke && smoke_frames == 19) click_hud(st, 3, 4, 4);
+
 		// Keep the smoke test's click pose independent of GPU and window startup time.
-		simulate(&st, smoke ? 1.0f / 60.0f : delta);
+		finish_hud_frame(&st, was_paused, true, smoke ? 1.0f / 60.0f : delta);
 		if (!publish_selection(&st) || !update_nameplates(&st, cw, ch) || !publish_billboard(&st))
 		{
 			std::fputs("hud: could not publish world UI data\n", stderr);
@@ -2361,29 +2630,11 @@ int main(int argc, char** argv)
 			// (vg->width, ui_fbo reset, native texture rebind).
 			if (smoke_frames == 10)
 				SDL_SetWindowSize(form->window, 1000, 700);
-			// Click the first cube's center, not the nameplate above it.
-			if (smoke_frames == 14)
-			{
-				float px = 0.0f, py = 0.0f;
-				const auto pv = build_view_projection(&st, cw, ch);
-				if (project_point(entity_center(&st, 0), pv, cw, ch, &px, &py))
-				{
-					vgui_input_mouse_move(st.ui, px, py);
-					vgui_input_mouse_down(st.ui, 1, px, py, 0);
-					vgui_input_mouse_up(st.ui, 1, px, py, 0);
-				}
-			}
 			if (smoke_frames == 15)
 			{
 				const bool pass = st.selected == 0 && smoke_selection_matches();
 				ok = ok && pass;
 				std::printf("pick self-test: %s (selected=%d)\n", pass ? "ok" : "FAIL", st.selected);
-			}
-			if (smoke_frames == 18)
-			{
-				vgui_input_mouse_move(st.ui, 4.0f, 4.0f);
-				vgui_input_mouse_down(st.ui, 3, 4.0f, 4.0f, 0);
-				vgui_input_mouse_up(st.ui, 3, 4.0f, 4.0f, 0);
 			}
 			if (smoke_frames == 19)
 			{
@@ -2398,7 +2649,11 @@ int main(int argc, char** argv)
 		}
 	}
 
-	if (smoke) ok = ok && smoke_frames == 40;
+	if (smoke)
+	{
+		ok = ok && smoke_frames == 40;
+		if (ok && bundled_hud) ok = smoke_pause_gamepad(*wg, form->window, st);
+	}
 	wg->wait_gpu();
 	if (st.ui_tex_ready)
 		vgpu_texture_fini_native(wg->vgctx, &st.ui_tex);
