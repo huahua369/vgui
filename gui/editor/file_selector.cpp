@@ -248,9 +248,10 @@ public:
 		button_row = vgui_widget_add(panel, VGUI_PANEL, nullptr);
 		vgui_widget_set_layout(button_row, VGUI_LAYOUT_ROW);
 		vgui_widget_set_align_items(button_row, VGUI_ALIGN_CENTER);
+		vgui_widget_set_justify(button_row, VGUI_JUSTIFY_END);
 		vgui_widget_set_gap(button_row, 8);
-		cancel_button = vgui_widget_add(button_row, VGUI_BUTTON, "Cancel");
 		ok_button = vgui_widget_add(button_row, VGUI_BUTTON, "Open");
+		cancel_button = vgui_widget_add(button_row, VGUI_BUTTON, "Cancel");
 		vgui_widget_set_size(cancel_button, 96, 0);
 		vgui_widget_set_size(ok_button, 96, 0);
 		vgui_widget_on_event(cancel_button, &on_button_event, this);

@@ -3028,7 +3028,14 @@ static void test_dialog(vgui_context* ui)
 	check(dc.closes == 1 && dc.text.empty(), "dialog: Esc callback text");
 	vgui_update(ui, 0.016f);
 
-	// Confirm: Cancel and OK, Enter confirms the default button.
+	const auto cancel_on_right = [&](vgui_widget* cancel, vgui_widget* ok) {
+		float cancel_x = 0, ok_x = 0, ok_w = 0;
+		vgui_widget_get_rect(cancel, &cancel_x, nullptr, nullptr, nullptr);
+		vgui_widget_get_rect(ok, &ok_x, nullptr, &ok_w, nullptr);
+		return cancel && ok && ok_w > 0 && cancel_x >= ok_x + ok_w;
+	};
+
+	// Confirm: OK and Cancel, Enter confirms the default button.
 	dc = dialog_cb();
 	vgui_widget* confirm_panel = vgui_dialog_confirm(ui, "Delete",		"Are you sure?", 1, on_dialog_result, &dc);
 	check(confirm_panel != nullptr && vgui_modal_active(ui) == 1,		"dialog: confirm opens");
@@ -3038,8 +3045,9 @@ static void test_dialog(vgui_context* ui)
 	vgui_layout(ui);
 	row = dialog_button_row(confirm_panel);
 	check(row != nullptr && vgui_widget_get_child_count(row) == 2,		"dialog: confirm has cancel and OK");
-	vgui_widget* cancel = vgui_widget_get_child(row, 0);
+	vgui_widget* cancel = vgui_widget_get_child(row, 1);
 	check(std::string(vgui_widget_get_text(cancel)) == "Cancel",		"dialog: cancel text");
+	check(cancel_on_right(cancel, focus), "dialog: Cancel is to the right of OK");
 	click_widget(ui, cancel);
 	check(vgui_modal_active(ui) == 0 && dc.result == VGUI_MODAL_RESULT_CANCEL,		"dialog: cancel button result");
 	check(dc.text.empty(), "dialog: confirm callback text is empty");
@@ -3078,7 +3086,8 @@ static void test_dialog(vgui_context* ui)
 	vgui_edit_set_text(input, "Carol");
 	vgui_layout(ui);
 	row = dialog_button_row(prompt);
-	cancel = vgui_widget_get_child(row, 0);
+	cancel = vgui_widget_get_child(row, 1);
+	check(cancel_on_right(cancel, vgui_widget_get_child(row, 0)), "dialog: prompt Cancel is to the right of OK");
 	click_widget(ui, cancel);
 	check(vgui_modal_active(ui) == 0 && dc.result == VGUI_MODAL_RESULT_CANCEL,		"dialog: prompt cancel result");
 	check(dc.text == "Carol", "dialog: prompt cancel reports the text");

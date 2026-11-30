@@ -15541,6 +15541,7 @@ static int test_file_selector()
 	vgui_context_set_style(ui, &style);
 
 	/* ---- build + show + confirm via OK button ---- */
+	bool cancel_on_right = false;
 	{
 		file_selector sel;
 		sel.build(ui);
@@ -15585,6 +15586,10 @@ static int test_file_selector()
 		{ vgui_destroy(ui); fs::remove_all(dir, ec); return fail("file selector: OK button exists"); }
 		float bx = 0, by = 0, bw = 0, bh = 0;
 		vgui_widget_get_rect(ok, &bx, &by, &bw, &bh);
+		auto* cancel = find_button_by_text(sel.root(), "Cancel");
+		float cancel_x = 0;
+		vgui_widget_get_rect(cancel, &cancel_x, nullptr, nullptr, nullptr);
+		cancel_on_right = cancel && bw > 0 && cancel_x >= bx + bw;
 		click_at_selector(ui, bx + bw * 0.5f, by + bh * 0.5f);
 		if (result.calls != 0)
 		{ vgui_destroy(ui); fs::remove_all(dir, ec); return fail("file selector: result deferred to update"); }
@@ -15595,6 +15600,8 @@ static int test_file_selector()
 		if (sel.active())
 		{ vgui_destroy(ui); fs::remove_all(dir, ec); return fail("file selector: modal closed after confirm"); }
 	}
+	if (!cancel_on_right)
+	{ vgui_destroy(ui); fs::remove_all(dir, ec); return fail("file selector: Cancel is to the right of Open"); }
 
 	/* ---- cancel via Cancel button posts an empty result ---- */
 	{

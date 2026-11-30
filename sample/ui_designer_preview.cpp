@@ -1382,8 +1382,8 @@ vgui_widget* open_icon_region_picker(vgui_context* shell, const designer_strings
     vgui_widget_set_enabled(self->whole, self->valid(self->entire()));
     vgui_widget_set_tooltip_when_disabled(self->whole, 1);
     if (four_state) vgui_widget_set_tooltip(self->whole, self->invalid_hint.c_str());
-    button("designer.icon_region.cancel", strings.text("common.cancel", "Cancel"));
     self->confirm = button("designer.icon_region.ok", strings.text("common.ok", "OK"));
+    button("designer.icon_region.cancel", strings.text("common.cancel", "Cancel"));
     self->set_selection(self->selected);
     vgui_modal_options options;
     vgui_modal_options_default(&options);
@@ -1842,8 +1842,8 @@ struct simulation_dialog {
         reset = add(actions, VGUI_BUTTON, "reset_all");
         locate = add(actions, VGUI_BUTTON, "locate");
         vgui_widget_set_visible(locate, 0);
-        cancel = add(actions, VGUI_BUTTON, "cancel");
         ok = add(actions, VGUI_BUTTON, "ok");
+        cancel = add(actions, VGUI_BUTTON, "cancel");
         const auto on_click = [](vgui_widget* w, const vgui_event* e, void* user) {
             if (e->type != VGUI_EVENT_CLICK) return;
             auto& self = *static_cast<simulation_dialog*>(user);
@@ -3334,16 +3334,16 @@ struct designer_preview::impl {
         vgui_widget_set_text_color(viewport_error, theme == designer_theme::light ? 0xFFA52C22u : 0xFFFF9A8Du);
         auto* actions = group(dialog, VGUI_LAYOUT_ROW);
         vgui_widget_set_justify(actions, VGUI_JUSTIFY_END);
-        auto* cancel = vgui_widget_add(actions, VGUI_BUTTON, strings.text("common.cancel", "Cancel"));
-        vgui_widget_set_id(cancel, "designer.preview.viewport.cancel");
-        vgui_widget_on_event(cancel, [](vgui_widget* w, const vgui_event* e, void*) {
-            if (e->type == VGUI_EVENT_CLICK) vgui_modal_close(vgui_widget_get_context(w), VGUI_MODAL_RESULT_CANCEL);
-        }, nullptr);
         auto* ok = vgui_widget_add(actions, VGUI_BUTTON, strings.text("common.ok", "OK"));
         vgui_widget_set_id(ok, "designer.preview.viewport.ok");
         vgui_widget_on_event(ok, [](vgui_widget*, const vgui_event* e, void* user) {
             if (e->type == VGUI_EVENT_CLICK) static_cast<impl*>(user)->confirm_viewport_dialog();
         }, this);
+        auto* cancel = vgui_widget_add(actions, VGUI_BUTTON, strings.text("common.cancel", "Cancel"));
+        vgui_widget_set_id(cancel, "designer.preview.viewport.cancel");
+        vgui_widget_on_event(cancel, [](vgui_widget* w, const vgui_event* e, void*) {
+            if (e->type == VGUI_EVENT_CLICK) vgui_modal_close(vgui_widget_get_context(w), VGUI_MODAL_RESULT_CANCEL);
+        }, nullptr);
         vgui_modal_options options;
         vgui_modal_options_default(&options);
         options.destroy_on_close = 1;
@@ -3908,8 +3908,8 @@ struct designer_preview::impl {
                 vgui_widget_on_event(widget, stop_color_button, this);
                 return widget;
             };
-            stop_color_cancel = button("designer.preview.stop_color.cancel");
             stop_color_ok = button("designer.preview.stop_color.ok");
+            stop_color_cancel = button("designer.preview.stop_color.cancel");
             refresh_stop_color_labels();
         }
         vgui_theme palette{};

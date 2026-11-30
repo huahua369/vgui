@@ -102,6 +102,8 @@ inline void exercise_delivery(os_window& win, vgui_context* shell, const session
     constexpr auto default_name = "form-delivery";
     const auto open_prompt = [&] {
         click(export_id);
+        require(dialog_cancel_on_right(widget("designer.export.confirm"), widget("designer.export.cancel")),
+            "Cancel must be to the right of Export");
         auto* input = widget("designer.export.name");
         require(vgui_get_focus(shell) == input && SDL_TextInputActive(win.window), "export options did not focus the package name");
         require(vgui_widget_get_checked(widget("designer.export.directory")) &&

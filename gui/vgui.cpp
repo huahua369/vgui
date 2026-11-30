@@ -18592,18 +18592,6 @@ extern "C" {
 		{
 			const char* confirm_text = (desc->confirm_text && *desc->confirm_text)
 				? desc->confirm_text : "OK";
-			if (desc->kind != VGUI_DIALOG_ALERT)
-			{
-				const char* cancel_text = (desc->cancel_text && *desc->cancel_text)
-					? desc->cancel_text : "Cancel";
-				cancel_button = vgui_widget_add(row, VGUI_BUTTON, cancel_text);
-				if (cancel_button)
-				{
-					cancel_button->min_w = 72.0f;
-					cancel_button->value = (float)VGUI_MODAL_RESULT_CANCEL;
-					vgui_widget_on_event(cancel_button, vgui_dialog_button_event, nullptr);
-				}
-			}
 			confirm_button = vgui_widget_add(row, VGUI_BUTTON, confirm_text);
 			if (confirm_button)
 			{
@@ -18616,6 +18604,18 @@ extern "C" {
 					confirm_button->border = vgui_mix_color(
 						ctx->theme.modal_danger, 0xFF000000, 0.35f);
 					confirm_button->text_color = 0xFFFFFFFF;
+				}
+			}
+			if (desc->kind != VGUI_DIALOG_ALERT)
+			{
+				const char* cancel_text = (desc->cancel_text && *desc->cancel_text)
+					? desc->cancel_text : "Cancel";
+				cancel_button = vgui_widget_add(row, VGUI_BUTTON, cancel_text);
+				if (cancel_button)
+				{
+					cancel_button->min_w = 72.0f;
+					cancel_button->value = (float)VGUI_MODAL_RESULT_CANCEL;
+					vgui_widget_on_event(cancel_button, vgui_dialog_button_event, nullptr);
 				}
 			}
 		}

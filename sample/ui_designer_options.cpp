@@ -605,8 +605,8 @@ struct designer_options::impl {
         status = vgui_widget_add(status_slot, VGUI_LABEL, "");
         vgui_widget_set_id(status, "designer.options.status");
         vgui_widget_set_visible(status, 0);
-        cancel = button(footer, "designer.options.cancel", strings.text("common.cancel", "Cancel"), 76);
         ok = button(footer, "designer.options.ok", strings.text("common.ok", "OK"), 76);
+        cancel = button(footer, "designer.options.cancel", strings.text("common.cancel", "Cancel"), 76);
         show_page(page::grid);
         style_dialog();
 

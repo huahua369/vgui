@@ -9,6 +9,14 @@
 
 namespace vgui::ui_design {
 
+inline bool dialog_cancel_on_right(vgui_widget* confirm, vgui_widget* cancel) {
+    if (!confirm || !cancel) return false;
+    float x = 0, w = 0, cancel_x = 0, cancel_w = 0;
+    vgui_widget_get_rect(confirm, &x, nullptr, &w, nullptr);
+    vgui_widget_get_rect(cancel, &cancel_x, nullptr, &cancel_w, nullptr);
+    return w > 0 && cancel_w > 0 && cancel_x >= x + w;
+}
+
 // Open real menus by pointer, then select entries through SDL keyboard events.
 class native_menu_input {
 public:

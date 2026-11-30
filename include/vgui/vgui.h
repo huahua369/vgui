@@ -446,11 +446,12 @@ extern "C" {
 	 * report the result through on_result.  Confirm/alert focus the default
 	 * button, prompt focuses the edit box.  Enter confirms (including from the
 	 * prompt edit box), Esc cancels, and clicking the backdrop does not close
-	 * the dialog. */
+	 * the dialog. The button order is OK, then Cancel in left-to-right layouts;
+	 * right-to-left layouts mirror the row. */
 	typedef enum vgui_dialog_kind {
 		VGUI_DIALOG_ALERT = 0,		/* message + OK */
-		VGUI_DIALOG_CONFIRM,		/* message + Cancel/OK */
-		VGUI_DIALOG_PROMPT		/* message + edit + Cancel/OK */
+		VGUI_DIALOG_CONFIRM,		/* message + OK and Cancel */
+		VGUI_DIALOG_PROMPT		/* message + edit + OK and Cancel */
 	} vgui_dialog_kind;
 
 	/* text is the current prompt value ("" for alert/confirm) and is only valid

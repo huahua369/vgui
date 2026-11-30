@@ -1118,8 +1118,8 @@ private:
         vgui_widget_set_text_color(p.error, theme_ == ui::designer_theme::light ? 0xFFA62B39u : 0xFFF08D96u);
         auto* footer = row();
         vgui_widget_set_justify(footer, VGUI_JUSTIFY_END);
-        p.cancel = button(footer, "designer.export.cancel", tr("common.cancel", "Cancel"), 88);
         p.confirm = button(footer, "designer.export.confirm", tr("export.confirm", "Export"), 88);
+        p.cancel = button(footer, "designer.export.cancel", tr("common.cancel", "Cancel"), 88);
         vgui_widget_set_border(p.confirm, palette.accent, 1);
         refresh_package_summary();
         vgui_modal_options options;
@@ -2046,6 +2046,9 @@ void exercise_options(os_window& win, vgui_context* shell, designer& editor, con
         ui::load_designer_grid_settings(settings) == original, "Tools > Theme did not apply and save dark independently of grid settings");
     open();
     auto* panel = vgui_modal_panel(shell);
+    auto* ok = widget("designer.options.ok", VGUI_BUTTON);
+    require(ui::dialog_cancel_on_right(ok, widget("designer.options.cancel", VGUI_BUTTON)) &&
+        vgui_get_focus(shell) == ok, "Cancel must be to the right without changing the initial OK focus");
     require(!find_widget(panel, "designer.options.nav.grid") &&
         std::string_view(vgui_widget_get_text(widget("designer.options.nav.canvas", VGUI_BUTTON))) == "画布" &&
         std::string_view(vgui_widget_get_text(widget("designer.options.grid.title", VGUI_LABEL))) == "网格",
@@ -2956,6 +2959,8 @@ struct native_keyframe_input {
         auto* popup = vgui_popup_content(shell);
         require(popup && find_widget(popup, "designer.preview.stop_color", VGUI_PANEL) == popup &&
             !vgui_widget_get_parent(popup), "right click did not open the detached canvas stop picker");
+        require(ui::dialog_cancel_on_right(picker_widget("designer.preview.stop_color.ok", VGUI_BUTTON),
+            picker_widget("designer.preview.stop_color.cancel", VGUI_BUTTON)), "Cancel must be to the right of OK");
         require(ui::parse_text_color(vgui_edit_get_text(picker_hex())) == ui::parse_text_color(stop.color),
             "picker did not open at the targeted stop's original color and alpha");
     }
@@ -3056,6 +3061,8 @@ void exercise_icon_region(os_window& win, vgui_context* shell, designer& editor,
         input.click(open);
         auto* panel = vgui_modal_panel(shell);
         require(panel && std::string_view(vgui_widget_get_id(panel)) == "designer.icon_region", "inspector did not open the crop modal");
+        require(ui::dialog_cancel_on_right(modal_widget("designer.icon_region.ok", VGUI_BUTTON),
+            modal_widget("designer.icon_region.cancel", VGUI_BUTTON)), "Cancel must be to the right of OK");
         require(coords().starts_with("X: 16     Y: 8     48 × 32 px"), "picker did not show the authored source area");
         for (const auto* id : zoom_ids) require(!find_widget(panel, id, VGUI_BUTTON), "button picker acquired a four-state zoom button");
         for (const auto* id : field_ids) require(!find_widget(panel, id, VGUI_EDIT), "button picker acquired a four-state edit field");
@@ -3694,6 +3701,8 @@ void exercise_custom_viewport(os_window& win, vgui_context* shell, designer& edi
     const auto rev = editor.history().revision();
     input.click(prefix.c_str());
     require(vgui_modal_active(shell), "viewport controls did not open");
+    require(ui::dialog_cancel_on_right(modal_widget(".ok", VGUI_BUTTON), modal_widget(".cancel", VGUI_BUTTON)),
+        "Cancel must be to the right of OK");
     edit(".width", "640");
     edit(".height", "320");
     edit(".scale", "1.5");
@@ -3846,6 +3855,8 @@ void exercise_game_data(os_window& win, vgui_context* shell, designer& editor,
         "an unpublished binding did not keep its design value");
     input.click(simulate);
     auto* list = field(".fields", VGUI_LIST);
+    require(ui::dialog_cancel_on_right(field(".ok", VGUI_BUTTON), field(".cancel", VGUI_BUTTON)),
+        "Cancel must be to the right of OK");
     require(vgui_list_get_count(list) == 3 &&
         vgui_list_is_selected(list, vgui_list_get_item_at(list, 0)), "dialog did not list distinct field keys in order");
     click(".override", VGUI_CHECKBOX);
