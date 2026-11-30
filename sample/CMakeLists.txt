@@ -417,6 +417,11 @@ if(NOT VGUI_CORE_ONLY AND OVG_ENABLE_SDL3_GPURenderer)
     target_link_libraries(ovg_text_glow_test PRIVATE SDL3::SDL3)
     add_test(NAME ovg_text_glow_gpu COMMAND ovg_text_glow_test --gpu)
     set_tests_properties(ovg_text_glow_gpu PROPERTIES SKIP_RETURN_CODE 77)
+    # Run manually while establishing the failing baseline. Register with
+    # CTest when the COLR fallback makes the pixel assertions pass.
+    add_executable(ovg_color_glyph_test ovg_color_glyph_test.cpp)
+    target_link_libraries(ovg_color_glyph_test PRIVATE vgui_sample_common libovg SDL3::SDL3)
+    target_compile_definitions(ovg_color_glyph_test PRIVATE VGUI_SOURCE_DIR="${VGUI_SOURCE_DIR}")
     foreach(backend IN ITEMS ovg vgui)
         add_executable(${backend}_sdl3_effect_blend_test sdl3_effect_blend_test.cpp)
         target_link_libraries(${backend}_sdl3_effect_blend_test PRIVATE vgui_sample_common libovg SDL3::SDL3)
