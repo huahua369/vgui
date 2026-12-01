@@ -282,7 +282,8 @@ struct probe {
 
     bool render(const char* label, frame& out, const std::function<void(scene&)>& draw,
         bool srgb_bytes = true, bool enable_colr = false, int width = 640, int height = 420,
-        target_kind target = target_kind::unorm, const ovg_colr_test_options* colr_control = nullptr) {
+        target_kind target = target_kind::unorm, const ovg_colr_test_options* colr_control = nullptr,
+        ovg_text_atlas_draw_counts* masks = nullptr) {
         if (!check(resize(width,height,target),label,SDL_GetError())) return false;
         canvas->width = width;
         canvas->height = height;
@@ -308,7 +309,7 @@ struct probe {
         if (colr_control) {
             const ovg_colr_sdl3_observer observer{.options = colr_control};
             render_colr(canvas,&fbo,srgb_bytes,encode,&req,&observer);
-        } else if (!check(render_gradient(canvas,&fbo,srgb_bytes,encode,&req,enable_colr),label,"frame submitted")) {
+        } else if (!check(render_gradient(canvas,&fbo,srgb_bytes,encode,&req,enable_colr,masks),label,"frame submitted")) {
             return false;
         }
         if (!check(read(out,width,height),label,"Vulkan download and fence")) return false;
@@ -809,7 +810,7 @@ void check_targets(probe& p, const fixture& font)
     vg_fbo_t unbound{};
     for (auto* missing : {static_cast<vg_fbo_t*>(nullptr),&unbound}) {
         drawn = false;
-        const bool submitted = render_gradient(p.canvas,missing,true,must_not_draw,&drawn,false);
+        const bool submitted = render_gradient(p.canvas,missing,true,must_not_draw,&drawn,false,nullptr);
         check(!submitted && !drawn,"no valid target","wrapper reports no submission without consuming draw callback");
     }
     constexpr glm::vec2 origin{42,27};
@@ -1038,6 +1039,140 @@ void check_atlas_fallbacks(probe& p, const fixture& font)
     }
 }
 
+void check_atlas_batches(probe& p)
+{
+    const fixture font, mesh_fallback(o1_file,OVG_TEXT_GRADIENT_FONT_DIR "/DejaVuSans.ttf"),
+        pages(OVG_TEXT_GRADIENT_FONT_DIR "/DejaVuSans.ttf");
+    if (!check(font.valid() && mesh_fallback.valid() && pages.valid(),"atlas batch fixtures","load fonts")) return;
+    // At 100 px the O1 A fits this raster limit, but the DejaVu W does not.
+    mesh_fallback.cache->max_raster_size = 82;
+    // At 64 px each of DejaVu A and B fits alone, but not together.
+    pages.cache->image_cache.resize(70,80);
+    constexpr std::array<ovg_text_gradient_stop,2> green_stops{{{0,0x8000ff00},{1,0x8000ffff}}};
+    constexpr std::array<ovg_text_gradient_stop,2> blue_stops{{{0,0x80ff0000},{1,0x80ff00ff}}};
+    const ovg_text_gradient green{{0,0},{1,0},green_stops,true};
+    const ovg_text_gradient blue{{0,0},{1,0},blue_stops,true};
+    const auto shaped_commands = [](const fixture& face, const char* str, int ppem) {
+        text_st_t text{};
+        text.text = str;
+        text.text_len = -1;
+        text_style_t style{};
+        style.family = face.family;
+        style.fontsize = float(ppem);
+        text_box_rt box{};
+        vg_text_run_cx run;
+        text_draw_list list;
+        if (new_text_run(&run,&text,&style,&box))
+            run.populate_draw_list(list,0,ppem,solid,vg_text_run_cx::COLOR_BODY);
+        return list.cmds;
+    };
+    const auto compare = [&](const char* label, size_t want_draws, size_t want_glyphs, frame& live, auto draw) {
+        frame split;
+        const auto render = [&](frame& out, bool separate, size_t expected_draws) {
+            ovg_text_atlas_draw_counts masks{};
+            if (!p.render(label,out,[&](scene& s) {
+                ovg_text_gradient_test_options options{.split_atlas_batches=separate};
+                draw(s,options);
+            },true,false,640,420,target_kind::unorm,nullptr,&masks)) return false;
+            std::printf("%s / %s / %s: %zu mask draws, %zu indices\n",backend,label,
+                separate ? "split" : "batched",masks.draws,masks.indices);
+            check(masks.draws == expected_draws && masks.indices == want_glyphs*6,label,
+                "real backend draw count and six submitted indices per mask glyph");
+            return true;
+        };
+        if (!render(live,false,want_draws) || !render(split,true,want_glyphs)) return false;
+        patch_equal(live,split,label,0,20,live.width,live.height-20);
+        return true;
+    };
+
+    frame adjacent, mixed, masks_only, fallback, empty_fallback, paged, paints, reversed;
+    if (compare("six adjacent masks (with overlapping glyphs)",1,6,adjacent,[&](scene& s, const auto& options) {
+        s.text(font,"AAAAAA",64,48,50,solid,&green,&options);
+    })) {
+        // Two 50%-alpha feet overlap here; a single quad cannot reach this alpha.
+        check(channel(adjacent.at(98,108),24) > 160,"adjacent overlap","applies OVER once per covering glyph");
+    }
+
+    const auto mixed_text = std::string("AA")+v0+"AA";
+    if (compare("COLRv0 between same-page masks",2,4,mixed,[&](scene& s, const auto& options) {
+        s.text(font,mixed_text.c_str(),64,48,50,solid,&green,&options);
+    }) && p.render("leading masks without emoji",masks_only,[&](scene& s) {
+        s.text(font,"AA",64,48,50,solid,&green);
+    })) {
+        check(font.cache->image_cache._data.size() == 1,"COLRv0 overlap","color and masks share one atlas page");
+        // The second A's right foot lies under the red emoji rectangle here.
+        check(channel(masks_only.at(134,108),8) > 64,"COLRv0 overlap","leading mask actually covers the shared pixel");
+        pixel(mixed,"COLRv0 draws red over the preceding A",134,108,rgba(255,0,0));
+    }
+
+    if (compare("O3 mesh fallback between masks",2,4,fallback,[&](scene& s, auto options) {
+        ovg_text_gradient_stats stats{};
+        options.stats = &stats;
+        s.text(mesh_fallback,"AAWAA",100,48,50,solid,&green,&options);
+        check(stats.atlas_glyphs == 4 && stats.gradient_glyphs == 1 && !stats.fallback_glyphs,
+            "O3 mesh fallback","only the middle W uses the old mesh path");
+    })) {
+        // This strip is after the second A's right edge (x=198) and before
+        // the next A's pen (x=267); no other glyph can satisfy this check.
+        unsigned middle_ink = 0;
+        for (int y = 75; y < 150; ++y)
+            for (int x = 200; x < 260; ++x)
+                if (channel(fallback.at(x,y),24) > 64) ++middle_ink;
+        check(middle_ink > 0,"O3 mesh fallback","middle glyph contributes visible ink");
+    }
+
+    constexpr auto empty_label = "no-triangle fallback between same-page masks";
+    const auto empty_commands = shaped_commands(mesh_fallback,"AWA",100);
+    if (check(empty_commands.size() == 3 && empty_commands[0].type == glyph_draw_cmd::RASTER &&
+        empty_commands[1].type == glyph_draw_cmd::VECTOR && empty_commands[2].type == glyph_draw_cmd::RASTER &&
+        empty_commands[0].entry->atlas_img == empty_commands[2].entry->atlas_img &&
+        empty_commands[1].entry->path_data && empty_commands[1].entry->path_size,empty_label,
+        "the middle shaped command is a vector between same-page raster glyphs")) {
+        // Leave the cached outline pointer and shaping intact so W still
+        // reaches VECTOR, but make its fallback fill produce no triangles.
+        struct empty_outline {
+            glyph_atlas_entry& entry;
+            size_t size = entry.path_size;
+            ~empty_outline() { entry.path_size = size; }
+        } restore{*empty_commands[1].entry};
+        restore.entry.path_size = 0;
+        if (compare(empty_label,2,2,empty_fallback,[&](scene& s, const auto& options) {
+            s.text(mesh_fallback,"AWA",100,48,50,solid,&green,&options);
+        })) {
+            pixel(empty_fallback,empty_label,160,115,0); // In W's advance but outside either A.
+        }
+    }
+
+    const auto page_commands = shaped_commands(pages,"AABBAA",64);
+    if (check(page_commands.size() == 6,"atlas page A-B-A","six shaped draw commands")) {
+        const auto* a = page_commands[0].entry->atlas_img;
+        const auto* b = page_commands[2].entry->atlas_img;
+        check(a && b && a != b && page_commands[1].entry->atlas_img == a &&
+            page_commands[3].entry->atlas_img == b && page_commands[4].entry->atlas_img == a &&
+            page_commands[5].entry->atlas_img == a,"atlas page A-B-A","shaped page order is A,A,B,B,A,A");
+    }
+    if (compare("atlas page A-B-A",3,6,paged,[&](scene& s, const auto& options) {
+        s.text(pages,"AABBAA",64,48,50,solid,&green,&options);
+    })) {
+        check(channel(paged.at(68,74),24) > 64 && channel(paged.at(156,90),24) > 64 &&
+            channel(paged.at(244,74),24) > 64,"atlas page A-B-A","each of the three runs contributes visible ink");
+    }
+
+    const auto two_paints = [&](scene& s, const auto& options, bool reverse) {
+        s.text(font,"AA",64,48,50,solid,reverse ? &blue : &green,&options);
+        s.text(font,"AA",64,48,50,solid,reverse ? &green : &blue,&options);
+    };
+    if (compare("two brushes over the same glyphs",2,4,paints,[&](scene& s, const auto& options) {
+        two_paints(s,options,false);
+    }) && p.render("reversed brush order",reversed,[&](scene& s) {
+        two_paints(s,ovg_text_gradient_test_options{},true);
+    })) {
+        const auto front = paints.at(80,98), back = reversed.at(80,98);
+        check(channel(front,16) > channel(back,16)+40 && channel(back,8) > channel(front,8)+40,
+            "brush overlap","swapping calls changes which color dominates the shared pixel");
+    }
+}
+
 void check_atlas_upload_abort(probe& p)
 {
     const fixture font;
@@ -1052,6 +1187,7 @@ void check_atlas_upload_abort(probe& p)
     };
     if (!p.render(label,before,[](scene&) {},true,false,670,460)) return;
     struct request { probe& p; const fixture& font; const decltype(draw)& draw_mask; bool poisoned{}; } req{p,font,draw};
+    ovg_text_atlas_draw_counts masks{};
     const bool submitted = render_gradient(p.canvas,&p.fbo,true,[](void* user, rvg_t* vg) {
         auto& r = *static_cast<request*>(user);
         scene s{r.p.cb,vg};
@@ -1065,9 +1201,10 @@ void check_atlas_upload_abort(probe& p)
             s.cb->image_update(vg,page,&broken);
             r.poisoned = true;
         }
-    },&req,false);
+    },&req,false,&masks);
     if (!check(req.poisoned && !submitted && std::string(SDL_GetError()).find("coverage atlas page") != std::string::npos,
             label,"upload refusal rejects the frame instead of sampling white or clearing the target")) return;
+    check(!masks.draws && !masks.indices,label,"cancelled upload never reaches a mask draw");
     if (check(p.read(after,before.width,before.height),label,"read target after cancellation"))
         check(after.pixels == before.pixels,label,"cancelled frame does not touch target pixels");
     if (p.render(label,after,draw,true,false,670,460)) {
@@ -1102,6 +1239,7 @@ int main()
     check_state(p,primary);
     check_atlas_gradient(p);
     check_atlas_fallbacks(p,primary);
+    check_atlas_batches(p);
     check_atlas_upload_abort(p);
     if (!failures) std::printf("PASS %s Vulkan text gradient pixel acceptance\n",backend);
     return failures ? 1 : 0;

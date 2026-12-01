@@ -1819,7 +1819,7 @@ void transform_gradient(vg_gradient_t* gradient, int type,
 
 void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* cmd,
 	SDL_Rect* current_scissor, const glm::uvec2& offset,
-	const fx_result_t* fx, ovg_text_gradient_frame_metrics* metrics)
+	const fx_result_t* fx, ovg_text_gradient_frame_metrics* metrics, ovg_text_atlas_draw_counts* masks)
 {
 	if (!cmd || !fbo || !fbo->ctx)
 		return;
@@ -1910,6 +1910,10 @@ void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* cmd,
 	case 0:
 	case 1:
 		draw_ct(pass, cmd);
+		if (masks && (pc.fsq_patternType & SRCTYPE_MASK) == ovg_text_atlas_linear) {
+			++masks->draws;
+			masks->indices += cmd->index.y;
+		}
 		if (metrics) {
 			++metrics->primary_draws;
 			if ((pc.fsq_patternType & SRCTYPE_MASK) == ovg_colr_linear) ++metrics->gradient_draws;
@@ -2454,16 +2458,17 @@ bool vgpu_colr_target_eligible(vg_fbo_t* fbo, bool srgb_byte_blend)
 }
 
 static bool vgpu_render_frame_impl(vgpu_ctx_t*, ovg_draw_data_t*, size_t,
-	bool scoped, bool fail_upload, rvg_t* atlas_canvas = nullptr, ovg_text_gradient_frame_metrics* metrics = nullptr);
+	bool scoped, bool fail_upload, rvg_t* atlas_canvas = nullptr, ovg_text_gradient_frame_metrics* metrics = nullptr,
+	ovg_text_atlas_draw_counts* masks = nullptr);
 
 static bool submit_offscreen_frame(ovg_draw_data_t& data, bool fail_upload, rvg_t* atlas_canvas = nullptr,
-	ovg_text_gradient_frame_metrics* metrics = nullptr)
+	ovg_text_gradient_frame_metrics* metrics = nullptr, ovg_text_atlas_draw_counts* masks = nullptr)
 {
 	if (!data.fbo) return false;
 	auto* ctx = data.fbo->ctx;
 	if (ctx->current_cmd || ctx->pass) return false;
 	if (atlas_canvas) ctx->scoped_atlases.begin_frame(destroy_texture);
-	const bool submitted = vgpu_render_frame_impl(ctx, &data, 1, true, fail_upload, atlas_canvas, metrics);
+	const bool submitted = vgpu_render_frame_impl(ctx, &data, 1, true, fail_upload, atlas_canvas, metrics, masks);
 	if (atlas_canvas) ctx->scoped_atlases.finish_frame(submitted);
 	return submitted;
 }
@@ -2498,7 +2503,8 @@ void vgpu_colr_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
 }
 
 static bool render_text_gradient(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
-	void (*draw)(void*, rvg_t*), void* user, bool enable_colr, ovg_text_gradient_frame_metrics* metrics)
+	void (*draw)(void*, rvg_t*), void* user, bool enable_colr, ovg_text_gradient_frame_metrics* metrics,
+	ovg_text_atlas_draw_counts* masks = nullptr)
 {
 	if (!rvg || !draw) return false;
 
@@ -2523,15 +2529,16 @@ static bool render_text_gradient(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend
 		void* user;
 		rvg_t* canvas;
 		ovg_text_gradient_frame_metrics* metrics;
+		ovg_text_atlas_draw_counts* masks;
 		clock::time_point start;
-	} cb{draw, user, rvg, metrics, metrics ? clock::now() : clock::time_point{}};
+	} cb{draw, user, rvg, metrics, masks, metrics ? clock::now() : clock::time_point{}};
 	const auto encode = [](void* opaque, rvg_t* canvas) {
 		auto& cb = *static_cast<callbacks*>(opaque);
 		cb.draw(cb.user, canvas);
 	};
 	const auto submit = [](void* opaque, ovg_draw_data_t& data) {
 		auto& cb = *static_cast<callbacks*>(opaque);
-		if (!cb.metrics) return submit_offscreen_frame(data, false, cb.canvas);
+		if (!cb.metrics) return submit_offscreen_frame(data, false, cb.canvas, nullptr, cb.masks);
 		const auto begin = clock::now();
 		cb.metrics->encode_us = us(begin - cb.start).count();
 		const bool ok = submit_offscreen_frame(data, false, cb.canvas, cb.metrics);
@@ -2544,9 +2551,10 @@ static bool render_text_gradient(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend
 }
 
 bool vgpu_text_gradient_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
-	void (*draw)(void*, rvg_t*), void* user, bool enable_colr)
+	void (*draw)(void*, rvg_t*), void* user, bool enable_colr, ovg_text_atlas_draw_counts* masks)
 {
-	return render_text_gradient(rvg, fbo, srgb_byte_blend, draw, user, enable_colr, nullptr);
+	if (masks) *masks = {};
+	return render_text_gradient(rvg, fbo, srgb_byte_blend, draw, user, enable_colr, nullptr, masks);
 }
 
 bool vgpu_text_gradient_render_sdl3_measured(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
@@ -2850,7 +2858,8 @@ int vgpu_acquire_swapchain(vgpu_ctx_t* ctx, vg_fbo_t* fbo, int count, bool wait)
 }
 
 static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_t count,
-	bool scoped, bool fail_upload, rvg_t* atlas_canvas, ovg_text_gradient_frame_metrics* metrics)
+	bool scoped, bool fail_upload, rvg_t* atlas_canvas, ovg_text_gradient_frame_metrics* metrics,
+	ovg_text_atlas_draw_counts* masks)
 {
 	if (!ctx || !ctx->device || !ctx->device->gpu_device)
 		return false;
@@ -3011,7 +3020,7 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 						static_cast<size_t>(command.vg.ref) < it->second.size())
 						fx = &it->second[static_cast<size_t>(command.vg.ref)];
 				}
-				draw_vg(fbo, pass, &command.vg, &scissor, item->vg_offset, fx, metrics);
+				draw_vg(fbo, pass, &command.vg, &scissor, item->vg_offset, fx, metrics, masks);
 				break;
 			}
 			case cmd_type_e::DRAW_GEOM:
