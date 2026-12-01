@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <span>
 
 #include <ovg_c.h>
 #include <ovg_text_gradient.h>
@@ -42,12 +43,25 @@ struct demo_state {
 // to the 4x window renderer. Both submit on the same SDL GPU device.
 struct gradient_title {
 	static constexpr auto format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+	static constexpr uint32_t backdrop = 0xFF23150Du;
+	static constexpr int supersample = 2;
+	// Vulkan 1.2 guarantees maxImageDimension2D >= 4096. Keep the extra
+	// attachment inside that portable bound without native device queries.
+	static constexpr int max_ssaa_extent = 4096;
+	static bool can_supersample(SDL_Rect r)
+	{
+		return r.w > 0 && r.h > 0 && r.w <= max_ssaa_extent / supersample && r.h <= max_ssaa_extent / supersample;
+	}
+
+	SDL_GPUDevice* gpu;
 	ovg_ctx_cb* cb;
 	rvg_t* canvas;
 	vgpu_ctx_t* renderer;
 	font_familys_t* font;
 	font_familys_t* emoji;
 	vg_fbo_t fbo{};
+	vg_fbo_t high_res{};
+	bool use_supersampling;
 	vgui_texture* image = nullptr;
 	vgui_widget* preview = nullptr;
 	vgui_widget* bar = nullptr;
@@ -63,10 +77,10 @@ struct gradient_title {
 	int direction = -1;
 	unsigned redraws = 0;
 
-	gradient_title(ovg_ctx_cb* cb, vgpu_device_t* device, font_familys_t* font, font_familys_t* emoji)
-		: cb(cb), canvas(cb->new_rvg(cb->ac)),
-		renderer(vgpu_create_context(device, format, SDL_GPU_TEXTUREFORMAT_INVALID, SDL_GPU_SAMPLECOUNT_1)),
-		font(font), emoji(emoji) {}
+	gradient_title(app_mgr& app, ovg_ctx_cb* cb, font_familys_t* font, font_familys_t* emoji, bool use_supersampling)
+		: gpu(app.device), cb(cb), canvas(cb->new_rvg(cb->ac)),
+		renderer(vgpu_create_context(app.vgdev, format, SDL_GPU_TEXTUREFORMAT_INVALID, SDL_GPU_SAMPLECOUNT_1)),
+		font(font), emoji(emoji), use_supersampling(use_supersampling) {}
 
 	gradient_title(const gradient_title&) = delete;
 	gradient_title& operator=(const gradient_title&) = delete;
@@ -76,6 +90,7 @@ struct gradient_title {
 		// After GPU idle, the borrowed handle's retire callback can run during
 		// UI destruction. It only removes the window renderer's sampling entry.
 		vgui_texture_destroy(image);
+		vgpu_destroy_fbo(&high_res);
 		vgpu_destroy_fbo(&fbo);
 		if (renderer) vgpu_destroy_context(renderer);
 		if (canvas) cb->destroy_rvg(canvas);
@@ -131,10 +146,37 @@ struct gradient_title {
 	}
 
 	struct paint {
+		static constexpr char heading[] = "IRON ATLAS";
+		static constexpr uint32_t solid = 0xFF90C8FFu;
 		gradient_title& title;
 		int width, height, direction;
 		float scale;
+		SDL_Rect patch{};
+		bool draw_metal = true;
 		ovg_text_gradient_stats stats{};
+
+		float inset() const { return (title.stacked ? 12.f : 18.f) * scale; }
+		float body_top() const { return 31 * scale; }
+
+		int heading_size() const
+		{
+			const int nominal = (std::max)(1, static_cast<int>(52 * scale));
+			const float nominal_width = vg_measure_text_width(title.font, nominal, heading, sizeof(heading) - 1);
+			const float available = title.area(width, height, 0).w - 2 * inset();
+			const float fit = nominal_width > 0 ? available / nominal_width : 1;
+			return (std::max)(1, static_cast<int>(nominal * (std::min)(1.0f, fit)));
+		}
+
+		SDL_Rect metal_region() const
+		{
+			const auto c = title.area(width, height, 1);
+			// Only the metallic ink region is replaced; leave the dividers
+			// and caption in the 1x card. Bounds are whole destination pixels.
+			const int x = title.stacked ? 0 : static_cast<int>(std::ceil(c.x)) + 1;
+			const int y = static_cast<int>(std::floor(c.y + body_top()));
+			return {x, y, static_cast<int>(std::floor(c.x + c.w)) - x,
+				static_cast<int>(std::floor(c.y + c.h)) - y};
+		}
 
 		void text(rvg_t* vg, font_familys_t* font, const char* value, float x, float top, int size,
 			uint32_t color, const ovg_text_gradient* brush = nullptr, int width = 0)
@@ -157,51 +199,68 @@ struct gradient_title {
 			else title.cb->add_text(vg, &t, &style, &box);
 		}
 
-		static void draw(void* user, rvg_t* vg)
+		void rect(rvg_t* vg, float x, float y, float w, float h, uint32_t abgr)
 		{
-			auto& p = *static_cast<paint*>(user);
-			auto* cb = p.title.cb;
-			const auto rect = [cb, vg](float x, float y, float w, float h, uint32_t abgr) {
-				cb->new_path(vg);
-				cb->set_source_color(vg, abgr);
-				cb->rectangle(vg, x, y, w, h);
-				cb->fill(vg);
-			};
-			// An opaque background avoids alpha re-composition when sampled by VGUI.
-			rect(0, 0, static_cast<float>(p.width), static_cast<float>(p.height), 0xFF23150Du);
-			constexpr char heading[] = "IRON ATLAS";
-			constexpr const char* captions[] = {"SOLID", "METALLIC", "COLOR EMOJI"};
-			auto* face = p.title.font;
-			const float inset = (p.title.stacked ? 12.f : 18.f) * p.scale;
-			const int nominal = (std::max)(1, static_cast<int>(52 * p.scale));
-			const float nominal_width = vg_measure_text_width(face, nominal, heading, sizeof(heading) - 1);
-			const float fit = nominal_width > 0
-				? (p.title.area(p.width, p.height, 0).w - 2 * inset) / nominal_width : 1;
-			const int size = (std::max)(1, static_cast<int>(nominal * (std::min)(1.0f, fit)));
-			constexpr uint32_t neutral = 0xFFD7BCA8u, solid = 0xFF90C8FFu;
-			constexpr std::array<ovg_text_gradient_stop, 6> metal{{
+			auto* cb = title.cb;
+			cb->new_path(vg);
+			cb->set_source_color(vg, abgr);
+			cb->rectangle(vg, x, y, w, h);
+			cb->fill(vg);
+		}
+
+		void metal(rvg_t* vg, int size)
+		{
+			constexpr std::array<ovg_text_gradient_stop, 6> stops{{
 				{0, 0xFF225EADu}, {0.28f, 0xFF89D9FFu}, {0.45f, 0xFFE0F8FFu},
 				{0.53f, 0xFF2B568Bu}, {0.72f, 0xFF3895D7u}, {1, 0xFF9AD6FFu}
 			}};
 			constexpr vec2 ends[] = {{1, 0}, {0, 1}, {1, 1}};
-			const ovg_text_gradient brush{{0, 0}, ends[p.direction], metal};
-			const int paint_width = static_cast<int>(vg_measure_text_width(face, size, heading, sizeof(heading) - 1));
+			const ovg_text_gradient brush{{0, 0}, ends[direction], stops};
+			const int paint_width = static_cast<int>(vg_measure_text_width(title.font, size, heading, sizeof(heading) - 1));
+			const auto c = title.area(width, height, 1);
+			text(vg, title.font, heading, c.x + inset(), c.y + body_top(), size, solid, &brush, paint_width);
+		}
+
+		static void draw(void* user, rvg_t* vg)
+		{
+			auto& p = *static_cast<paint*>(user);
+			// An opaque background avoids alpha re-composition when sampled by VGUI.
+			p.rect(vg, 0, 0, static_cast<float>(p.width), static_cast<float>(p.height), backdrop);
+			constexpr const char* captions[] = {"SOLID", "METALLIC", "COLOR EMOJI"};
+			auto* face = p.title.font;
+			const float inset = p.inset();
+			const int size = p.heading_size();
+			constexpr uint32_t neutral = 0xFFD7BCA8u;
 			for (int i = 0; i < 3; ++i) {
 				const auto c = p.title.area(p.width, p.height, i);
 				if (i && p.title.stacked)
-					rect(c.x + inset, c.y, c.w - 2 * inset, 1, 0xFF553D2Bu);
+					p.rect(vg, c.x + inset, c.y, c.w - 2 * inset, 1, 0xFF553D2Bu);
 				else if (i)
-					rect(c.x, c.y + inset, 1, c.h - 2 * inset, 0xFF553D2Bu);
+					p.rect(vg, c.x, c.y + inset, 1, c.h - 2 * inset, 0xFF553D2Bu);
 				const int cap = (std::max)(1, static_cast<int>(13 * p.scale));
 				const float cap_width = vg_measure_text_width(face, cap, captions[i], -1);
 				const float cap_fit = cap_width > 0 ? (c.w - 2 * inset) / cap_width : 1;
 				const int caption = (std::max)(1, static_cast<int>(cap * (std::min)(1.f, cap_fit)));
 				p.text(vg, face, captions[i], c.x + inset, c.y + 12 * p.scale, caption, neutral);
-				const float x = c.x + inset, y = c.y + 31 * p.scale;
+				const float x = c.x + inset, y = c.y + p.body_top();
 				if (i == 0) p.text(vg, face, heading, x, y, size, solid);
-				if (i == 1) p.text(vg, face, heading, x, y, size, solid, &brush, paint_width);
+				if (i == 1 && p.draw_metal) p.metal(vg, size);
 				if (i == 2) p.text(vg, p.title.emoji, "\xF0\x9F\x98\x83", x, y, size, 0xFFFFFFFFu);
 			}
+		}
+
+		static void draw_high_res(void* user, rvg_t* vg)
+		{
+			auto& p = *static_cast<paint*>(user);
+			p.rect(vg, 0, 0, static_cast<float>(vg->width), static_cast<float>(vg->height), backdrop);
+			// Scale the device transform, not the font size or the brush's text box.
+			constexpr float n = supersample;
+			const glm::mat3x2 transform(n, 0, 0, n, -n * p.patch.x, -n * p.patch.y);
+			auto* cb = p.title.cb;
+			cb->set_matrix(vg, &transform);
+			p.metal(vg, p.heading_size());
+			constexpr glm::mat3x2 identity(1);
+			cb->set_matrix(vg, &identity);
 		}
 	};
 
@@ -211,6 +270,43 @@ struct gradient_title {
 		auto* image = static_cast<gradient_title*>(user)->image;
 		if (image) vgui_custom_draw_texture_fit(w, cb, vg, image, x, y, width, height,
 			VGUI_IMAGE_FIT_STRETCH, 0xFFFFFFFFu);
+	}
+
+	bool render_base(paint& frame, vg_fbo_t& card)
+	{
+		canvas->width = frame.width; // Legacy atlas projection uses the canvas extent.
+		canvas->height = frame.height;
+		return vgpu_fbo_color_texture(&card) &&
+			vgpu_text_gradient_render_sdl3(canvas, &card, true, paint::draw, &frame);
+	}
+
+	bool render_card(paint& frame, vg_fbo_t& card, vg_fbo_t* high)
+	{
+		auto* color = vgpu_fbo_color_texture(&card);
+		auto* hi_color = vgpu_fbo_color_texture(high);
+		frame.draw_metal = !high;
+		if ((high && !hi_color) || !render_base(frame, card)) return false;
+		if (high) {
+			canvas->width = static_cast<int>(high->width);
+			canvas->height = static_cast<int>(high->height);
+			if (!vgpu_text_gradient_render_sdl3(canvas, high, true, paint::draw_high_res, &frame))
+				return false;
+		}
+		if (frame.stats.gradient_glyphs != 9 || frame.stats.fallback_glyphs != 0) return false;
+		if (!high) return true;
+
+		// At exactly 2:1, linear filtering averages the four 2x2 texels.
+		// Blend the opaque samples in the same UNORM byte space as the demo.
+		SDL_GPUBlitInfo blit{};
+		blit.source = {hi_color, 0, 0, 0, 0, high->width, high->height};
+		const auto [x, y, w, h] = frame.patch;
+		blit.destination = {color, 0, 0, Uint32(x), Uint32(y), Uint32(w), Uint32(h)};
+		blit.load_op = SDL_GPU_LOADOP_LOAD; // Preserve the rest of the card.
+		blit.filter = SDL_GPU_FILTER_LINEAR;
+		auto* cmd = SDL_AcquireGPUCommandBuffer(gpu);
+		if (!cmd) return false;
+		SDL_BlitGPUTexture(cmd, &blit);
+		return SDL_SubmitGPUCommandBuffer(cmd);
 	}
 
 	bool refresh(vgui_context* ui, vgpu_ctx_t* window_renderer)
@@ -231,12 +327,25 @@ struct gradient_title {
 		next.cycle_target = true; // A previous window frame may still be sampling this SDL texture.
 		auto* target = replace ? &next : &fbo;
 		auto* color = vgpu_fbo_color_texture(target);
-		// The legacy atlas projection reads the canvas extent, not the FBO.
-		canvas->width = width;
-		canvas->height = height;
 		paint frame{*this, width, height, next_direction, next_scale};
-		if (!color || !vgpu_text_gradient_render_sdl3(canvas, target, true, paint::draw, &frame) ||
-			frame.stats.gradient_glyphs != 9 || frame.stats.fallback_glyphs != 0) {
+		frame.patch = frame.metal_region();
+		vg_fbo_t* high = nullptr;
+		if (use_supersampling && can_supersample(frame.patch)) {
+			const auto ss_width = static_cast<uint32_t>(supersample * frame.patch.w);
+			const auto ss_height = static_cast<uint32_t>(supersample * frame.patch.h);
+			if (ss_width != high_res.width || ss_height != high_res.height || !vgpu_fbo_color_texture(&high_res)) {
+				vgpu_destroy_fbo(&high_res); // SDL defers release until submitted users are done.
+				high_res = vgpu_create_fbo(renderer, static_cast<int>(ss_width), static_cast<int>(ss_height));
+				high_res.cycle_target = true;
+			}
+			if (vgpu_fbo_color_texture(&high_res)) high = &high_res;
+		}
+		else if (high_res.ctx) {
+			vgpu_destroy_fbo(&high_res);
+			high_res = {};
+		}
+		// A missing or oversized extra attachment still gets the old 1x O3 title.
+		if (!render_card(frame, *target, high)) {
 			vgpu_destroy_fbo(&next);
 			return false;
 		}
@@ -632,11 +741,18 @@ void build_ui(vgui_context* ui, demo_state& state, gradient_title& title)
 	label(root, "VGUI_CUSTOM  /  Explicit and automatic line breaks", 13, muted);
 }
 
+bool near_rgb(uint32_t p, uint32_t q, int tolerance)
+{
+	for (int shift : {0, 8, 16})
+		if (std::abs(int((p >> shift) & 255) - int((q >> shift) & 255)) > tolerance) return false;
+	return true;
+}
+
 // Mirror the same UI draw into a readable 4x target on the window renderer.
 // SDL's presentation swapchain itself is write-only. Match ink pixels from
 // the producer, not just the rectangle or number of attempted window frames.
 bool check_title_consumer(app_mgr& app, vgui_context* ui, const gradient_title& title,
-	const std::vector<uint32_t>& producer, bool expected_match = true)
+	const std::vector<uint32_t>& producer, bool expected_match = true, std::span<const size_t> edges = {})
 {
 	int w = 0, h = 0;
 	vgui_context_get_size(ui, &w, &h);
@@ -674,8 +790,7 @@ bool check_title_consumer(app_mgr& app, vgui_context* ui, const gradient_title& 
 			if (cell == 2 && p != rgba(255, 0, 0) && p != rgba(0, 0, 255)) continue;
 			const uint32_t q = pixels[size_t(top + row) * w + left + col];
 			++ink_count[cell];
-			const auto delta = [p, q](int shift) { return std::abs(int((p >> shift) & 255) - int((q >> shift) & 255)); };
-			matches[cell] += delta(0) <= 4 && delta(8) <= 4 && delta(16) <= 4;
+			matches[cell] += near_rgb(p, q, 4);
 		}
 	}
 	bool similar = true;
@@ -683,7 +798,73 @@ bool check_title_consumer(app_mgr& app, vgui_context* ui, const gradient_title& 
 		if (ink_count[cell] < 100) return false; // Invalid reference, not a successful negative control.
 		similar &= matches[cell] >= ink_count[cell] * 9 / 10;
 	}
+	size_t edge_matches = 0;
+	for (const size_t i : edges) {
+		const size_t consumer = (top + i / card_w) * w + left + i % card_w;
+		if (near_rgb(producer[i], pixels[consumer], 4)) ++edge_matches;
+	}
+	if (edge_matches * 10 < edges.size() * 9) return false;
 	return similar == expected_match;
+}
+
+bool test_title_edge_pixels(gradient_title& title, const std::vector<uint32_t>& result, std::vector<size_t>& edges)
+{
+	const int w = static_cast<int>(title.fbo.width), h = static_cast<int>(title.fbo.height);
+	gradient_title::paint direct{title, w, h, title.direction, title.scale};
+	const auto region = direct.metal_region();
+	const int hi_w = region.w * 2, hi_h = region.h * 2;
+	if (!title.use_supersampling || title.high_res.samples != SDL_GPU_SAMPLECOUNT_1 ||
+		title.high_res.width != static_cast<Uint32>(hi_w) || title.high_res.height != static_cast<Uint32>(hi_h))
+		return false;
+	auto reference = vgpu_create_fbo(title.renderer, w, h);
+	std::vector<uint32_t> base, single, high;
+	direct.draw_metal = false;
+	const bool read = title.render_base(direct, reference) &&
+		download_texture(title.gpu, vgpu_fbo_color_texture(&reference), w, h, base) &&
+		title.render_card(direct, reference, nullptr) &&
+		download_texture(title.gpu, vgpu_fbo_color_texture(&reference), w, h, single) &&
+		download_texture(title.gpu, vgpu_fbo_color_texture(&title.high_res), hi_w, hi_h, high);
+	vgpu_destroy_fbo(&reference);
+	if (!read) return false;
+
+	std::array<size_t, 5> coverage{};
+	std::array<size_t, 2> changed_edges{}; // 1x missed an edge / treated it as full ink.
+	for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+		const size_t i = size_t(y) * w + x;
+		if (base[i] != gradient_title::backdrop && base[i] != result[i]) {
+			std::fprintf(stderr, "Title resolve overwrote non-background native card pixel (%d,%d).\n", x, y);
+			return false;
+		}
+		if (x < region.x || x >= region.x + region.w || y < region.y || y >= region.y + region.h) {
+			if (single[i] != result[i]) return false; // Captions, solid title and emoji unchanged.
+			continue;
+		}
+
+		const size_t t = size_t(2 * (y - region.y)) * hi_w + 2 * (x - region.x);
+		const uint32_t samples[] = {high[t], high[t + 1], high[t + hi_w], high[t + hi_w + 1]};
+		int covered = 0;
+		uint32_t expected = 0;
+		for (auto s : samples) {
+			if (s >> 24 != 255) return false;
+			covered += s != gradient_title::backdrop;
+		}
+		for (int shift : {0, 8, 16}) {
+			unsigned sum = 0;
+			for (auto s : samples) sum += (s >> shift) & 255;
+			expected |= ((sum + 2) / 4) << shift;
+		}
+		++coverage[covered];
+		if (!near_rgb(result[i], expected, 1)) return false;
+		if (covered > 0 && covered < 4 && !near_rgb(result[i], single[i], 12)) {
+			edges.push_back(i);
+			++changed_edges[single[i] != gradient_title::backdrop];
+		}
+	}
+	std::printf("Title GPU supersampling: %zu / %zu / %zu pixels at 25%% / 50%% / 75%% coverage; "
+		"%zu missed and %zu fully covered at 1x.\n",
+		coverage[1], coverage[2], coverage[3], changed_edges[0], changed_edges[1]);
+	return coverage[0] > 100 && coverage[4] > 100 && coverage[1] > 0 && coverage[2] > 0 &&
+		coverage[3] > 0 && changed_edges[0] > 20 && changed_edges[1] > 20;
 }
 
 template <class DrawFrame>
@@ -716,6 +897,10 @@ bool test_gradient_title(app_mgr& app, os_window* window, vgui_context* ui, cons
 		if (!valid) std::fprintf(stderr, "Gradient title self-test failed: %s\n", step);
 		return valid;
 	};
+	if (!check(gradient_title::can_supersample({0, 0, 2048, 100}) &&
+		!gradient_title::can_supersample({0, 0, 2049, 100}) &&
+		!gradient_title::can_supersample({0, 0, 100, 2049}),
+		"supersampling respects the extra attachment dimension limit")) return false;
 	const auto read_title = [&](std::vector<uint32_t>& pixels) {
 		const int w = static_cast<int>(title.fbo.width), h = static_cast<int>(title.fbo.height);
 		if (!download_texture(app.device, vgpu_fbo_color_texture(&title.fbo), w, h, pixels))
@@ -754,6 +939,10 @@ bool test_gradient_title(app_mgr& app, os_window* window, vgui_context* ui, cons
 		!check(idle(2), "static title and resized window settle")) return false;
 	const auto width = title.fbo.width;
 	auto* const resized_color = vgpu_fbo_color_texture(&title.fbo);
+	std::vector<size_t> edges;
+	if (!check(test_title_edge_pixels(title, vertical, edges), "2x resolves four texels per pixel, unlike direct 1x") ||
+		!check(check_title_consumer(app, ui, title, vertical, true, edges),
+			"4x window renderer preserves the fractional edge pixels")) return false;
 
 	click(title.directions[0]);
 	if (!check(frame() > 0 && title.direction == 0 && title.redraws == 3 &&
@@ -795,6 +984,10 @@ bool test_gradient_title(app_mgr& app, os_window* window, vgui_context* ui, cons
 		window->request_render(1);
 		if (!check(frame() > 0 && title.stacked && title.scale == zoom && title.direction == 1 && read_title(horizontal),
 			"920px high-DPI layout stacks sections without losing the three specimens")) return false;
+		if (zoom == 2.f) {
+			edges.clear();
+			if (!check(test_title_edge_pixels(title, horizontal, edges), "stacked SSAA preserves the native card")) return false;
+		}
 		vgui_set_focus(ui, nullptr);
 		const auto tab = [&] {
 			vgui_input_key(ui, VGUI_KEY_TAB, 1, 0);
@@ -839,6 +1032,7 @@ bool test_gradient_title(app_mgr& app, os_window* window, vgui_context* ui, cons
 int main(int argc, char** argv)
 {
 	const bool self_test = argc == 2 && std::strcmp(argv[1], "--self-test-gradient") == 0;
+	const bool use_supersampling = argc != 2 || std::strcmp(argv[1], "--no-title-ssaa") != 0;
 	app_mgr app;
 	app.set_msaa_samples(4);
 	const char* path = VGUI_SOURCE_DIR "/sample/res/fonts/DejaVuSans.ttf";
@@ -877,7 +1071,7 @@ int main(int argc, char** argv)
 		return 1;
 	}
 	state.badge_texture = badge.get();
-	gradient_title title(cb.get(), app.vgdev, font.get(), emoji.get());
+	gradient_title title(app, cb.get(), font.get(), emoji.get(), use_supersampling);
 	if (!title.canvas || !title.renderer) {
 		std::fprintf(stderr, "Cannot create the single-sample title renderer: %s\n", SDL_GetError());
 		return 1;
