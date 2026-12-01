@@ -160,7 +160,7 @@ struct workload {
 
 struct frame_data {
     double encode{},submit{},total{},drained{};
-    size_t draws{}, geometry{}, uniforms{}, atlas_live{}, upload{}, shape_misses{}, cached_misses{}, mesh_bytes{}, glyphs{}, cpu_atlas{}, staging{}, atlas_copies{}, atlas_shadow{};
+    size_t draws{}, geometry{}, uniforms{}, atlas_live{}, upload{}, shape_misses{}, cached_misses{}, mesh_bytes{}, glyphs{}, cpu_atlas{}, staging{}, atlas_copies{}, atlas_shadow{}, atlas_log{}, atlas_writes{};
 };
 using clock = std::chrono::steady_clock;
 double micros(clock::duration d) {return std::chrono::duration<double,std::micro>(d).count();}
@@ -169,9 +169,24 @@ struct pipeline {
     card_encode::encoder encoder;
     card_gpu::renderer gpu;
     card_gpu::scene scene;
+    bool observe_writes = false;
     pipeline(trial& t,route p):t(t),path(p),encoder(t.family.get()){}
     bool init(card_gpu::atlas_upload mode = card_gpu::atlas_upload::full_page) {
+        observe_writes = mode==card_gpu::atlas_upload::recorded_writes;
         return path==route::mesh || gpu.open(t.host.gpu,target_w,target_h,mode);
+    }
+    static void note_write(void* user, ovg_image_data* page, int x, int y, int w, int h) noexcept {
+        auto& self = *static_cast<pipeline*>(user);
+        std::shared_ptr<const uint64_t> revision;
+        // Observe only this trial's font cache. It owns its page keys for the
+        // lifetime of the renderer; no clear/resize or other writers in this trial.
+        if (self.t.cache->image_cache.retain(page, &revision))
+            self.gpu.note_write(page, *revision, x, y, w, h);
+    }
+    bool build_scene(const runs_t& runs, card_encode::stats& e) {
+        if (!observe_writes) return encoder.build(path,runs,scene,e);
+        const ovg::scoped_atlas_writes scope(note_write, this);
+        return encoder.build(path,runs,scene,e);
     }
     bool render(const runs_t& runs,const brush_t& paint,frame_data& f) {
         const auto start=clock::now();
@@ -185,7 +200,7 @@ struct pipeline {
             f.atlas_live=m.gpu_atlas_nominal_bytes; f.upload=m.atlas_upload_bytes;
         } else {
             card_encode::stats e{}; card_gpu::stats g{};
-            if (!encoder.build(path,runs,scene,e)) { std::fprintf(stderr,"prototype encode failed\n"); return false; }
+            if (!build_scene(runs,e)) { std::fprintf(stderr,"prototype encode failed\n"); return false; }
             const auto packed=clock::now();
             if (!gpu.submit(vgpu_fbo_color_texture(&t.target),scene,paint,g)) { std::fprintf(stderr,"prototype submit failed: %s\n",SDL_GetError()); return false; }
             const auto end=clock::now(); f.encode=micros(packed-start); f.submit=micros(end-packed); f.total=micros(end-start);
@@ -193,6 +208,7 @@ struct pipeline {
             f.atlas_live=g.atlas_live_bytes; f.upload=g.atlas_upload_bytes; f.shape_misses=e.shape_misses;
             f.staging=g.staging_capacity_bytes;
             f.atlas_copies=g.atlas_copies; f.atlas_shadow=g.atlas_shadow_bytes;
+            f.atlas_log=g.atlas_log_bytes; f.atlas_writes=g.atlas_merged_writes;
             f.cached_misses=e.cached_misses; f.mesh_bytes=e.cached_vertex_bytes+e.cached_index_bytes;
             f.glyphs=path==route::mask ? e.mask_glyphs : e.cached_hits+e.cached_misses;
         }
@@ -250,19 +266,58 @@ void summary(const char* phase,const std::vector<frame_data>& samples) {
     if (f.staging) std::printf("%zu}",f.staging); else std::fputs("null}",stdout);
 }
 
-constexpr const char* upload_names[] = {"full_page", "dirty_bounds"};
+constexpr const char* upload_names[] = {"full_page", "dirty_bounds", "recorded_writes"};
 enum atlas_phase { cold_page, new_text, repeated_text, restored_text, atlas_phase_count };
 constexpr const char* phase_names[] = {"first", "new_text", "repeat", "restore"};
 using atlas_trial = std::array<frame_data, atlas_phase_count>;
 
-bool check_successive_updates(const device& host, std::vector<unsigned char>& font) {
-    // Tiny real GPU probe: test a second write against the updated shadow, including
-    // erasure, skipped revisions and source padding. Sample every texel exactly once.
+bool check_writer_bounds() {
+    image_cache_cx cache;
+    cache.resize(16,12);
+    glm::ivec2 pos{};
+    auto* page = cache.push_cache_size({2,2}, &pos);
+    std::shared_ptr<const uint64_t> revision;
+    if (!page || !cache.retain(page, &revision)) return SDL_SetError("Could not create atlas writer probe page");
+    const auto before = *revision;
+    struct observed {
+        image_cache_cx& cache;
+        ovg_image_data* page{};
+        uint64_t revision{};
+        std::array<int,4> rect{};
+        unsigned calls{}, last_alpha{};
+    } event{cache};
+    const auto report = [](void* user, ovg_image_data* page, int x, int y, int w, int h) noexcept {
+        auto& e = *static_cast<observed*>(user);
+        ++e.calls;
+        e.page = page;
+        e.rect = {x,y,w,h};
+        std::shared_ptr<const uint64_t> revision;
+        if (e.cache.retain(page, &revision)) e.revision = *revision;
+        e.last_alpha = page->data[page->width*page->height-1] >> 24;
+    };
+    const uint8_t src[] = {41,83,127,255, 99,99,99,99, 55,55,55,55};
+    {
+        const ovg::scoped_atlas_writes scope(report, &event);
+        if (cache.push_cache_size({2,2}, &pos) != page) return SDL_SetError("Atlas writer probe changed page");
+        rgba_copy2gray_mul(page, 14,11,4,3, src,4,false);
+    }
+    // Right and bottom clipping, callback after the actual write; the page and
+    // live revision are obtained through the same retain path as the benchmark.
+    if (event.calls != 1 || event.page != page || event.revision != before+1 ||
+        event.rect != std::array{14,11,2,1} || event.last_alpha != 83 ||
+        page->data[11*16+13] != 0 || page->data[10*16+14] != 0)
+        return SDL_SetError("Atlas writer did not report the exact clipped, committed region");
+    rgba_copy2gray_mul(page, 0,0,4,3, src,4,false);
+    return event.calls == 1 || SDL_SetError("Atlas writer scope remained active after destruction");
+}
+
+bool check_successive_updates(const device& host, std::vector<unsigned char>& font, card_gpu::atlas_upload mode) {
+    // Tiny real GPU probe. Sample every texel exactly once, including erasure.
     constexpr uint32_t w = 8, h = 7, stride = 10, extent = 16;
     trial t(host);
     if (!t.open(font, extent, extent)) return false;
     card_gpu::renderer gpu;
-    if (!gpu.open(host.gpu, extent, extent, card_gpu::atlas_upload::dirty_bounds)) return false;
+    if (!gpu.open(host.gpu, extent, extent, mode)) return false;
     vg_image_t key{};
     std::array<uint32_t, stride*h> pixels{};
     pixels[0] = 0xff000000u;
@@ -291,10 +346,27 @@ bool check_successive_updates(const device& host, std::vector<unsigned char>& fo
     };
     if (!frame(1, w*h*4)) return false;
     pixels[2+3*stride] = 0x21000000u;
+    gpu.note_write(&key, 2, 2,3,1,1);
     pixels[5+4*stride] = 0xb1000000u;
-    if (!frame(4, 4*2*4)) return false; // bounding rectangle for both writes
+    gpu.note_write(&key, 3, 5,4,1,1);
+    if (!frame(3, 4*2*4)) return false; // bounding rectangle for both writes
     pixels[2+3*stride] = 0;
-    if (!frame(5, 4)) return false; // only the first edit is reverted
+    gpu.note_write(&key, 4, 2,3,1,1);
+    if (!frame(4, 4)) return false; // only the first edit is reverted
+    if (mode == card_gpu::atlas_upload::recorded_writes) {
+        pixels[1] = 0x71000000u; // revision 5 outside the scope: must not upload only revision 6
+        pixels[1+stride] = 0x65000000u;
+        gpu.note_write(&key, 6, 1,1,1,1);
+        if (!frame(6, w*h*4) || !frame(6, 0)) return false;
+        pixels[1] = 0;
+        gpu.note_write(&key, 7, 1,0,1,1);
+        if (!frame(7, 4)) return false; // full fallback didn't disable subsequent partial updates
+        pixels[1] = 0xac000000u;
+        gpu.note_write(&key, 8, 1,0,1,1);
+        vg_image_t other{};
+        for (uint64_t n = 1; n <= 128; ++n) gpu.note_write(&other, n, 0,0,1,1);
+        return frame(8, w*h*4) && frame(8, 0); // bounded log overwrote revision 8
+    }
     pixels[w+3*stride] = 0xffffffffu; // stride padding is not part of the texture
     return frame(6, 0) && frame(6, 0);
 }
@@ -307,12 +379,15 @@ bool run_atlas_trial(const device& host, std::vector<unsigned char>& font, const
     pipeline pipe(t, route::mask);
     if (!pipe.init(mode)) return false;
 
-    const bool delta = mode == card_gpu::atlas_upload::dirty_bounds;
+    const bool delta = mode != card_gpu::atlas_upload::full_page;
+    const bool snapshot = mode == card_gpu::atlas_upload::dirty_bounds;
+    const bool logged = mode == card_gpu::atlas_upload::recorded_writes;
     std::vector<uint32_t> before, after;
     const auto frame = [&](const runs_t& runs, const oracle& expected, frame_data& f, size_t misses) {
         return pipe.render(runs, gold, f) && f.shape_misses == misses &&
             f.glyphs == expected.ink_glyphs && f.draws == runs.size() && f.geometry && f.uniforms &&
-            f.atlas_live == f.cpu_atlas && f.atlas_live && (delta ? f.atlas_shadow >= f.atlas_live : !f.atlas_shadow);
+            f.atlas_live == f.cpu_atlas && f.atlas_live &&
+            (snapshot ? f.atlas_shadow >= f.atlas_live : !f.atlas_shadow) && (logged == bool(f.atlas_log));
     };
     const auto& [normal, extra, base, novel] = work;
     const auto transfer_error = [&](const char* phase, const frame_data& f) {
@@ -332,7 +407,8 @@ bool run_atlas_trial(const device& host, std::vector<unsigned char>& font, const
     if (!frame(extra, novel, change, 1)) return false;
     if (change.atlas_copies != 1 ||
         change.atlas_live != data[cold_page].atlas_live || !change.upload ||
-        (delta ? change.upload >= change.atlas_live : change.upload != change.atlas_live))
+        (delta ? change.upload >= change.atlas_live : change.upload != change.atlas_live) ||
+        (logged != bool(change.atlas_writes)))
         return transfer_error(phase_names[new_text], change);
     if (changed_pixels && (!readback(t, *changed_pixels) ||
         !matches(*changed_pixels, route::mask, extra, novel, gold))) return false;
@@ -354,9 +430,9 @@ bool run_atlas_trial(const device& host, std::vector<unsigned char>& font, const
 }
 
 bool compare_atlas_uploads(const device& host, std::vector<unsigned char>& font, const settings& opts,
-                           int count, const workload& work) {
+                           int count, const workload& work, card_gpu::atlas_upload incremental) {
     using mode = card_gpu::atlas_upload;
-    constexpr std::array modes{mode::full_page, mode::dirty_bounds};
+    const std::array modes{mode::full_page, incremental};
     std::array<atlas_trial, 2> verified{};
     {
         std::vector<uint32_t> a, b;
@@ -374,7 +450,8 @@ bool compare_atlas_uploads(const device& host, std::vector<unsigned char>& font,
             if (!run_atlas_trial(host, font, work, opts.warmup, modes[k], pair[k])) return false;
             for (size_t p = 0; p < pair[k].size(); ++p) {
                 const auto& f = pair[k][p];
-                if (f.upload != verified[k][p].upload || f.atlas_copies != verified[k][p].atlas_copies)
+                if (f.upload != verified[k][p].upload || f.atlas_copies != verified[k][p].atlas_copies ||
+                    f.atlas_writes != verified[k][p].atlas_writes)
                     return SDL_SetError("Atlas transfer changed between equivalent trials");
                 timings[k][p].push_back(f);
             }
@@ -385,21 +462,24 @@ bool compare_atlas_uploads(const device& host, std::vector<unsigned char>& font,
         drained_delta.push_back(b.drained - a.drained);
         if (opts.frames) {
             std::printf("{\"kind\":\"atlas_pair\",\"labels\":%d,\"pair\":%d,\"first_mode\":\"%s\","
+                "\"incremental_mode\":\"%s\","
                 "\"full_host_us\":%.3f,\"dirty_host_us\":%.3f,\"full_drained_us\":%.3f,\"dirty_drained_us\":%.3f}\n",
-                count, i, upload_names[i%2], a.total, b.total, a.drained, b.drained);
+                count, i, upload_names[int(modes[i%2])], upload_names[int(incremental)], a.total, b.total, a.drained, b.drained);
         }
     }
     for (size_t k = 0; k < timings.size(); ++k) {
         const auto& change = verified[k][new_text];
-        std::printf("{\"kind\":\"atlas_case\",\"labels\":%d,\"mode\":\"%s\",\"new_text_copy_calls\":%zu,\"shadow_B\":%zu",
-            count, upload_names[k], change.atlas_copies, change.atlas_shadow);
+        std::printf("{\"kind\":\"atlas_case\",\"labels\":%d,\"mode\":\"%s\",\"new_text_copy_calls\":%zu,"
+            "\"shadow_B\":%zu,\"write_log_B\":%zu,\"merged_writes\":%zu",
+            count, upload_names[int(modes[k])], change.atlas_copies, change.atlas_shadow, change.atlas_log, change.atlas_writes);
         for (size_t p = 0; p < timings[k].size(); ++p) {
             std::putchar(',');
             summary(phase_names[p], timings[k][p]);
         }
         std::puts("}");
     }
-    std::printf("{\"kind\":\"atlas_paired_delta\",\"labels\":%d,\"direction\":\"dirty_minus_full\",", count);
+    std::printf("{\"kind\":\"atlas_paired_delta\",\"labels\":%d,\"direction\":\"dirty_minus_full\",\"incremental_mode\":\"%s\",",
+        count, upload_names[int(incremental)]);
     print_distribution("host_us", host_delta);
     std::putchar(',');
     print_distribution("queue_drained_us", drained_delta);
@@ -410,6 +490,9 @@ bool compare_atlas_uploads(const device& host, std::vector<unsigned char>& font,
 
 bool run_gradient_cards(const device& host,std::vector<unsigned char>& font,const settings& opts) {
     using namespace cards;
+    const bool atlas_pair = opts.atlas!=atlas_check::none;
+    const auto incremental = opts.atlas==atlas_check::writes
+        ? card_gpu::atlas_upload::recorded_writes : card_gpu::atlas_upload::dirty_bounds;
     auto props=SDL_GetGPUDeviceProperties(host.gpu);
     std::printf("{\"kind\":\"metadata\",\"workload\":\"richtext-cards\",\"device\":"); json_string(SDL_GetStringProperty(props,SDL_PROP_GPU_DEVICE_NAME_STRING,""));
     std::printf(",\"driver\":");json_string(SDL_GetStringProperty(props,SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING,""));
@@ -417,10 +500,15 @@ bool run_gradient_cards(const device& host,std::vector<unsigned char>& font,cons
         "\"target\":\"RGBA8_UNORM 1x\",\"mask\":\"nearest BGRA8 atlas alpha (not R8)\",\"sdl_version\":",stdout);
     std::printf("%d,\"harfbuzz_version\":",SDL_GetVersion()); json_string(hb_version_string());
     std::printf(",\"width\":%d,\"height\":%d,\"warmup\":%d,\"samples\":%d,\"rounds\":%d,\"gpu_time_us\":null",
-        target_w,target_h,opts.warmup,opts.samples,opts.atlas_updates ? opts.samples : rounds);
-    if (opts.atlas_updates) std::fputs(",\"experiment\":\"atlas_updates\",\"samples_unit\":\"pairs\"", stdout);
+        target_w,target_h,opts.warmup,opts.samples,atlas_pair ? opts.samples : rounds);
+    if (atlas_pair) std::printf(",\"experiment\":\"%s\",\"samples_unit\":\"pairs\"",
+        opts.atlas==atlas_check::writes ? "atlas_writes" : "atlas_updates");
     std::puts("}");
-    if (opts.atlas_updates && !check_successive_updates(host,font)) {
+    if (opts.atlas==atlas_check::writes && !check_writer_bounds()) {
+        std::fprintf(stderr,"Clipped atlas writer probe failed: %s\n",SDL_GetError());
+        return false;
+    }
+    if (atlas_pair && !check_successive_updates(host,font,incremental)) {
         std::fprintf(stderr,"Successive atlas revisions failed: %s\n",SDL_GetError());
         return false;
     }
@@ -428,8 +516,8 @@ bool run_gradient_cards(const device& host,std::vector<unsigned char>& font,cons
         if (opts.labels && opts.labels!=count) continue;
         workload work;
         if (!work.prepare(host,font,count)) return false;
-        if (opts.atlas_updates) {
-            if (!compare_atlas_uploads(host,font,opts,count,work)) {
+        if (atlas_pair) {
+            if (!compare_atlas_uploads(host,font,opts,count,work,incremental)) {
                 std::fprintf(stderr,"Atlas update comparison failed for %d labels: %s\n",count,SDL_GetError());
                 return false;
             }

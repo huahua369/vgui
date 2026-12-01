@@ -24,7 +24,7 @@ Windows 11、i7-9750H、GTX 1650、Vulkan `621.40.0.0`、MSVC Release、SDL 3.4.
 - 对照同一 SDL 3.4.14 安装头与 [`SDL_gpu.h`](https://github.com/libsdl-org/SDL/blob/release-3.4.14/include/SDL3/SDL_gpu.h#L1394-L1483)、[该版 Vulkan 实现](https://github.com/libsdl-org/SDL/blob/release-3.4.14/src/gpu/vulkan/SDL_gpu_vulkan.c#L8868-L8926)及 [Khronos `VkBufferImageCopy` 规范源码](https://github.com/KhronosGroup/Vulkan-Docs/blob/main/chapters/copies.adoc#vkbufferimagecopy)（核对日期 2026-12-01）：源缓冲区用紧凑行、偏移按 4 B texel 对齐，目的使用 `x/y/w/h`，`cycle=false` 在同一纹理上复制，再在同一提交中绘制。基准会等上帧空闲，不能当作已验收多帧在途写入。
 - 每页快照额外保留 **4 MiB CPU 内存**。200 条时两路都留有首帧申请的 **4,393,184 B** 上传中转容量；局部更新降低的是**每次传输的有效载荷**，不会缩小图集或首次申请的中转缓冲区。散落在页两端的修改可能使单个包围矩形接近整页，本轮只测示例字集。
 
-**下一步建议：** 若要接入产品，在 OVG 实际写像素的位置记录脏区，按页版本累计尚未上传的修改；别把整页扫描和快照搬进生产。当前验证尚未支持多页/多消费者落后版本、失败后重试、中文不断换字或独立 R8。
+**下一步建议（快照实验时）：** 若要接入产品，在 OVG 实际写像素的位置记录脏区，按页版本累计尚未上传的修改；别把整页扫描和快照搬进生产。本实验未支持多页/多消费者落后版本、失败后重试、中文不断换字或独立 R8。后续[写入侧实验](ovg_gradient_card_atlas_writes.md)已验证不用快照也能传同样的 66,120 B；这里保留原快照数据。
 
 ## 复跑和判定
 

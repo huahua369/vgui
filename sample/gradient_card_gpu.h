@@ -3,10 +3,12 @@
 #include <SDL3/SDL_gpu.h>
 #include "ovg_text_gradient.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace card_gpu {
@@ -20,10 +22,10 @@ struct scene {
     std::vector<batch> batches;
     std::vector<page> pages;
 };
-enum class atlas_upload { full_page, dirty_bounds };
+enum class atlas_upload { full_page, dirty_bounds, recorded_writes };
 struct stats {
     size_t draws{}, geometry_bytes{}, uniform_bytes{}, atlas_upload_bytes{}, atlas_live_bytes{}, staging_capacity_bytes{};
-    size_t atlas_copies{}, atlas_shadow_bytes{};
+    size_t atlas_copies{}, atlas_shadow_bytes{}, atlas_log_bytes{}, atlas_merged_writes{};
 };
 
 namespace detail {
@@ -44,6 +46,7 @@ struct renderer {
             return SDL_SetError("Invalid card renderer open");
         gpu = device;
         upload_mode = mode;
+        if (mode == atlas_upload::recorded_writes) writes = std::make_unique<write_history>();
         view[0] = 2.f / width;
         view[1] = -2.f / height;
         auto* vs = shader(detail::card_vert, SDL_GPU_SHADERSTAGE_VERTEX, 0);
@@ -64,6 +67,15 @@ struct renderer {
         if (mesh_binding) return true;
         close();
         return false;
+    }
+
+    // One event per tracked blit/packer revision, with a stable page key for the trial.
+    void note_write(const vg_image_t* key, uint64_t revision, uint32_t x, uint32_t y, uint32_t w, uint32_t h) noexcept {
+        if (!writes) return;
+        auto& log = *writes;
+        log.events[log.next] = {key, revision, {x,y,w,h}};
+        log.next = (log.next + 1) % log.events.size();
+        if (log.count < log.events.size()) ++log.count;
     }
 
     bool submit(SDL_GPUTexture* target, const scene& s, std::span<const ovg_text_gradient_stop> stops, stats& out) {
@@ -157,6 +169,7 @@ struct renderer {
             r.ready = true;
         }
         for (const auto& r : cache) frame.atlas_shadow_bytes += r.shadow.capacity();
+        if (writes) frame.atlas_log_bytes = sizeof(*writes);
         out = frame;
         return true;
     }
@@ -174,8 +187,14 @@ private:
         std::vector<uint8_t> shadow; // packed BGRA of the last successful submit, experiment only
     };
     struct region { uint32_t x, y, w, h; };
+    struct write_event { const vg_image_t* key; uint64_t revision; region rect; };
+    struct write_history {
+        std::array<write_event, 128> events;
+        size_t next = 0, count = 0;
+    };
     struct upload { const page* source; size_t slot; uint32_t offset; region rect; };
     atlas_upload upload_mode = atlas_upload::full_page;
+    std::unique_ptr<write_history> writes;
     SDL_GPUDevice* gpu{};
     SDL_GPUGraphicsPipeline* pipeline{};
     SDL_GPUSampler* sampler{};
@@ -281,6 +300,28 @@ private:
         return right ? region{left, top, right - left, bottom - top} : region{};
     }
 
+    bool written_bounds(const page& p, uint64_t from, region& out) const {
+        const auto& log = *writes;
+        if (p.revision - from > log.count) return false;
+        auto expected = p.revision;
+        uint32_t left = p.width, top = p.height, right = 0, bottom = 0;
+        for (size_t i = 0; i < log.count; ++i) {
+            const auto& e = log.events[(log.next + log.events.size() - 1 - i) % log.events.size()];
+            if (e.key != p.key) continue;
+            const auto [x,y,w,h] = e.rect;
+            // An unobserved or evicted revision cannot be repaired by a partial upload.
+            if (e.revision != expected || !w || !h || x >= p.width || y >= p.height ||
+                w > p.width - x || h > p.height - y) return false;
+            left = (std::min)(left, x); top = (std::min)(top, y);
+            right = (std::max)(right, x+w); bottom = (std::max)(bottom, y+h);
+            if (--expected == from) {
+                out = {left, top, right - left, bottom - top};
+                return true;
+            }
+        }
+        return false;
+    }
+
     static void copy_rect(uint8_t* dst, size_t stride, const page& p, region rect) {
         const auto* src = static_cast<const uint8_t*>(p.pixels) + size_t(rect.y) * p.stride + size_t(rect.x) * 4;
         const size_t row = size_t(rect.w) * 4;
@@ -305,8 +346,11 @@ private:
             if (r->ready && same_size && r->revision == p.revision) continue;
             if (!p.pixels) return SDL_SetError("Missing card atlas pixels");
             auto rect = region{0, 0, p.width, p.height};
-            if (upload_mode == atlas_upload::dirty_bounds && r->ready && same_size && p.revision > r->revision)
-                rect = difference(p, *r);
+            if (r->ready && same_size && p.revision > r->revision) {
+                if (upload_mode == atlas_upload::dirty_bounds) rect = difference(p, *r);
+                else if (writes && written_bounds(p, r->revision, rect))
+                    frame.atlas_merged_writes += size_t(p.revision - r->revision);
+            }
             const auto len = uint32_t(size_t(rect.w) * rect.h * 4);
             if (bytes > UINT32_MAX - len) return SDL_SetError("Card atlas staging overflow");
             if (!same_size) {
