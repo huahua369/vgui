@@ -463,6 +463,17 @@ if(NOT VGUI_CORE_ONLY AND OVG_ENABLE_SDL3_GPURenderer)
         endif()
         # This is a native acceptance check, not a smoke test that can skip.
         add_test(NAME ${backend}_colr_vector_gpu COMMAND ${backend}_colr_vector_gpu_test)
+
+        add_executable(${backend}_text_gradient_gpu_test ovg_text_gradient_gpu_test.cpp)
+        target_link_libraries(${backend}_text_gradient_gpu_test PRIVATE vgui_sample_common libovg SDL3::SDL3)
+        target_compile_definitions(${backend}_text_gradient_gpu_test PRIVATE
+            OVG_TEXT_GRADIENT_FONT_DIR="${VGUI_SOURCE_DIR}/sample/res/fonts"
+            OVG_COLR_FIXTURE_DIR="${VGUI_SOURCE_DIR}/third_party/ovg/sample/res/ovg-colr-fixture")
+        if(backend STREQUAL "vgui")
+            target_link_libraries(${backend}_text_gradient_gpu_test PRIVATE vgui::vgui)
+            target_compile_definitions(${backend}_text_gradient_gpu_test PRIVATE TEST_VGUI_SDL3)
+        endif()
+        add_test(NAME ${backend}_text_gradient_gpu COMMAND ${backend}_text_gradient_gpu_test)
     endforeach()
 else()
     target_compile_definitions(ovg_text_glow_test PRIVATE VGUI_CORE_ONLY)
