@@ -434,6 +434,26 @@ if(NOT VGUI_CORE_ONLY AND OVG_ENABLE_SDL3_GPURenderer)
         add_test(NAME ${backend}_sdl3_effect_blend COMMAND ${backend}_sdl3_effect_blend_test)
         set_tests_properties(${backend}_sdl3_effect_blend PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
+    # O2.2 validates finalized commands with real, differently formatted attachments.
+    # No GPU submission/readback; inability to create the attachments is a failure.
+    add_executable(ovg_colr_vector_test ovg_colr_vector_test.cpp)
+    target_link_libraries(ovg_colr_vector_test PRIVATE
+        vgui_sample_common vgui::vgui libovg SDL3::SDL3 glm::glm-header-only)
+    target_compile_definitions(ovg_colr_vector_test PRIVATE
+        OVG_COLR_FIXTURE_DIR="${VGUI_SOURCE_DIR}/third_party/ovg/sample/res/ovg-colr-fixture")
+    add_test(NAME ovg_colr_vector_commands COMMAND ovg_colr_vector_test)
+    foreach(backend IN ITEMS ovg vgui)
+        add_executable(${backend}_colr_sdl3_scope_test ovg_colr_sdl3_scope_test.cpp)
+        target_link_libraries(${backend}_colr_sdl3_scope_test PRIVATE
+            vgui_sample_common libovg SDL3::SDL3 glm::glm-header-only)
+        target_compile_definitions(${backend}_colr_sdl3_scope_test PRIVATE
+            OVG_COLR_FIXTURE_DIR="${VGUI_SOURCE_DIR}/third_party/ovg/sample/res/ovg-colr-fixture")
+        if(backend STREQUAL "vgui")
+            target_link_libraries(${backend}_colr_sdl3_scope_test PRIVATE vgui::vgui)
+            target_compile_definitions(${backend}_colr_sdl3_scope_test PRIVATE TEST_VGUI_SDL3)
+        endif()
+        add_test(NAME ${backend}_colr_sdl3_scope_test COMMAND ${backend}_colr_sdl3_scope_test)
+    endforeach()
 else()
     target_compile_definitions(ovg_text_glow_test PRIVATE VGUI_CORE_ONLY)
 endif()
