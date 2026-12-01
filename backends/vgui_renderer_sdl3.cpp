@@ -31,10 +31,12 @@
 #include <glm/gtc/matrix_inverse.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "shaders/spv_c/a_vg.vert.h"
@@ -315,6 +317,7 @@ struct fx_result_t {
 
 struct vgpu_device_t {
 	SDL_GPUDevice* gpu_device = nullptr;
+	std::atomic_bool scoped_atlas_device_failed{false};
 	SDL_GPUShader* vg_vert = nullptr;
 	SDL_GPUShader* vg_frag = nullptr;
 	SDL_GPUShader* geom_vert = nullptr;
@@ -479,15 +482,29 @@ SDL_GPUTransferBuffer* staging_acquire(vgpu_ctx_t* ctx, size_t size)
 // it, because submissions on one queue complete in order.  The fence is
 // owned by a staging flight (which may have no slots) and released by
 // staging_collect() once the submission is known complete.
-bool submit_with_fence(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd)
+void quarantine_atlas_staging(vgpu_ctx_t* ctx)
+{
+	// Separate these slots from ordinary frame reclamation. They stay busy
+	// and cannot be remapped before their SDL handles are released.
+	const auto detached = std::exchange(ctx->staging_frame, {});
+	ctx->scoped_atlases.quarantine_staging(std::count_if(detached.begin(), detached.end(),
+		[ctx](uint32_t index) { return ctx->staging[index].busy; }));
+	ctx->device->scoped_atlas_device_failed = true;
+}
+
+bool submit_with_fence(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, bool atlas_frame = false)
 {
 	staging_collect(ctx);
 	SDL_GPUFence* fence =
 		SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+	if (atlas_frame) ctx->scoped_atlases.note_submit(fence != nullptr);
 	ctx->color_tiles.submitted(fence != nullptr);
 	if (!fence)
 	{
-		// 提交失败：本帧编码的上传不会被 GPU 读取，槽位可立即归还。
+		if (atlas_frame && ctx->scoped_atlases.is_vulkan()) {
+			quarantine_atlas_staging(ctx);
+			return ovg_atlas_rebuild_error();
+		}
 		staging_release_frame(ctx);
 		return false;
 	}
@@ -871,11 +888,11 @@ SDL_GPUGraphicsPipeline* get_geom_pipeline(vgpu_ctx_t* ctx, vg_fbo_t* fbo,
 // 上传
 // ---------------------------------------------------------------------------
 
-bool upload_image_desc(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, SDL_GPUCopyPass*& copy,
+size_t upload_image_desc(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, SDL_GPUCopyPass*& copy,
 	const vg_image_desc_t& desc, const vgpu_texture_t* texture, bool fail_upload)
 {
 	if (!desc.pixels || !texture)
-		return false;
+		return 0;
 
 	const uint32_t bpp = format_bpp(static_cast<vg_format_t>(desc.format));
 	const uint32_t stride = desc.stride ? desc.stride : desc.width * bpp;
@@ -886,20 +903,20 @@ bool upload_image_desc(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, SDL_GPUCopyPa
 	w = (std::min)(w, desc.width - x);
 	h = (std::min)(h, desc.height - y);
 	if (w == 0 || h == 0 || stride < w * bpp)
-		return false;
+		return 0;
 
 	const size_t row_bytes = static_cast<size_t>(w) * bpp;
 	const size_t total_bytes = row_bytes * h;
 	if (total_bytes == 0)
-		return false;
+		return 0;
 
 	SDL_GPUTransferBuffer* transfer = fail_upload ? nullptr : staging_acquire(ctx, total_bytes);
 	if (!transfer)
-		return false;
+		return 0;
 
 	void* mapped = SDL_MapGPUTransferBuffer(ctx->device->gpu_device, transfer, false);
 	if (!mapped)
-		return false;
+		return 0;
 
 	const auto* source = static_cast<const uint8_t*>(desc.pixels) +
 		static_cast<size_t>(y) * stride + static_cast<size_t>(x) * bpp;
@@ -913,7 +930,7 @@ bool upload_image_desc(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, SDL_GPUCopyPa
 	if (!copy) {
 		copy = SDL_BeginGPUCopyPass(cmd);
 		if (!copy)
-			return false;
+			return 0;
 	}
 
 	SDL_GPUTextureTransferInfo src = {};
@@ -930,7 +947,9 @@ bool upload_image_desc(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, SDL_GPUCopyPa
 	dst.h = h;
 	dst.d = 1;
 	SDL_UploadToGPUTexture(copy, &src, &dst, false);
-	return true;
+	if (desc.idx == ovg_scoped_atlas_tag)
+		ctx->scoped_atlases.copy_encoded(dst.w < desc.width || dst.h < desc.height, total_bytes, dst.texture);
+	return total_bytes;
 }
 
 void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
@@ -955,8 +974,18 @@ void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 					format_bpp(format), [ctx](int w, int h, SDL_GPUTextureFormat fmt) {
 						return create_texture(ctx->device, w, h, fmt, SDL_GPU_TEXTUREUSAGE_SAMPLER);
 					}, destroy_texture);
-				if (page)
-					page->upload_pending = !upload_image_desc(ctx, cmd, copy, *desc, page->texture, fail_upload);
+				size_t uploaded_bytes = 0;
+				if (page) {
+					auto upload = *desc; // Keep the canonical page descriptor intact.
+					if (const auto& dirty = page->region) {
+						upload.x = dirty->x;
+						upload.y = dirty->y;
+						upload.w = dirty->w;
+						upload.h = dirty->h;
+					}
+					uploaded_bytes = upload_image_desc(ctx, cmd, copy, upload, page->texture, fail_upload);
+					page->upload_pending = uploaded_bytes == 0;
+				}
 				if (metrics) {
 					// prepare() returns null also on a hot hit. find() still
 					// exposes that referenced page without counting a new upload.
@@ -964,7 +993,7 @@ void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 					if (entry && !entry->upload_pending) {
 						const auto bytes = size_t(desc->width) * desc->height * format_bpp(format);
 						metrics->gpu_atlas_nominal_bytes += bytes; // Matching sampled SDL texture.
-						if (page) metrics->atlas_upload_bytes += bytes;
+						metrics->atlas_upload_bytes += uploaded_bytes;
 					}
 				}
 				continue;
@@ -2462,14 +2491,15 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t*, ovg_draw_data_t*, size_t,
 	ovg_text_atlas_draw_counts* masks = nullptr);
 
 static bool submit_offscreen_frame(ovg_draw_data_t& data, bool fail_upload, rvg_t* atlas_canvas = nullptr,
-	ovg_text_gradient_frame_metrics* metrics = nullptr, ovg_text_atlas_draw_counts* masks = nullptr)
+	ovg_text_gradient_frame_metrics* metrics = nullptr, ovg_text_atlas_draw_counts* masks = nullptr,
+	const ovg_text_atlas_test_options* atlas_options = nullptr)
 {
 	if (!data.fbo) return false;
 	auto* ctx = data.fbo->ctx;
 	if (ctx->current_cmd || ctx->pass) return false;
-	if (atlas_canvas) ctx->scoped_atlases.begin_frame(destroy_texture);
+	if (atlas_canvas) ctx->scoped_atlases.begin_frame(ctx->device->gpu_device, atlas_options, destroy_texture);
 	const bool submitted = vgpu_render_frame_impl(ctx, &data, 1, true, fail_upload, atlas_canvas, metrics, masks);
-	if (atlas_canvas) ctx->scoped_atlases.finish_frame(submitted);
+	if (atlas_canvas) ctx->scoped_atlases.finish_frame();
 	return submitted;
 }
 
@@ -2504,9 +2534,11 @@ void vgpu_colr_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
 
 static bool render_text_gradient(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
 	void (*draw)(void*, rvg_t*), void* user, bool enable_colr, ovg_text_gradient_frame_metrics* metrics,
-	ovg_text_atlas_draw_counts* masks = nullptr)
+	ovg_text_atlas_draw_counts* masks = nullptr, const ovg_text_atlas_test_options* atlas_options = nullptr)
 {
 	if (!rvg || !draw) return false;
+	if (fbo && fbo->ctx && fbo->ctx->device && fbo->ctx->device->scoped_atlas_device_failed)
+		return ovg_atlas_rebuild_error();
 
 	retained_offscreen_fbo retained(fbo);
 	auto* target = retained.get();
@@ -2530,15 +2562,16 @@ static bool render_text_gradient(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend
 		rvg_t* canvas;
 		ovg_text_gradient_frame_metrics* metrics;
 		ovg_text_atlas_draw_counts* masks;
+		const ovg_text_atlas_test_options* atlas_options;
 		clock::time_point start;
-	} cb{draw, user, rvg, metrics, masks, metrics ? clock::now() : clock::time_point{}};
+	} cb{draw, user, rvg, metrics, masks, atlas_options, metrics ? clock::now() : clock::time_point{}};
 	const auto encode = [](void* opaque, rvg_t* canvas) {
 		auto& cb = *static_cast<callbacks*>(opaque);
 		cb.draw(cb.user, canvas);
 	};
 	const auto submit = [](void* opaque, ovg_draw_data_t& data) {
 		auto& cb = *static_cast<callbacks*>(opaque);
-		if (!cb.metrics) return submit_offscreen_frame(data, false, cb.canvas, nullptr, cb.masks);
+		if (!cb.metrics) return submit_offscreen_frame(data, false, cb.canvas, nullptr, cb.masks, cb.atlas_options);
 		const auto begin = clock::now();
 		cb.metrics->encode_us = us(begin - cb.start).count();
 		const bool ok = submit_offscreen_frame(data, false, cb.canvas, cb.metrics);
@@ -2551,10 +2584,12 @@ static bool render_text_gradient(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend
 }
 
 bool vgpu_text_gradient_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
-	void (*draw)(void*, rvg_t*), void* user, bool enable_colr, ovg_text_atlas_draw_counts* masks)
+	void (*draw)(void*, rvg_t*), void* user, bool enable_colr, ovg_text_atlas_draw_counts* masks,
+	const ovg_text_atlas_test_options* atlas_options)
 {
 	if (masks) *masks = {};
-	return render_text_gradient(rvg, fbo, srgb_byte_blend, draw, user, enable_colr, nullptr, masks);
+	if (atlas_options && atlas_options->uploads) *atlas_options->uploads = {};
+	return render_text_gradient(rvg, fbo, srgb_byte_blend, draw, user, enable_colr, nullptr, masks, atlas_options);
 }
 
 bool vgpu_text_gradient_render_sdl3_measured(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
@@ -2609,6 +2644,10 @@ int vgpu_effects_supported(vgpu_ctx_t* ctx)
 
 SDL_GPUCommandBuffer* vgpu_current_command_buffer(vgpu_ctx_t* ctx)
 {
+	if (ctx && ctx->device && ctx->device->scoped_atlas_device_failed) {
+		ovg_atlas_rebuild_error();
+		return nullptr;
+	}
 	return ctx ? ctx->current_cmd : nullptr;
 }
 
@@ -2728,6 +2767,10 @@ void vgpu_blit_texture(vgpu_ctx_t* ctx, SDL_GPUTexture* dst, int dst_w,
 	if (!ctx || !ctx->device || !ctx->device->gpu_device ||
 		!dst || !src || dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0)
 		return;
+	if (ctx->device->scoped_atlas_device_failed) {
+		ovg_atlas_rebuild_error();
+		return;
+	}
 
 	SDL_GPUBlitInfo blit = {};
 	blit.source.texture = src;
@@ -2814,6 +2857,8 @@ int vgpu_acquire_swapchain(vgpu_ctx_t* ctx, vg_fbo_t* fbo, int count, bool wait)
 {
 	if (!ctx || !ctx->device || !ctx->device->gpu_device || !fbo || count < 1)
 		return 0;
+	if (ctx->device->scoped_atlas_device_failed)
+		return ovg_atlas_rebuild_error();
 
 	SDL_GPUDevice* device = ctx->device->gpu_device;
 	if (ctx->current_cmd) {
@@ -2863,6 +2908,8 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 {
 	if (!ctx || !ctx->device || !ctx->device->gpu_device)
 		return false;
+	if (ctx->device->scoped_atlas_device_failed)
+		return ovg_atlas_rebuild_error();
 
 	staging_collect(ctx);
 	ctx->color_tiles.collect(ctx->device->gpu_device, ctx->device->retired_color_tiles);
@@ -2927,11 +2974,23 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 	if (atlas_canvas) {
 		// Validate required copies before mutating the legacy image or O1 tile caches.
 		process_image_descs(ctx, ctx->current_cmd, items, scoped, fail_upload, atlas_canvas, metrics, true);
-		if (!ctx->scoped_atlases.text_masks_ready(*data)) {
-			SDL_CancelGPUCommandBuffer(ctx->current_cmd);
+		ctx->scoped_atlases.sample_previous_fence(ctx->device->gpu_device, ctx->last_frame_fence);
+		if (!ctx->scoped_atlases.ready(atlas_canvas, *data) || ctx->scoped_atlases.inject_cancel()) {
+			const bool cancelled = SDL_CancelGPUCommandBuffer(ctx->current_cmd) && !ctx->scoped_atlases.inject_failed_cancel();
+			ctx->scoped_atlases.note_cancel(cancelled);
 			ctx->current_cmd = nullptr;
-			staging_release_frame(ctx);
+			if (cancelled || !ctx->scoped_atlases.is_vulkan())
+				staging_release_frame(ctx);
+			else {
+				quarantine_atlas_staging(ctx);
+				return ovg_atlas_rebuild_error();
+			}
 			return false;
+		}
+		if (ctx->scoped_atlases.inject_copies_only()) {
+			submit_with_fence(ctx, ctx->current_cmd, true);
+			ctx->current_cmd = nullptr;
+			return false; // No final pass, but the atlas copy may have submitted.
 		}
 	}
 	process_image_descs(ctx, ctx->current_cmd, items, scoped, fail_upload, atlas_canvas, metrics, false);
@@ -3033,7 +3092,7 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 	if (current_fbo)
 		end_pass(ctx, current_fbo);
 
-	const bool submitted = submit_with_fence(ctx, ctx->current_cmd);
+	const bool submitted = submit_with_fence(ctx, ctx->current_cmd, atlas_canvas != nullptr);
 	ctx->current_cmd = nullptr;
 	ctx->pass = nullptr;
 	ctx->swapchain_acquired = false;

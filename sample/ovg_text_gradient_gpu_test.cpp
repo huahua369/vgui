@@ -25,6 +25,11 @@
 #include <string>
 #include <vector>
 
+void ovg_image_update(rvg_t*, vg_image_t*, vg_image_desc_t*);
+#ifndef TEST_VGUI_SDL3
+SDL_GPUCommandBuffer* ovg_get_command_buffer(ovg_ctx_t*);
+#endif
+
 namespace {
 
 constexpr auto format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -284,7 +289,7 @@ struct probe {
     bool render(const char* label, frame& out, const std::function<void(scene&)>& draw,
         bool srgb_bytes = true, bool enable_colr = false, int width = 640, int height = 420,
         target_kind target = target_kind::unorm, const ovg_colr_test_options* colr_control = nullptr,
-        ovg_text_atlas_draw_counts* masks = nullptr) {
+        ovg_text_atlas_draw_counts* masks = nullptr, const ovg_text_atlas_test_options* atlas_options = nullptr) {
         if (!check(resize(width,height,target),label,SDL_GetError())) return false;
         canvas->width = width;
         canvas->height = height;
@@ -310,7 +315,7 @@ struct probe {
         if (colr_control) {
             const ovg_colr_sdl3_observer observer{.options = colr_control};
             render_colr(canvas,&fbo,srgb_bytes,encode,&req,&observer);
-        } else if (!check(render_gradient(canvas,&fbo,srgb_bytes,encode,&req,enable_colr,masks),label,"frame submitted")) {
+        } else if (!check(render_gradient(canvas,&fbo,srgb_bytes,encode,&req,enable_colr,masks,atlas_options),label,"frame submitted")) {
             return false;
         }
         if (!check(read(out,width,height),label,"Vulkan download and fence")) return false;
@@ -811,7 +816,7 @@ void check_targets(probe& p, const fixture& font)
     vg_fbo_t unbound{};
     for (auto* missing : {static_cast<vg_fbo_t*>(nullptr),&unbound}) {
         drawn = false;
-        const bool submitted = render_gradient(p.canvas,missing,true,must_not_draw,&drawn,false,nullptr);
+        const bool submitted = render_gradient(p.canvas,missing,true,must_not_draw,&drawn,false,nullptr,nullptr);
         check(!submitted && !drawn,"no valid target","wrapper reports no submission without consuming draw callback");
     }
     constexpr glm::vec2 origin{42,27};
@@ -1231,7 +1236,7 @@ void check_atlas_upload_abort(probe& p)
             s.cb->image_update(vg,page,&broken);
             r.poisoned = true;
         }
-    },&req,false,&masks);
+    },&req,false,&masks,nullptr);
     if (!check(req.poisoned && !submitted && std::string(SDL_GetError()).find("coverage atlas page") != std::string::npos,
             label,"upload refusal rejects the frame instead of sampling white or clearing the target")) return;
     check(!masks.draws && !masks.indices,label,"cancelled upload never reaches a mask draw");
@@ -1242,6 +1247,8 @@ void check_atlas_upload_abort(probe& p)
         pixel(after,label,405,296,rgba(0,255,0),2);
     }
 }
+
+#include "ovg_text_gradient_gpu_atlas.h"
 
 } // namespace
 
@@ -1271,6 +1278,7 @@ int main()
     check_atlas_fallbacks(p,primary);
     check_atlas_batches(p);
     check_atlas_upload_abort(p);
+    check_atlas_partial_upload(p);
     if (!failures) std::printf("PASS %s Vulkan text gradient pixel acceptance\n",backend);
     return failures ? 1 : 0;
 }
