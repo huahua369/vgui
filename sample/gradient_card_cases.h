@@ -1,26 +1,11 @@
 // --cards subcommand of vgui_text_gradient_bench. Only this executable includes the prototypes.
 // No timings from this mode are a substitute for GPU timestamps.
 namespace cards {
+using namespace card_workload;
 using route = card_encode::route;
 constexpr std::array routes{route::mesh, route::cached, route::mask};
 constexpr const char* names[]{"production_mesh", "cached_glyph_mesh", "atlas_alpha"};
-constexpr int cols = 8, cell_w = 360, cell_h = 72;
-constexpr int target_w = cols * cell_w, target_h = 25 * cell_h;
 constexpr int rounds = 3;
-struct specimen { const char* text; int size; };
-// Exact regular-face titles, captions and body excerpts from vgui_richtext_demo.
-// We measure the ordinary body, not the card chrome, wrapping, decorations or emoji.
-constexpr std::array<specimen,10> bank{{
-    {"IRON ATLAS",52}, {"SOLID",13}, {"METALLIC",13}, {"COLOR EMOJI",13},
-    {"01 / TYPOGRAPHY",15}, {"02 / DECORATIONS",15}, {"03 / GLOW",15}, {"04 / AUTO WRAP",15},
-    {"Dotted / Dashed / Wavy",23}, {"After the hard break.",17}
-}};
-constexpr specimen incoming{"Warm + Cool + caf\xc3\xa9",23};
-struct card_run { const char* text; int size; float x,y; int paint_width,baseline; };
-using runs_t = std::vector<card_run>;
-using brush_t = std::array<ovg_text_gradient_stop,6>;
-constexpr brush_t gold{{{0,0xFF225EADu},{.28f,0xFF89D9FFu},{.45f,0xFFE0F8FFu},
-    {.53f,0xFF2B568Bu},{.72f,0xFF3895D7u},{1,0xFF9AD6FFu}}};
 brush_t paint_at(int phase) {
     auto brush = gold;
     const int f = phase % 31; // Gold -> channel-rotated tint; both modes start on the same paint.
@@ -46,32 +31,6 @@ brush_t reference_paint(int phase) {
     }
     return brush;
 }
-runs_t layout(font_familys_t* family, int count, bool replace_last) {
-    runs_t runs;
-    for (int i=0; i<count; ++i) {
-        auto [text,size] = replace_last && i%bank.size()==bank.size()-1 ? incoming : bank[i%bank.size()];
-        int pw = static_cast<int>(vg_measure_text_width(family,size,text,static_cast<int>(std::strlen(text))));
-        if (pw <= 0 || pw > cell_w-12) {
-            std::fprintf(stderr,"Specimen '%s' does not fit its benchmark cell (%d px)\n",text,pw);
-            return {};
-        }
-        runs.push_back({text,size,float(i%cols*cell_w+6),float(i/cols*cell_h+3),pw,
-            static_cast<int>(vg_get_font_metrics(family, float(size)).ascent)});
-    }
-    return runs;
-}
-struct ovg_request {trial& t; const runs_t& runs; const brush_t& paint; bool plain;};
-void encode_ovg(void* opaque, rvg_t* vg) {
-    const auto& [t,runs,paint,plain] = *static_cast<const ovg_request*>(opaque);
-    const ovg_text_gradient brush{{0,0},{1,0},paint};
-    for (const auto& r : runs) {
-        text_st_t text{}; text.pos={r.x,r.y}; text.text=r.text; text.text_len=-1;
-        text_style_t st{}; st.family=t.family.get(); st.fontsize=float(r.size); st.color=0xffffffff;
-        text_box_rt box{}; box.rc.z=r.paint_width; box.baseline=r.baseline;
-        if (plain) t.cb->add_text(vg,&text,&st,&box);
-        else ovg_add_text_gradient(vg,&text,&st,&box,&brush);
-    }
-}
 struct oracle {
     std::vector<uint8_t> mesh_alpha, mask_alpha;
     size_t ink_glyphs{};
@@ -79,8 +38,8 @@ struct oracle {
         auto white = gold;
         for (auto& stop : white) stop.color=0xffffffff;
         for (bool plain : {false,true}) {
-            ovg_request q{t,runs,white,plain}; metrics m{};
-            if (!vgpu_text_gradient_render_sdl3_measured(t.canvas,&t.target,true,encode_ovg,&q,m) ||
+            card_workload::request q{t.cb,t.family.get(),runs,white,plain}; metrics m{};
+            if (!vgpu_text_gradient_render_sdl3_measured(t.canvas,&t.target,true,card_workload::encode,&q,m) ||
                 m.primary_draws != (plain ? m.atlas_draws : m.gradient_draws) || !m.primary_draws) {
                 std::fprintf(stderr,"Reference failed: plain=%d actual draws=%zu atlas=%zu gradient=%zu\n",
                     int(plain),m.primary_draws,m.atlas_draws,m.gradient_draws);
@@ -103,43 +62,11 @@ struct oracle {
     }
 };
 
-// Independent paint oracle: ideal six-stop linear-light gradient over the white
-// OVG mesh/white legacy atlas coverage, not another render with the prototype shader.
-uint32_t expected_color(const brush_t& brush, double u) {
-    u=std::clamp(u,0.,1.);
-    size_t i=1;
-    while (i+1<brush.size() && u>brush[i].offset) ++i;
-    const double t=(u-brush[i-1].offset)/(brush[i].offset-brush[i-1].offset);
-    uint32_t c=0xff000000;
-    for(int shift : {0,8,16}) c |= uint32_t(expected_gray(channel(brush[i-1].color,shift),channel(brush[i].color,shift),t))<<shift;
-    return c;
-}
 bool matches(const std::vector<uint32_t>& pixels, route path, const runs_t& runs, const oracle& ref,
              const brush_t& brush, bool diagnose=true) {
     const auto& alpha=path==route::mask ? ref.mask_alpha : ref.mesh_alpha;
-    for (size_t j=0;j<runs.size();++j) {
-        const auto& r=runs[j]; const int left=int(j%cols)*cell_w, top=int(j/cols)*cell_h;
-        std::array<uint32_t,cell_w> ramp;
-        for (int x=0;x<cell_w;++x) ramp[x]=expected_color(brush,(left+x+.5-r.x)/r.paint_width);
-        int ink=0, error=0, alpha_edges=0;
-        for(int y=top;y<top+cell_h;++y) for(int x=0;x<cell_w;++x) {
-            const auto index=size_t(y)*target_w+left+x;
-            const auto a=alpha[index]; const uint32_t p=pixels[index], color=ramp[x];
-            if (a) ++ink;
-            if (a>8 && a<247) ++alpha_edges;
-            if (!a && !p) continue;
-            const auto pm=[a,color](int shift){return (channel(color,shift)*a+127)/255;};
-            if (!near_pixel(p,rgba(pm(0),pm(8),pm(16),a),3)) ++error;
-        }
-        // A rare triangle boundary can flip when moving a local cached mesh by
-        // an integer translation; never tolerate lost labels or a changed tint.
-        if (ink<10 || (path==route::mask && alpha_edges<3) || error>(path==route::cached ? (std::max)(1,ink/1000) : 0)) {
-            if (diagnose) std::fprintf(stderr,"Card pixel mismatch %s #%zu '%s': %d / %d ink, %d fractional pixels\n",
-                names[int(path)],j,r.text,error,ink,alpha_edges);
-            return false;
-        }
-    }
-    return true;
+    return card_workload::matches(pixels,runs,alpha,brush,names[int(path)],path==route::mask,
+        path==route::cached,diagnose);
 }
 
 struct workload {
@@ -191,8 +118,8 @@ struct pipeline {
     bool render(const runs_t& runs,const brush_t& paint,frame_data& f) {
         const auto start=clock::now();
         if (path==route::mesh) {
-            ovg_request req{t,runs,paint,false}; metrics m{};
-            if (!vgpu_text_gradient_render_sdl3_measured(t.canvas,&t.target,true,encode_ovg,&req,m)) return false;
+            card_workload::request req{t.cb,t.family.get(),runs,paint,false}; metrics m{};
+            if (!vgpu_text_gradient_render_sdl3_measured(t.canvas,&t.target,true,card_workload::encode,&req,m)) return false;
             f.total=micros(clock::now()-start); f.submit=m.submit_host_us; f.encode=m.encode_us;
             f.draws=m.primary_draws; f.glyphs=m.gradient_draws; f.shape_misses=m.shape_misses;
             f.geometry=m.vertex_payload_bytes+m.index_payload_bytes;

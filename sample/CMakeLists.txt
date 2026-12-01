@@ -479,6 +479,16 @@ if(NOT VGUI_CORE_ONLY AND OVG_ENABLE_SDL3_GPURenderer)
             target_compile_definitions(${backend}_text_gradient_gpu_test PRIVATE TEST_VGUI_SDL3)
         endif()
         add_test(NAME ${backend}_text_gradient_gpu COMMAND ${backend}_text_gradient_gpu_test)
+
+        # Native production-atlas benchmark; not run by CTest.
+        add_executable(${backend}_gradient_card_atlas_bench gradient_card_atlas_bench.cpp)
+        target_link_libraries(${backend}_gradient_card_atlas_bench PRIVATE vgui_sample_common libovg SDL3::SDL3)
+        target_compile_definitions(${backend}_gradient_card_atlas_bench PRIVATE
+            VGUI_GRADIENT_CARD_FONT="${VGUI_SOURCE_DIR}/sample/res/fonts/DejaVuSans.ttf")
+        if(backend STREQUAL "vgui")
+            target_link_libraries(${backend}_gradient_card_atlas_bench PRIVATE vgui::vgui)
+            target_compile_definitions(${backend}_gradient_card_atlas_bench PRIVATE TEST_VGUI_SDL3)
+        endif()
     endforeach()
     # Native O3.2 performance baseline; intentionally not run by CTest.
     add_executable(vgui_text_gradient_bench vgui_text_gradient_bench.cpp)

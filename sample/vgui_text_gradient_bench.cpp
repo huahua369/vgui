@@ -21,6 +21,7 @@
 #include <vector>
 #include "gradient_card_gpu.h"
 #include "gradient_card_encode.h"
+#include "gradient_card_workload.h"
 
 // Internal OVG blitter, used by the atlas experiment to force a page-edge write.
 void rgba_copy2gray_mul(ovg_image_data*, int x, int y, int w, int h, const uint8_t*, int stride, bool flip_y);
@@ -281,22 +282,9 @@ bool readback(trial& t, std::vector<uint32_t>& pixels) {
     return true;
 }
 
-int channel(uint32_t pixel, int shift) { return int((pixel >> shift) & 255); }
-
-int expected_gray(int lo, int hi, double t) {
-    const auto linear = [](int byte) {
-        const double s = byte / 255.;
-        return s <= .04045 ? s / 12.92 : std::pow((s + .055) / 1.055, 2.4);
-    };
-    const double c = std::lerp(linear(lo), linear(hi), std::clamp(t, 0., 1.));
-    return static_cast<int>(std::lround(255. * (c <= .0031308 ? c * 12.92 : 1.055 * std::pow(c, 1./2.4) - .055)));
-}
-
-bool near_pixel(uint32_t pixel, uint32_t expected, int tolerance) {
-    for (int shift = 0; shift != 32; shift += 8)
-        if (std::abs(channel(pixel, shift) - channel(expected, shift)) > tolerance) return false;
-    return true;
-}
+using card_workload::channel;
+using card_workload::expected_gray;
+using card_workload::near_pixel;
 
 bool verify_grid(const request& req, const std::vector<uint32_t>& pixels, paint expected, bool report_failure = true) {
     for (int i = 0; i < req.labels; ++i) {
