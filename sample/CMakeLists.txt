@@ -404,6 +404,11 @@ if(MSVC)
     set_tests_properties(ovg_font_heap_lifetime PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+add_executable(ovg_atlas_writes_test ovg_atlas_writes_test.cpp)
+target_link_libraries(ovg_atlas_writes_test PRIVATE vgui_sample_common libovg)
+target_compile_definitions(ovg_atlas_writes_test PRIVATE VGUI_SOURCE_DIR="${VGUI_SOURCE_DIR}")
+add_test(NAME ovg_atlas_writes COMMAND ovg_atlas_writes_test)
+
 add_executable(vgui_richtext_test vgui_richtext_test.cpp)
 target_link_libraries(vgui_richtext_test PRIVATE vgui_sample_common vgui::vgui libovg)
 target_compile_definitions(vgui_richtext_test PRIVATE VGUI_SOURCE_DIR="${VGUI_SOURCE_DIR}")

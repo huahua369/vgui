@@ -298,12 +298,11 @@ bool check_writer_bounds() {
     const uint8_t src[] = {41,83,127,255, 99,99,99,99, 55,55,55,55};
     {
         const ovg::scoped_atlas_writes scope(report, &event);
-        if (cache.push_cache_size({2,2}, &pos) != page) return SDL_SetError("Atlas writer probe changed page");
         rgba_copy2gray_mul(page, 14,11,4,3, src,4,false);
     }
-    // Right and bottom clipping, callback after the actual write; the page and
-    // live revision are obtained through the same retain path as the benchmark.
-    if (event.calls != 1 || event.page != page || event.revision != before+1 ||
+    // This legacy raw-page write is observable but cannot invent a tracked
+    // version. Production glyph writes publish their own version before notifying.
+    if (event.calls != 1 || event.page != page || event.revision != before ||
         event.rect != std::array{14,11,2,1} || event.last_alpha != 83 ||
         page->data[11*16+13] != 0 || page->data[10*16+14] != 0)
         return SDL_SetError("Atlas writer did not report the exact clipped, committed region");

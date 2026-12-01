@@ -3,6 +3,7 @@
 #include "ovg.h"
 #include "ovg_colr.h"
 #include "ovg_colr_sdl3.h"
+#include "ovg_atlas_writes.h"
 #include "ovg_fonts.h"
 #include "ovg_text_gradient.h"
 #ifdef TEST_VGUI_SDL3
@@ -870,10 +871,39 @@ void check_atlas_revision(probe& p)
     if (!p.render(label,warm,[&](scene& s) { s.text(cold,"A",64,32,45); })) return;
     const auto crossbar = glm::ivec2(a_point({32,45},64,64));
     pixel(warm,label,crossbar.x,crossbar.y,solid);
+    if (!check(cold.cache->image_cache._data.size() == 1,label,"cold glyph uses one page")) return;
+    auto* page = cold.cache->image_cache._data.front();
+    const auto source = ovg::retain_atlas_page(cold.cache->image_cache,page);
+    if (!check(source.changes != nullptr,label,"cold page has a write journal")) return;
+    struct request {
+        probe& p;
+        const fixture& font;
+        vg_image_t* page;
+        const ovg::atlas_page_ref& source;
+        uint64_t before;
+        bool inspected = false;
+    } req{p,cold,page,source,source.changes->revision()};
+    const bool accepted = ovg_encode_text_gradient_frame(p.canvas,&p.fbo,true,false,
+        [](void* user, rvg_t* vg) {
+            const auto& r = *static_cast<const request*>(user);
+            scene s{r.p.cb,vg};
+            s.text(r.font,"A",64,32,45); // Registers the retained page before its next write.
+            s.text(r.font,v0,64,150,45,solid,&horizontal);
+        }, [](void* user, ovg_draw_data_t&) {
+            auto& r = *static_cast<request*>(user);
+            ovg_scoped_atlas atlas{};
+            r.inspected = ovg_get_scoped_atlas(r.p.canvas,r.page,atlas) &&
+                atlas.owner.lock() == r.source.image && atlas.revision == r.before+1 &&
+                atlas.changes == r.source.changes && atlas.changes->region_since(r.before,atlas.revision).has_value();
+            return r.inspected; // Inspect handoff only; no Vulkan copy or draw.
+        },&req);
+    if (!check(accepted && req.inspected,label,"consumer sees the current revision and write after first page registration")) return;
+    ovg_scoped_atlas outside{};
+    check(!ovg_get_scoped_atlas(p.canvas,page,outside),label,"the private handoff is unavailable outside the frame");
+
     if (!p.render(label,updated,[&](scene& s) {
         s.text(cold,"A",64,32,45);
-        // At this size both glyphs fit the same page; this is the first
-        // lookup of this COLRv0 glyph in this font cache.
+        // The metadata-only frame did not upload. Vulkan must refresh the old page.
         s.text(cold,v0,64,150,45,solid,&horizontal);
     })) return;
     pixel(updated,label,crossbar.x,crossbar.y,solid);
