@@ -5,6 +5,7 @@
 - 构建并运行 `vgui_richtext_demo`，首张 **GRADIENT TITLE** 卡可切换横向、竖向、斜向。左边是同一标题的旧纯色渲染，右侧红蓝图案是仓库自带的 COLR Emoji 测试字形，不依赖系统 Emoji 字体。窗口仍为 4× MSAA、按需提交；卡片在同设备独立的单采样 RGBA8_UNORM 目标中绘制，窗口只负责采样。金属标题默认单独以 **2× 像素宽高**绘制，再用 2:1 线性 blit 缩回；其他内容仍按原尺寸绘制。`vgui_richtext_demo --no-title-ssaa` 可恢复旧的 1× 直绘作对照。
 - `vgui_richtext_demo --self-test-gradient` 需要原生窗口。验证实际 1×/4×、方向切换、纯色和红蓝 Emoji 的离屏像素、窗口改尺寸、1.5× UI 缩放时重绑、最小窗口 2×／4× 时的纵向排版与 Tab/Enter、4× 下高度缩小时保持焦点可见且不重绘标题、其它卡片更新不重绘标题，以及静置时无窗口或离屏提交。SDL swapchain 不可读；自测在同一个窗口 renderer 上用可读 4× resolve 复跑实际 UI draw，逐栏比对墨迹，并临时移除借用纹理 draw 做负控。Windows 前台截图另验证三次方向切换只改金属标题。
 - 用 Release 构建 `vgui_text_gradient_bench`，运行 `vgui_text_gradient_bench --warmup 15 --samples 120 --frames > baseline.jsonl`。可用 `--labels 10|50|200` 限定一档；不传 `--frames` 时仅输出元数据、每组摘要与完整通过标记。基准不是 CTest 的计时门槛。
+- 要比较现行网格、缓存字形网格与图集 alpha 遮罩，运行 `vgui_text_gradient_bench --cards`，见[富文本示例卡片三列实测](ovg_gradient_card_comparison.md)。下文原基线和标题截图保持原测试口径。
 
 ### 1× / 2× 标题像素对比
 

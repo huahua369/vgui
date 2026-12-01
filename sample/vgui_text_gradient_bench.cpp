@@ -2,6 +2,7 @@
 #include <glm/glm.hpp>
 #include "ovg.h"
 #include "ovg_fonts.h"
+#include <hb.h>
 #include "ovg_text_gradient.h"
 #include <vgui/backend/vgui_renderer_sdl3.h>
 #include "gpu_test_util.h"
@@ -10,12 +11,15 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <memory>
 #include <string_view>
 #include <vector>
+#include "gradient_card_gpu.h"
+#include "gradient_card_encode.h"
 
 namespace {
 
@@ -32,10 +36,11 @@ struct settings {
     int samples = 120;
     int labels = 0; // All three sizes.
     bool frames = false;
+    bool cards = false;
 };
 
 void usage(FILE* file) {
-    std::fputs("vgui_text_gradient_bench [--warmup 15] [--samples 120] [--labels 10|50|200] [--frames]\n"
+    std::fputs("vgui_text_gradient_bench [--cards] [--warmup 15] [--samples 120] [--labels 10|50|200] [--frames]\n"
         "Outputs JSON Lines summaries (and measured per-frame records with --frames)."
         " Use a Release build for a performance baseline.\n", file);
 }
@@ -44,6 +49,7 @@ bool parse(int argc, char** argv, settings& out) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
         if (flag == "--frames") { out.frames = true; continue; }
+        if (flag == "--cards") { out.cards = true; continue; }
         if (++i == argc) return false;
         const std::string_view value = argv[i];
         int number = 0;
@@ -112,7 +118,7 @@ struct trial {
     vg_fbo_t target{};
 
     explicit trial(const device& host) : host(host) {}
-    bool open(std::vector<unsigned char>& bytes) {
+    bool open(std::vector<unsigned char>& bytes, int target_w = width, int target_h = height) {
         if (!cb || !cache || !load_font_from_memory(cache.get(), bytes.data(), static_cast<long>(bytes.size()), font_name))
             return false;
         family.reset(new_font_family(cache.get(), font_name, nullptr));
@@ -120,11 +126,11 @@ struct trial {
         canvas = cb->new_rvg(cb->ac);
         renderer = vgpu_create_context(host.renderer_device, format, SDL_GPU_TEXTUREFORMAT_INVALID, SDL_GPU_SAMPLECOUNT_1);
         if (!canvas || !renderer) return false;
-        target = vgpu_create_fbo(renderer, width, height);
-        canvas->width = width;
-        canvas->height = height;
+        target = vgpu_create_fbo(renderer, target_w, target_h);
+        canvas->width = target_w;
+        canvas->height = target_h;
         return vgpu_fbo_color_texture(&target) && vgpu_fbo_color_format(&target) == format &&
-            target.samples == SDL_GPU_SAMPLECOUNT_1 && target.width == width && target.height == height &&
+            target.samples == SDL_GPU_SAMPLECOUNT_1 && target.width == target_w && target.height == target_h &&
             !target.window && !target.swapchain && !target.color_msaa_tex && !target.depth_tex;
     }
     ~trial() {
@@ -228,6 +234,7 @@ bool correct_route(const metrics& m, const request& req, bool cold) {
 }
 
 bool readback(trial& t, std::vector<uint32_t>& pixels) {
+    const int width = t.canvas->width, height = t.canvas->height;
     auto* device = t.host.gpu;
     const auto release = [device](SDL_GPUTransferBuffer* p) { SDL_ReleaseGPUTransferBuffer(device, p); };
     SDL_GPUTransferBufferCreateInfo info{};
@@ -478,22 +485,25 @@ void print_metadata(const device& host, const settings& opts) {
         label, font_px, width, height, opts.warmup, opts.samples, opts.labels, opts.frames ? "true" : "false", width * height * 4);
 }
 
+#include "gradient_card_cases.h"
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") { usage(stdout); return 0; }
     settings opts;
     if (!parse(argc, argv, opts)) { usage(stderr); return 2; }
-    std::ifstream file(font_path, std::ios::binary | std::ios::ate);
+    const char* path = opts.cards ? VGUI_GRADIENT_CARD_FONT : font_path;
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
     const std::streamoff bytes = file.tellg();
     if (bytes <= 0 || bytes > 1024 * 1024) {
-        std::fprintf(stderr, "Cannot open O3 fixture: %s\n", font_path);
+        std::fprintf(stderr, "Cannot open benchmark font: %s\n", path);
         return 1;
     }
     std::vector<unsigned char> font(static_cast<size_t>(bytes));
     if (!file.seekg(0).read(reinterpret_cast<char*>(font.data()), bytes)) return 1;
     device host;
     if (!host.open()) { std::fprintf(stderr, "Vulkan initialization failed: %s\n", SDL_GetError()); return 1; }
+    if (opts.cards) return run_gradient_cards(host, font, opts) ? 0 : 1;
     print_metadata(host, opts);
     for (const int labels : {10, 50, 200}) {
         if (opts.labels && opts.labels != labels) continue;
