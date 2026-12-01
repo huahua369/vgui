@@ -475,6 +475,11 @@ if(NOT VGUI_CORE_ONLY AND OVG_ENABLE_SDL3_GPURenderer)
         endif()
         add_test(NAME ${backend}_text_gradient_gpu COMMAND ${backend}_text_gradient_gpu_test)
     endforeach()
+    # Native O3.2 performance baseline; intentionally not run by CTest.
+    add_executable(vgui_text_gradient_bench vgui_text_gradient_bench.cpp)
+    target_link_libraries(vgui_text_gradient_bench PRIVATE vgui_sample_common vgui::vgui libovg SDL3::SDL3)
+    target_compile_definitions(vgui_text_gradient_bench PRIVATE
+        VGUI_TEXT_GRADIENT_BENCH_FONT="${VGUI_SOURCE_DIR}/sample/res/fonts/ovg-color-glyph-fixture/OvgColorGlyphFixture.ttf")
 else()
     target_compile_definitions(ovg_text_glow_test PRIVATE VGUI_CORE_ONLY)
 endif()

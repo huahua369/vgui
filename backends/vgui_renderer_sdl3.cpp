@@ -31,6 +31,7 @@
 #include <glm/gtc/matrix_inverse.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <unordered_map>
@@ -846,7 +847,7 @@ SDL_GPUGraphicsPipeline* create_geom_pipeline(vgpu_ctx_t* ctx, const gem_info_t*
 }
 
 SDL_GPUGraphicsPipeline* get_geom_pipeline(vgpu_ctx_t* ctx, vg_fbo_t* fbo,
-	const gem_info_t* info)
+	const gem_info_t* info, ovg_text_gradient_frame_metrics* metrics)
 {
 	const SDL_GPUSampleCount samples = fbo ? fbo->samples : ctx->samples;
 	const SDL_GPUTextureFormat format =
@@ -861,6 +862,8 @@ SDL_GPUGraphicsPipeline* get_geom_pipeline(vgpu_ctx_t* ctx, vg_fbo_t* fbo,
 	SDL_GPUGraphicsPipeline* pipeline = create_geom_pipeline(ctx, info, format,
 		samples);
 	ctx->geom_pipelines.emplace(key, geom_pipeline_t{ pipeline });
+	if (metrics && pipeline)
+		++metrics->geometry_pipeline_creations;
 	return pipeline;
 }
 
@@ -931,7 +934,8 @@ bool upload_image_desc(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, SDL_GPUCopyPa
 }
 
 void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
-	const std::vector<ovg_draw_data_t*>& items, bool scoped, bool fail_upload, rvg_t* atlas_canvas)
+	const std::vector<ovg_draw_data_t*>& items, bool scoped, bool fail_upload, rvg_t* atlas_canvas,
+	ovg_text_gradient_frame_metrics* metrics)
 {
 	SDL_GPUCopyPass* copy = nullptr;
 
@@ -951,6 +955,16 @@ void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 					}, destroy_texture);
 				if (page)
 					page->upload_pending = !upload_image_desc(ctx, cmd, copy, *desc, page->texture, fail_upload);
+				if (metrics) {
+					// prepare() returns null also on a hot hit. find() still
+					// exposes that referenced page without counting a new upload.
+					const auto* entry = ctx->scoped_atlases.find(desc->img);
+					if (entry && !entry->upload_pending) {
+						const auto bytes = size_t(desc->width) * desc->height * format_bpp(format);
+						metrics->gpu_atlas_nominal_bytes += bytes; // Matching sampled SDL texture.
+						if (page) metrics->atlas_upload_bytes += bytes;
+					}
+				}
 				continue;
 			}
 			if (desc->idx == ovg_color_tile_tag) {
@@ -1037,7 +1051,7 @@ void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 }
 
 void upload_buffers(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
-	const std::vector<ovg_draw_data_t*>& items)
+	const std::vector<ovg_draw_data_t*>& items, ovg_text_gradient_frame_metrics* metrics)
 {
 	size_t vbo_bytes = 0;
 	size_t ibo_bytes = 0;
@@ -1139,6 +1153,10 @@ void upload_buffers(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 		SDL_UploadToGPUBuffer(copy, &src, &dst, false);
 	}
 	SDL_EndGPUCopyPass(copy);
+	if (metrics) {
+		metrics->vertex_payload_bytes = vbo_bytes;
+		metrics->index_payload_bytes = ibo_bytes;
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1636,7 +1654,7 @@ void prepare_effect(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 // 在目标 pass 里叠一层特效：scissor 到 ROI ∩ 当前裁剪，画一个全屏三角形，
 // 由 effect_present.frag 按 mode 合成，结束后把 scissor 还给调用方。
 void draw_effect_quad(vg_fbo_t* fbo, SDL_GPURenderPass* pass,
-	const fx_result_t* fx, SDL_Rect* clip)
+	const fx_result_t* fx, SDL_Rect* clip, ovg_text_gradient_frame_metrics* metrics)
 {
 	if (!fbo || !pass || !fx || !fx->tex)
 		return;
@@ -1696,6 +1714,7 @@ void draw_effect_quad(vg_fbo_t* fbo, SDL_GPURenderPass* pass,
 	pu.rect[2] = fx->rect.z;
 	pu.rect[3] = fx->rect.w;
 	SDL_PushGPUFragmentUniformData(fbo->cmd, 0, &pu, sizeof(pu));
+	if (metrics) metrics->fragment_uniform_bytes += sizeof(pu);
 	SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
 
 	// 恢复调用方的裁剪状态，否则后续文字/图形会被 ROI 裁掉。
@@ -1798,7 +1817,7 @@ void transform_gradient(vg_gradient_t* gradient, int type,
 
 void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* cmd,
 	SDL_Rect* current_scissor, const glm::uvec2& offset,
-	const fx_result_t* fx = nullptr)
+	const fx_result_t* fx, ovg_text_gradient_frame_metrics* metrics)
 {
 	if (!cmd || !fbo || !fbo->ctx)
 		return;
@@ -1809,7 +1828,7 @@ void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* cmd,
 	// 就是 outer glow，文字发光仍靠上层叠副本，见 sample/vgui_demo.cpp）。
 	const bool fx_valid = fx && fx->tex && fx->mask;
 	if (fx_valid && fx->mode != 1)
-		draw_effect_quad(fbo, pass, fx, current_scissor);
+		draw_effect_quad(fbo, pass, fx, current_scissor, metrics);
 	bind_vertex_buffer(pass, ctx->vbo, offset.x);
 	bind_index_buffer(pass, ctx->ibo, offset.y);
 
@@ -1873,12 +1892,20 @@ void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* cmd,
 	SDL_BindGPUGraphicsPipeline(pass, vg_pipeline);
 	SDL_PushGPUVertexUniformData(fbo->cmd, 0, &pc, sizeof(pc));
 	SDL_PushGPUFragmentUniformData(fbo->cmd, 0, &gradient, sizeof(gradient));
+	if (metrics) {
+		metrics->vertex_uniform_bytes += sizeof(pc);
+		metrics->fragment_uniform_bytes += sizeof(gradient);
+	}
 	SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
 
 	switch (cmd->type) {
 	case 0:
 	case 1:
 		draw_ct(pass, cmd);
+		if (metrics) {
+			++metrics->primary_draws;
+			if ((pc.fsq_patternType & SRCTYPE_MASK) == ovg_colr_linear) ++metrics->gradient_draws;
+		}
 		break;
 	case 2: {
 		const int w = static_cast<int>(cmd->bounds.z);
@@ -1896,6 +1923,10 @@ void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* cmd,
 		SDL_DrawGPUPrimitives(pass, 3, 1, static_cast<Uint32>(cmd->full_screen_quad), 0);
 		pc.fsq_patternType &= ~FULLSCREEN_BIT;
 		SDL_PushGPUVertexUniformData(fbo->cmd, 0, &pc, sizeof(pc));
+		if (metrics) {
+			++metrics->primary_draws;
+			metrics->vertex_uniform_bytes += 2 * sizeof(pc);
+		}
 		break;
 	}
 	case 4:
@@ -1907,11 +1938,11 @@ void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* cmd,
 
 	// 内发光画在主体之后：掩码在主体覆盖区域内侧，先画光再画主体会被盖住。
 	if (fx_valid && fx->mode == 1 && (cmd->type == 0 || cmd->type == 1))
-		draw_effect_quad(fbo, pass, fx, current_scissor);
+		draw_effect_quad(fbo, pass, fx, current_scissor, metrics);
 }
 
 void draw_geom(vg_fbo_t* fbo, SDL_GPURenderPass* pass, geom_cmd_t* cmd,
-	const glm::uvec3& offset, bool scoped_atlas)
+	const glm::uvec3& offset, bool scoped_atlas, ovg_text_gradient_frame_metrics* metrics)
 {
 	if (!cmd || !fbo || !fbo->ctx)
 		return;
@@ -1926,7 +1957,7 @@ void draw_geom(vg_fbo_t* fbo, SDL_GPURenderPass* pass, geom_cmd_t* cmd,
 		return;
 	}
 
-	SDL_GPUGraphicsPipeline* pipeline = get_geom_pipeline(ctx, fbo, &cmd->state);
+	SDL_GPUGraphicsPipeline* pipeline = get_geom_pipeline(ctx, fbo, &cmd->state, metrics);
 	if (!pipeline)
 		return;
 
@@ -1965,6 +1996,14 @@ void draw_geom(vg_fbo_t* fbo, SDL_GPURenderPass* pass, geom_cmd_t* cmd,
 	}
 	else {
 		SDL_DrawGPUPrimitives(pass, cmd->elemCount, 1, cmd->vertexOffset, 0);
+	}
+	if (metrics) {
+		metrics->vertex_uniform_bytes += sizeof(pc);
+		++metrics->primary_draws;
+		if (atlas) {
+			++metrics->atlas_draws;
+			if (cmd->firstIndex >= 0) metrics->atlas_indices += cmd->elemCount;
+		}
 	}
 }
 
@@ -2407,15 +2446,16 @@ bool vgpu_colr_target_eligible(vg_fbo_t* fbo, bool srgb_byte_blend)
 }
 
 static bool vgpu_render_frame_impl(vgpu_ctx_t*, ovg_draw_data_t*, size_t,
-	bool scoped, bool fail_upload, rvg_t* atlas_canvas = nullptr);
+	bool scoped, bool fail_upload, rvg_t* atlas_canvas = nullptr, ovg_text_gradient_frame_metrics* metrics = nullptr);
 
-static bool submit_offscreen_frame(ovg_draw_data_t& data, bool fail_upload, rvg_t* atlas_canvas = nullptr)
+static bool submit_offscreen_frame(ovg_draw_data_t& data, bool fail_upload, rvg_t* atlas_canvas = nullptr,
+	ovg_text_gradient_frame_metrics* metrics = nullptr)
 {
 	if (!data.fbo) return false;
 	auto* ctx = data.fbo->ctx;
 	if (ctx->current_cmd || ctx->pass) return false;
 	if (atlas_canvas) ctx->scoped_atlases.begin_frame(destroy_texture);
-	const bool submitted = vgpu_render_frame_impl(ctx, &data, 1, true, fail_upload, atlas_canvas);
+	const bool submitted = vgpu_render_frame_impl(ctx, &data, 1, true, fail_upload, atlas_canvas, metrics);
 	if (atlas_canvas) ctx->scoped_atlases.finish_frame(submitted);
 	return submitted;
 }
@@ -2449,8 +2489,8 @@ void vgpu_colr_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
 		}, &cb, cb.observer.options);
 }
 
-bool vgpu_text_gradient_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
-	void (*draw)(void*, rvg_t*), void* user, bool enable_colr)
+static bool render_text_gradient(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
+	void (*draw)(void*, rvg_t*), void* user, bool enable_colr, ovg_text_gradient_frame_metrics* metrics)
 {
 	if (!rvg || !draw) return false;
 
@@ -2468,19 +2508,44 @@ bool vgpu_text_gradient_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_bl
 		target->samples == SDL_GPU_SAMPLECOUNT_1 &&
 		target->color_tex->format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 	const bool colr_eligible = enable_colr && vgpu_colr_target_eligible(target, srgb_byte_blend);
+	using clock = std::chrono::steady_clock;
+	using us = std::chrono::duration<double, std::micro>;
 	struct callbacks {
 		void (*draw)(void*, rvg_t*);
 		void* user;
 		rvg_t* canvas;
-	} cb{draw, user, rvg};
-	return ovg_encode_text_gradient_frame(rvg, target, eligible, colr_eligible,
-		[](void* opaque, rvg_t* canvas) {
-			auto& cb = *static_cast<callbacks*>(opaque);
-			cb.draw(cb.user, canvas);
-		},
-		[](void* opaque, ovg_draw_data_t& data) {
-			return submit_offscreen_frame(data, false, static_cast<callbacks*>(opaque)->canvas);
-		}, &cb);
+		ovg_text_gradient_frame_metrics* metrics;
+		clock::time_point start;
+	} cb{draw, user, rvg, metrics, metrics ? clock::now() : clock::time_point{}};
+	const auto encode = [](void* opaque, rvg_t* canvas) {
+		auto& cb = *static_cast<callbacks*>(opaque);
+		cb.draw(cb.user, canvas);
+	};
+	const auto submit = [](void* opaque, ovg_draw_data_t& data) {
+		auto& cb = *static_cast<callbacks*>(opaque);
+		if (!cb.metrics) return submit_offscreen_frame(data, false, cb.canvas);
+		const auto begin = clock::now();
+		cb.metrics->encode_us = us(begin - cb.start).count();
+		const bool ok = submit_offscreen_frame(data, false, cb.canvas, cb.metrics);
+		cb.metrics->submit_host_us = us(clock::now() - begin).count();
+		return ok;
+	};
+	if (metrics) // Measured route deliberately never enables O2.
+		return ovg_encode_text_gradient_frame_measured(rvg, target, eligible, encode, submit, &cb, *metrics);
+	return ovg_encode_text_gradient_frame(rvg, target, eligible, colr_eligible, encode, submit, &cb);
+}
+
+bool vgpu_text_gradient_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
+	void (*draw)(void*, rvg_t*), void* user, bool enable_colr)
+{
+	return render_text_gradient(rvg, fbo, srgb_byte_blend, draw, user, enable_colr, nullptr);
+}
+
+bool vgpu_text_gradient_render_sdl3_measured(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
+	void (*draw)(void*, rvg_t*), void* user, ovg_text_gradient_frame_metrics& metrics)
+{
+	metrics = {};
+	return render_text_gradient(rvg, fbo, srgb_byte_blend, draw, user, false, &metrics);
 }
 
 SDL_GPUTexture* vgpu_fbo_depth_texture(vg_fbo_t* fbo)
@@ -2777,7 +2842,7 @@ int vgpu_acquire_swapchain(vgpu_ctx_t* ctx, vg_fbo_t* fbo, int count, bool wait)
 }
 
 static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_t count,
-	bool scoped, bool fail_upload, rvg_t* atlas_canvas)
+	bool scoped, bool fail_upload, rvg_t* atlas_canvas, ovg_text_gradient_frame_metrics* metrics)
 {
 	if (!ctx || !ctx->device || !ctx->device->gpu_device)
 		return false;
@@ -2842,8 +2907,8 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 		return false;
 	}
 
-	process_image_descs(ctx, ctx->current_cmd, items, scoped, fail_upload, atlas_canvas);
-	upload_buffers(ctx, ctx->current_cmd, items);
+	process_image_descs(ctx, ctx->current_cmd, items, scoped, fail_upload, atlas_canvas, metrics);
+	upload_buffers(ctx, ctx->current_cmd, items, metrics);
 
 	// 特效必须在主 pass 之前算完：每条带 vg_effect_t 的 fill/stroke 先渲染
 	// mask、跑两趟 compute 模糊，结果按命令的 ref 槽位存好，绘制时查表合成。
@@ -2928,11 +2993,11 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 						static_cast<size_t>(command.vg.ref) < it->second.size())
 						fx = &it->second[static_cast<size_t>(command.vg.ref)];
 				}
-				draw_vg(fbo, pass, &command.vg, &scissor, item->vg_offset, fx);
+				draw_vg(fbo, pass, &command.vg, &scissor, item->vg_offset, fx, metrics);
 				break;
 			}
 			case cmd_type_e::DRAW_GEOM:
-				draw_geom(fbo, pass, &command.g, item->geom_offset, atlas_canvas != nullptr);
+				draw_geom(fbo, pass, &command.g, item->geom_offset, atlas_canvas != nullptr, metrics);
 				break;
 			}
 		}

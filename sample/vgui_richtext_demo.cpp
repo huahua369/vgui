@@ -1,13 +1,16 @@
-// Native SDL3 example: UTF-8 spans and inline images in VGUI_CUSTOM.
+// Native SDL3 example: UTF-8 spans, inline images and an offscreen gradient title.
 #include "pch.h"
+#include "gpu_test_util.h"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 
 #include <ovg_c.h>
+#include <ovg_text_gradient.h>
 #include <vgui/backend/vgui_multiwindow.h>
 #include <vgui/richtext.h>
 
@@ -33,6 +36,234 @@ struct demo_state {
 	vgui_widget* wrap_mode[3] = {};
 	vgui_widget* wrap_preview = nullptr;
 	vgui_texture* badge_texture = nullptr; // Borrowed from main.
+};
+
+// The texture belongs to this 1x renderer; only its sampling handle belongs
+// to the 4x window renderer. Both submit on the same SDL GPU device.
+struct gradient_title {
+	static constexpr auto format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+	ovg_ctx_cb* cb;
+	rvg_t* canvas;
+	vgpu_ctx_t* renderer;
+	font_familys_t* font;
+	font_familys_t* emoji;
+	vg_fbo_t fbo{};
+	vgui_texture* image = nullptr;
+	vgui_widget* preview = nullptr;
+	vgui_widget* bar = nullptr;
+	vgui_widget* heading = nullptr;
+	vgui_widget* hint = nullptr;
+	vgui_widget* directions[3]{};
+	vgui_context* ui = nullptr;
+	int focus_listener = 0;
+	bool stacked = false;
+	int layout_width = 0, layout_height = 0;
+	float layout_scale = 0;
+	float scale = 0;
+	int direction = -1;
+	unsigned redraws = 0;
+
+	gradient_title(ovg_ctx_cb* cb, vgpu_device_t* device, font_familys_t* font, font_familys_t* emoji)
+		: cb(cb), canvas(cb->new_rvg(cb->ac)),
+		renderer(vgpu_create_context(device, format, SDL_GPU_TEXTUREFORMAT_INVALID, SDL_GPU_SAMPLECOUNT_1)),
+		font(font), emoji(emoji) {}
+
+	gradient_title(const gradient_title&) = delete;
+	gradient_title& operator=(const gradient_title&) = delete;
+	~gradient_title()
+	{
+		if (focus_listener) vgui_context_remove_focus_listener(ui, focus_listener);
+		// After GPU idle, the borrowed handle's retire callback can run during
+		// UI destruction. It only removes the window renderer's sampling entry.
+		vgui_texture_destroy(image);
+		vgpu_destroy_fbo(&fbo);
+		if (renderer) vgpu_destroy_context(renderer);
+		if (canvas) cb->destroy_rvg(canvas);
+	}
+
+	static void reveal_radio(vgui_context* ui, vgui_widget*, vgui_widget* focus, void* user)
+	{
+		const auto& title = *static_cast<const gradient_title*>(user);
+		if (!focus || std::find(std::begin(title.directions), std::end(title.directions), focus) ==
+			std::end(title.directions)) return;
+		float y = 0, h = 0;
+		int view_h = 0;
+		vgui_widget_get_rect(focus, nullptr, &y, nullptr, &h);
+		vgui_context_get_size(ui, nullptr, &view_h);
+		const float inset = 24 * vgui_context_get_ui_scale(ui); // Root's vertical padding.
+		const float dy = y < inset ? y - inset : (std::max)(0.f, y + h - (view_h - inset));
+		if (dy != 0) vgui_panel_scroll_by(vgui_root(ui), 0, dy);
+	}
+
+	void layout(vgui_context* ui)
+	{
+		int width = 0, height = 0;
+		vgui_context_get_size(ui, &width, &height);
+		const float next_scale = vgui_context_get_ui_scale(ui);
+		if (width == layout_width && height == layout_height && next_scale == layout_scale) return;
+		layout_width = width;
+		layout_height = height;
+		layout_scale = next_scale;
+		const bool next = width < 610 * next_scale;
+		if (next != stacked) {
+			stacked = next;
+			vgui_widget_set_layout(bar, stacked ? VGUI_LAYOUT_COLUMN : VGUI_LAYOUT_ROW);
+			vgui_widget_set_align_items(bar, stacked ? VGUI_ALIGN_START : VGUI_ALIGN_CENTER);
+			vgui_widget_set_grow(heading, stacked ? 0 : 1);
+			vgui_widget_set_size(preview, 0, stacked ? 3 * 100.f : 108.f);
+			vgui_widget_set_visible(hint, !stacked);
+		}
+		// Reflow can move an already-focused radio outside the viewport.
+		reveal_radio(ui, nullptr, vgui_get_focus(ui), this);
+	}
+
+	struct cell {
+		float x, y, w, h;
+	};
+	cell area(int width, int height, int index) const
+	{
+		if (stacked) {
+			const float h = height / 3.0f;
+			return {0, h * index, static_cast<float>(width), h};
+		}
+		const float w = width * 0.4f;
+		return {w * index, 0, index == 2 ? width - 2 * w : w, static_cast<float>(height)};
+	}
+
+	struct paint {
+		gradient_title& title;
+		int width, height, direction;
+		float scale;
+		ovg_text_gradient_stats stats{};
+
+		void text(rvg_t* vg, font_familys_t* font, const char* value, float x, float top, int size,
+			uint32_t color, const ovg_text_gradient* brush = nullptr, int width = 0)
+		{
+			text_st_t t{};
+			t.pos = {x, top};
+			t.text = value;
+			t.text_len = -1;
+			text_style_t style{};
+			style.family = font;
+			style.fontsize = static_cast<float>(size);
+			style.color = color;
+			text_box_rt box{};
+			box.rc.z = width;
+			box.baseline = static_cast<int>(vg_get_font_metrics(font, style.fontsize).ascent);
+			if (brush) {
+				const ovg_text_gradient_test_options observe{&stats};
+				ovg_add_text_gradient(vg, &t, &style, &box, brush, &observe);
+			}
+			else title.cb->add_text(vg, &t, &style, &box);
+		}
+
+		static void draw(void* user, rvg_t* vg)
+		{
+			auto& p = *static_cast<paint*>(user);
+			auto* cb = p.title.cb;
+			const auto rect = [cb, vg](float x, float y, float w, float h, uint32_t abgr) {
+				cb->new_path(vg);
+				cb->set_source_color(vg, abgr);
+				cb->rectangle(vg, x, y, w, h);
+				cb->fill(vg);
+			};
+			// An opaque background avoids alpha re-composition when sampled by VGUI.
+			rect(0, 0, static_cast<float>(p.width), static_cast<float>(p.height), 0xFF23150Du);
+			constexpr char heading[] = "IRON ATLAS";
+			constexpr const char* captions[] = {"SOLID", "METALLIC", "COLOR EMOJI"};
+			auto* face = p.title.font;
+			const float inset = (p.title.stacked ? 12.f : 18.f) * p.scale;
+			const int nominal = (std::max)(1, static_cast<int>(52 * p.scale));
+			const float nominal_width = vg_measure_text_width(face, nominal, heading, sizeof(heading) - 1);
+			const float fit = nominal_width > 0
+				? (p.title.area(p.width, p.height, 0).w - 2 * inset) / nominal_width : 1;
+			const int size = (std::max)(1, static_cast<int>(nominal * (std::min)(1.0f, fit)));
+			constexpr uint32_t neutral = 0xFFD7BCA8u, solid = 0xFF90C8FFu;
+			constexpr std::array<ovg_text_gradient_stop, 6> metal{{
+				{0, 0xFF225EADu}, {0.28f, 0xFF89D9FFu}, {0.45f, 0xFFE0F8FFu},
+				{0.53f, 0xFF2B568Bu}, {0.72f, 0xFF3895D7u}, {1, 0xFF9AD6FFu}
+			}};
+			constexpr vec2 ends[] = {{1, 0}, {0, 1}, {1, 1}};
+			const ovg_text_gradient brush{{0, 0}, ends[p.direction], metal};
+			const int paint_width = static_cast<int>(vg_measure_text_width(face, size, heading, sizeof(heading) - 1));
+			for (int i = 0; i < 3; ++i) {
+				const auto c = p.title.area(p.width, p.height, i);
+				if (i && p.title.stacked)
+					rect(c.x + inset, c.y, c.w - 2 * inset, 1, 0xFF553D2Bu);
+				else if (i)
+					rect(c.x, c.y + inset, 1, c.h - 2 * inset, 0xFF553D2Bu);
+				const int cap = (std::max)(1, static_cast<int>(13 * p.scale));
+				const float cap_width = vg_measure_text_width(face, cap, captions[i], -1);
+				const float cap_fit = cap_width > 0 ? (c.w - 2 * inset) / cap_width : 1;
+				const int caption = (std::max)(1, static_cast<int>(cap * (std::min)(1.f, cap_fit)));
+				p.text(vg, face, captions[i], c.x + inset, c.y + 12 * p.scale, caption, neutral);
+				const float x = c.x + inset, y = c.y + 31 * p.scale;
+				if (i == 0) p.text(vg, face, heading, x, y, size, solid);
+				if (i == 1) p.text(vg, face, heading, x, y, size, solid, &brush, paint_width);
+				if (i == 2) p.text(vg, p.title.emoji, "\xF0\x9F\x98\x83", x, y, size, 0xFFFFFFFFu);
+			}
+		}
+	};
+
+	static void sample_texture(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg,
+		float x, float y, float width, float height, float, void* user)
+	{
+		auto* image = static_cast<gradient_title*>(user)->image;
+		if (image) vgui_custom_draw_texture_fit(w, cb, vg, image, x, y, width, height,
+			VGUI_IMAGE_FIT_STRETCH, 0xFFFFFFFFu);
+	}
+
+	bool refresh(vgui_context* ui, vgpu_ctx_t* window_renderer)
+	{
+		layout(ui);
+		float w = 0, h = 0;
+		vgui_widget_get_rect(preview, nullptr, nullptr, &w, &h);
+		const int width = static_cast<int>(w + 0.5f), height = static_cast<int>(h + 0.5f);
+		if (width <= 0 || height <= 0) return true;
+		const float next_scale = vgui_context_get_ui_scale(ui);
+		const int next_direction = vgui_widget_get_checked(directions[2]) ? 2 :
+			(vgui_widget_get_checked(directions[0]) ? 0 : 1);
+		const bool replace = fbo.width != static_cast<uint32_t>(width) ||
+			fbo.height != static_cast<uint32_t>(height);
+		if (!replace && next_scale == scale && next_direction == direction) return true;
+
+		vg_fbo_t next = replace ? vgpu_create_fbo(renderer, width, height) : vg_fbo_t{};
+		next.cycle_target = true; // A previous window frame may still be sampling this SDL texture.
+		auto* target = replace ? &next : &fbo;
+		auto* color = vgpu_fbo_color_texture(target);
+		// The legacy atlas projection reads the canvas extent, not the FBO.
+		canvas->width = width;
+		canvas->height = height;
+		paint frame{*this, width, height, next_direction, next_scale};
+		if (!color || !vgpu_text_gradient_render_sdl3(canvas, target, true, paint::draw, &frame) ||
+			frame.stats.gradient_glyphs != 9 || frame.stats.fallback_glyphs != 0) {
+			vgpu_destroy_fbo(&next);
+			return false;
+		}
+		if (replace) {
+			if (!image) {
+				image = vgui_sdl3_texture_create_native(ui, window_renderer, color, width, height,
+					VGUI_TEXTURE_FORMAT_RGBA8);
+				if (!image) {
+					vgpu_destroy_fbo(&next);
+					return false;
+				}
+			}
+			else if (!vgui_sdl3_texture_update_native(image, window_renderer, color, width, height,
+				VGUI_TEXTURE_FORMAT_RGBA8)) {
+				vgpu_destroy_fbo(&next);
+				return false;
+			}
+			// Previously submitted window sampling can finish on the old texture.
+			vgpu_destroy_fbo(&fbo);
+			fbo = next;
+		}
+		scale = next_scale;
+		direction = next_direction;
+		++redraws;
+		vgui_widget_mark_dirty(preview);
+		return true;
+	}
 };
 
 vgui_texture* create_badge_texture(vgui_context* ui)
@@ -319,7 +550,32 @@ void add_wrap_specimen(vgui_widget* root, demo_state& state)
 	}, &state);
 }
 
-void build_ui(vgui_context* ui, demo_state& state)
+void add_gradient_specimen(vgui_widget* root, gradient_title& title)
+{
+	auto* card = panel(root, VGUI_LAYOUT_COLUMN, 6, card_bg);
+	vgui_widget_set_padding(card, 16, 12, 16, 14);
+	auto* bar = title.bar = panel(card, VGUI_LAYOUT_ROW, 10);
+	vgui_widget_set_align_items(bar, VGUI_ALIGN_CENTER);
+	title.heading = label(bar, "00 / GRADIENT TITLE", 15, cyan);
+	vgui_widget_set_grow(title.heading, 1);
+	label(bar, "DIRECTION", 13, muted);
+	constexpr const char* directions[] = {"Horizontal", "Vertical", "Diagonal"};
+	for (int i = 0; i < 3; ++i) {
+		title.directions[i] = vgui_widget_add(bar, VGUI_RADIO, directions[i]);
+		vgui_widget_set_checked(title.directions[i], i == 1);
+	}
+
+	title.preview = vgui_widget_add(card, VGUI_CUSTOM, nullptr);
+	vgui_widget_set_size(title.preview, 0, 108);
+	vgui_widget_set_border(title.preview, 0, 0);
+	vgui_widget_set_focusable(title.preview, 0);
+	vgui_widget_set_a11y_role(title.preview, VGUI_A11Y_ROLE_IMAGE);
+	vgui_widget_set_a11y_name(title.preview, "Iron Atlas in solid and metallic lettering, beside a red and blue COLR test emoji");
+	vgui_custom_set_draw(title.preview, gradient_title::sample_texture, &title);
+	title.hint = label(card, "One brush spans the whole title. The COLR test emoji keeps its palette.", 13, muted);
+}
+
+void build_ui(vgui_context* ui, demo_state& state, gradient_title& title)
 {
 	vgui_theme theme{};
 	vgui_context_get_theme(ui, &theme);
@@ -344,6 +600,9 @@ void build_ui(vgui_context* ui, demo_state& state)
 	label(header, "OVG / TEXT LAB", 14, cyan);
 	vgui_widget_set_font_weight(label(header, "Rich text", 42, ink), VGUI_FONT_WEIGHT_BOLD);
 	label(header, "UTF-8 byte ranges, mixed typography and glyph effects in a single draw call.", 16, muted);
+	add_gradient_specimen(root, title);
+	title.ui = ui;
+	title.focus_listener = vgui_context_add_focus_listener(ui, gradient_title::reveal_radio, &title);
 
 	auto* controls = panel(root, VGUI_LAYOUT_ROW, 14, card_bg);
 	vgui_widget_set_align_items(controls, VGUI_ALIGN_CENTER);
@@ -373,10 +632,213 @@ void build_ui(vgui_context* ui, demo_state& state)
 	label(root, "VGUI_CUSTOM  /  Explicit and automatic line breaks", 13, muted);
 }
 
+// Mirror the same UI draw into a readable 4x target on the window renderer.
+// SDL's presentation swapchain itself is write-only. Match ink pixels from
+// the producer, not just the rectangle or number of attempted window frames.
+bool check_title_consumer(app_mgr& app, vgui_context* ui, const gradient_title& title,
+	const std::vector<uint32_t>& producer, bool expected_match = true)
+{
+	int w = 0, h = 0;
+	vgui_context_get_size(ui, &w, &h);
+	float x = 0, y = 0;
+	vgui_widget_get_rect(title.preview, &x, &y, nullptr, nullptr);
+	const int left = static_cast<int>(std::lround(x)), top = static_cast<int>(std::lround(y));
+	const int card_w = static_cast<int>(title.fbo.width), card_h = static_cast<int>(title.fbo.height);
+	if (left < 0 || top < 0 || left + card_w > w || top + card_h > h) return false;
+
+	auto fbo = vgpu_create_fbo(app.vgctx, w, h, nullptr, 0, gradient_title::format);
+	std::vector<uint32_t> pixels;
+	auto* canvas = title.cb->new_rvg(title.cb->ac);
+	bool captured = false;
+	if (canvas && fbo.samples == SDL_GPU_SAMPLECOUNT_4 && vgpu_fbo_color_texture(&fbo)) {
+		canvas->width = w;
+		canvas->height = h;
+		vgui_draw(ui, title.cb, canvas);
+		draw_datas_cx pass;
+		pass.set(&fbo);
+		pass.add(canvas);
+		pass.render(app.vgctx);
+		captured = download_texture(app.device, vgpu_fbo_color_texture(&fbo), w, h, pixels);
+	}
+	if (canvas) title.cb->destroy_rvg(canvas);
+	vgpu_destroy_fbo(&fbo);
+	if (!captured) return false;
+
+	std::array<int, 3> ink_count{}, matches{};
+	for (int row = static_cast<int>(31 * title.scale); row < card_h; ++row) {
+		for (int col = 0; col < card_w; ++col) {
+			const auto p = producer[size_t(row) * card_w + col];
+			const int cell = col * 5 < card_w * 2 ? 0 : col * 5 < card_w * 4 ? 1 : 2;
+			if (cell == 0 && p != 0xFF90C8FFu) continue;
+			if (cell == 1 && ((p & 255) < 130 || ((p >> 8) & 255) < 80)) continue;
+			if (cell == 2 && p != rgba(255, 0, 0) && p != rgba(0, 0, 255)) continue;
+			const uint32_t q = pixels[size_t(top + row) * w + left + col];
+			++ink_count[cell];
+			const auto delta = [p, q](int shift) { return std::abs(int((p >> shift) & 255) - int((q >> shift) & 255)); };
+			matches[cell] += delta(0) <= 4 && delta(8) <= 4 && delta(16) <= 4;
+		}
+	}
+	bool similar = true;
+	for (int cell = 0; cell < 3; ++cell) {
+		if (ink_count[cell] < 100) return false; // Invalid reference, not a successful negative control.
+		similar &= matches[cell] >= ink_count[cell] * 9 / 10;
+	}
+	return similar == expected_match;
+}
+
+template <class DrawFrame>
+bool test_gradient_title(app_mgr& app, os_window* window, vgui_context* ui, const demo_state& state,
+	gradient_title& title, DrawFrame draw_frame)
+{
+	const auto frame = [&] {
+		return app.get_event() < 0 || window->pending_close ? -1 : draw_frame();
+	};
+	const auto click = [ui](vgui_widget* w) {
+		float x = 0, y = 0, width = 0, height = 0;
+		vgui_widget_get_rect(w, &x, &y, &width, &height);
+		x += width / 2;
+		y += height / 2;
+		vgui_input_mouse_move(ui, x, y);
+		vgui_input_mouse_down(ui, 1, x, y, 1);
+		vgui_input_mouse_up(ui, 1, x, y, 1);
+	};
+	const auto idle = [&](unsigned expected_redraws) {
+		int quiet = 0;
+		for (int i = 0; i < 120; ++i) {
+			const int submitted = frame();
+			if (submitted < 0 || title.redraws != expected_redraws) return false;
+			quiet = submitted == 0 ? quiet + 1 : 0;
+			if (quiet == 8) return true;
+		}
+		return false;
+	};
+	const auto check = [](bool valid, const char* step) {
+		if (!valid) std::fprintf(stderr, "Gradient title self-test failed: %s\n", step);
+		return valid;
+	};
+	const auto read_title = [&](std::vector<uint32_t>& pixels) {
+		const int w = static_cast<int>(title.fbo.width), h = static_cast<int>(title.fbo.height);
+		if (!download_texture(app.device, vgpu_fbo_color_texture(&title.fbo), w, h, pixels))
+			return false;
+		bool solid = false, metal = false, red = false, blue = false;
+		for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+			const auto color = pixels[size_t(y) * w + x];
+			if (color >> 24 != 255) return false;
+			const int cell = title.stacked ? (std::min)(2, y * 3 / h) :
+				(x * 5 < w * 2 ? 0 : x * 5 < w * 4 ? 1 : 2);
+			if (cell == 0) solid |= color == 0xFF90C8FFu;
+			if (cell == 1 && y > title.area(w, h, cell).y + 31 * title.scale)
+				metal |= (color & 255) > 130 && ((color >> 8) & 255) > 80;
+			if (cell == 2) {
+				red |= color == rgba(255, 0, 0);
+				blue |= color == rgba(0, 0, 255);
+			}
+		}
+		return solid && metal && red && blue;
+	};
+
+	window->viewport->ui_scale_override = 1.0f;
+	if (!check(frame() > 0 && title.redraws == 1 && title.image && title.direction == 1 &&
+		window->fbo.samples == SDL_GPU_SAMPLECOUNT_4 && title.fbo.samples == SDL_GPU_SAMPLECOUNT_1,
+		"initial offscreen 1x / window 4x submission")) return false;
+	const auto previous_width = title.fbo.width, height = title.fbo.height;
+	auto* const bridge = title.image;
+	auto* const first_color = vgpu_fbo_color_texture(&title.fbo);
+	std::vector<uint32_t> vertical, horizontal;
+	// Replace the just-submitted attachment before any explicit wait or readback.
+	if (!check(SDL_SetWindowSize(window->window, 920, 840) && SDL_SyncWindow(window->window) &&
+		frame() > 0 && title.redraws == 2 && title.fbo.width < previous_width && title.fbo.height == height &&
+		title.image == bridge && vgpu_fbo_color_texture(&title.fbo) != first_color &&
+		vgui_texture_get_width(bridge) == static_cast<int>(title.fbo.width), "resize rebinds the same bridge") ||
+		!check(read_title(vertical) && check_title_consumer(app, ui, title, vertical), "resized 4x consumer shows all three columns") ||
+		!check(idle(2), "static title and resized window settle")) return false;
+	const auto width = title.fbo.width;
+	auto* const resized_color = vgpu_fbo_color_texture(&title.fbo);
+
+	click(title.directions[0]);
+	if (!check(frame() > 0 && title.direction == 0 && title.redraws == 3 &&
+		vgpu_fbo_color_texture(&title.fbo) == resized_color, "click redraws in place before the window") ||
+		!check(read_title(horizontal) && check_title_consumer(app, ui, title, horizontal),
+			"4x consumer shows the new direction and both unchanged glyph paths") ||
+		!check(idle(3), "direction change settles")) return false;
+	size_t changed = 0;
+	for (size_t i = 0; i < vertical.size(); ++i) {
+		if (vertical[i] == horizontal[i]) continue;
+		const size_t x = i % width;
+		if (!check(x * 5 >= width * 2 && x * 5 <= width * 4, "only metallic title pixels change"))
+			return false;
+		++changed;
+	}
+	if (!check(changed > 100, "switching direction changes the metallic title pixels")) return false;
+	click(state.skip_ink);
+	if (!check(frame() > 0 && idle(3), "other cards repaint without redrawing the title")) return false;
+
+	window->viewport->ui_scale_override = 1.5f;
+	vgui_panel_set_scroll(vgui_root(ui), 0, 0);
+	window->request_render(1); // Simulate the host's real DPI-change event.
+	if (!check(frame() > 0 && title.redraws == 4 && title.scale == 1.5f && title.fbo.height > height &&
+		title.image == bridge && vgui_texture_get_height(bridge) == static_cast<int>(title.fbo.height),
+		"1.5x scale rebuilds and rebinds at physical height") ||
+		!check(read_title(horizontal) && check_title_consumer(app, ui, title, horizontal),
+			"scaled 4x consumer shows the live producer") ||
+		!check(idle(4), "scaled title and window settle")) return false;
+	vgui_custom_set_draw(title.preview, nullptr, nullptr);
+	vgui_widget_mark_dirty(title.preview);
+	const bool missing_sampler_detected = check_title_consumer(app, ui, title, horizontal, false);
+	vgui_custom_set_draw(title.preview, gradient_title::sample_texture, &title);
+	vgui_widget_mark_dirty(title.preview);
+	if (!check(missing_sampler_detected, "4x pixel check rejects a missing sampling draw")) return false;
+
+	for (const float zoom : {2.f, 4.f}) {
+		window->viewport->ui_scale_override = zoom;
+		vgui_widget_set_checked(title.directions[1], 1);
+		window->request_render(1);
+		if (!check(frame() > 0 && title.stacked && title.scale == zoom && title.direction == 1 && read_title(horizontal),
+			"920px high-DPI layout stacks sections without losing the three specimens")) return false;
+		vgui_set_focus(ui, nullptr);
+		const auto tab = [&] {
+			vgui_input_key(ui, VGUI_KEY_TAB, 1, 0);
+			vgui_input_key(ui, VGUI_KEY_TAB, 0, 0);
+		};
+		for (int n = 0; n < 24 && vgui_get_focus(ui) != title.directions[0]; ++n) tab();
+		for (int i = 0; i < 3; ++i) {
+			if (i) tab();
+			auto* selected = title.directions[i];
+			int ui_width = 0, ui_height = 0;
+			float x = 0, y = 0, w = 0, h = 0;
+			vgui_context_get_size(ui, &ui_width, &ui_height);
+			vgui_widget_get_rect(selected, &x, &y, &w, &h);
+			if (!check(vgui_get_focus(ui) == selected && x >= 0 && x + w <= ui_width &&
+				y >= 0 && y + h <= ui_height, "each direction radio is reachable and visible with Tab")) {
+				std::fprintf(stderr, "scale %.1f choice %d, focus %d, rect %.0f,%.0f %.0fx%.0f in %dx%d\n",
+					zoom, i, vgui_get_focus(ui) == selected, x, y, w, h, ui_width, ui_height);
+				return false;
+			}
+			vgui_input_key(ui, VGUI_KEY_ENTER, 1, 0);
+			vgui_input_key(ui, VGUI_KEY_ENTER, 0, 0);
+			if (!check(vgui_widget_get_checked(selected) && frame() > 0 && title.direction == i,
+				"keyboard activates the direction at high DPI")) return false;
+		}
+	}
+	const unsigned before_height_change = title.redraws;
+	if (!check(SDL_SetWindowSize(window->window, 920, 480) && SDL_SyncWindow(window->window) &&
+		frame() > 0 && vgui_get_focus(ui) == title.directions[2] &&
+		title.redraws == before_height_change, "height-only resize retains focus and the cached title")) return false;
+	float focus_y = 0, focus_h = 0;
+	int view_h = 0;
+	vgui_widget_get_rect(title.directions[2], nullptr, &focus_y, nullptr, &focus_h);
+	vgui_context_get_size(ui, nullptr, &view_h);
+	if (!check(focus_y >= 0 && focus_y + focus_h <= view_h,
+		"4x focused radio stays visible after a height-only shrink without another Tab")) return false;
+	std::puts("Gradient title self-test passed (1x producer/4x consumer pixels, resize, idle and 1.5x/2x/4x UI scale).");
+	return true;
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+	const bool self_test = argc == 2 && std::strcmp(argv[1], "--self-test-gradient") == 0;
 	app_mgr app;
 	app.set_msaa_samples(4);
 	const char* path = VGUI_SOURCE_DIR "/sample/res/fonts/DejaVuSans.ttf";
@@ -385,6 +847,14 @@ int main()
 			new_font_family(app.font_ctx, "RichtextDemo", 0) : nullptr, delete_font_family);
 	if (!font) {
 		std::fprintf(stderr, "Cannot load demo font: %s\n", path);
+		return 1;
+	}
+	const char* emoji_path = VGUI_SOURCE_DIR "/sample/res/fonts/ovg-color-glyph-fixture/OvgColorGlyphFixture.ttf";
+	std::unique_ptr<font_familys_t, decltype(&delete_font_family)> emoji(
+		load_font_from_path(app.font_ctx, emoji_path, "RichtextEmoji") ?
+			new_font_family(app.font_ctx, "RichtextEmoji", nullptr) : nullptr, delete_font_family);
+	if (!emoji) {
+		std::fprintf(stderr, "Cannot load demo color font: %s\n", emoji_path);
 		return 1;
 	}
 	if (!app.init_gpu(true)) {
@@ -407,22 +877,43 @@ int main()
 		return 1;
 	}
 	state.badge_texture = badge.get();
+	gradient_title title(cb.get(), app.vgdev, font.get(), emoji.get());
+	if (!title.canvas || !title.renderer) {
+		std::fprintf(stderr, "Cannot create the single-sample title renderer: %s\n", SDL_GetError());
+		return 1;
+	}
 	multiwindow_host host(&app, cb.get());
 	if (!host.attach(window, ui.get())) {
 		std::fprintf(stderr, "Cannot create the rich text demo canvas\n");
 		return 1;
 	}
-	build_ui(ui.get(), state);
+	build_ui(ui.get(), state, title);
 	host.set_on_demand_render(true);
 	Uint64 last = SDL_GetTicks();
-	while (app.get_event() >= 0 && !window->pending_close) {
+	const auto draw_frame = [&] {
 		const Uint64 now = SDL_GetTicks();
 		host.begin_frame(static_cast<float>(now - last) / 1000.0f);
 		last = now;
+		// The producer submits before window recording, never from inside a widget draw.
+		if (host.should_render_slot(host.slots().front()) && !title.refresh(ui.get(), app.vgctx)) {
+			std::fprintf(stderr, "Cannot render the title as a gradient: %s\n", SDL_GetError());
+			return -1;
+		}
 		host.draw_all();
-		host.end_frame();
+		return host.end_frame();
+	};
+	int result = 0;
+	if (self_test) {
+		result = test_gradient_title(app, window, ui.get(), state, title, draw_frame) ? 0 : 1;
+	}
+	else {
+		while (app.get_event() >= 0 && !window->pending_close) {
+			if (draw_frame() >= 0) continue;
+			result = 1;
+			break;
+		}
 	}
 	app.wait_gpu();
 	window->viewport->ui = nullptr; // The unique_ptr owns the UI, not the viewport.
-	return 0;
+	return result;
 }
