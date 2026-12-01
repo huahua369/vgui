@@ -33,16 +33,18 @@ constexpr char font_path[] = VGUI_TEXT_GRADIENT_BENCH_FONT;
 
 struct settings {
     int warmup = 15;
-    int samples = 120;
+    int samples = 0; // Set by parse() according to the selected mode.
     int labels = 0; // All three sizes.
     bool frames = false;
     bool cards = false;
+    bool atlas_updates = false;
 };
 
 void usage(FILE* file) {
-    std::fputs("vgui_text_gradient_bench [--cards] [--warmup 15] [--samples 120] [--labels 10|50|200] [--frames]\n"
+    std::fputs("vgui_text_gradient_bench [--cards [--atlas-updates]] [--warmup 15] [--samples N] [--labels 10|50|200] [--frames]\n"
         "Outputs JSON Lines summaries (and measured per-frame records with --frames)."
-        " Use a Release build for a performance baseline.\n", file);
+        " Use a Release build for a performance baseline.\n"
+        "Default samples: 120 frames, or 40 trial pairs with --atlas-updates.\n", file);
 }
 
 bool parse(int argc, char** argv, settings& out) {
@@ -50,6 +52,7 @@ bool parse(int argc, char** argv, settings& out) {
         const std::string_view flag = argv[i];
         if (flag == "--frames") { out.frames = true; continue; }
         if (flag == "--cards") { out.cards = true; continue; }
+        if (flag == "--atlas-updates") { out.atlas_updates = true; continue; }
         if (++i == argc) return false;
         const std::string_view value = argv[i];
         int number = 0;
@@ -61,7 +64,8 @@ bool parse(int argc, char** argv, settings& out) {
         else if (flag == "--labels" && (number == 10 || number == 50 || number == 200)) out.labels = number;
         else return false;
     }
-    return true;
+    if (!out.samples) out.samples = out.atlas_updates ? 40 : 120;
+    return !out.atlas_updates || out.cards;
 }
 
 struct device {

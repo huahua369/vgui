@@ -2,6 +2,7 @@
 // Offscreen Vulkan benchmark only. No OVG renderer state or persistent text textures.
 #include <SDL3/SDL_gpu.h>
 #include "ovg_text_gradient.h"
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -19,7 +20,11 @@ struct scene {
     std::vector<batch> batches;
     std::vector<page> pages;
 };
-struct stats { size_t draws{}, geometry_bytes{}, uniform_bytes{}, atlas_upload_bytes{}, atlas_live_bytes{}, staging_capacity_bytes{}; };
+enum class atlas_upload { full_page, dirty_bounds };
+struct stats {
+    size_t draws{}, geometry_bytes{}, uniform_bytes{}, atlas_upload_bytes{}, atlas_live_bytes{}, staging_capacity_bytes{};
+    size_t atlas_copies{}, atlas_shadow_bytes{};
+};
 
 namespace detail {
 #include "gradient_card_shaders/card_spv.inc"
@@ -34,10 +39,11 @@ struct renderer {
     renderer& operator=(const renderer&) = delete;
     ~renderer() { close(); }
 
-    bool open(SDL_GPUDevice* device, int width, int height) {
+    bool open(SDL_GPUDevice* device, int width, int height, atlas_upload mode = atlas_upload::full_page) {
         if (gpu || !device || width <= 0 || height <= 0)
             return SDL_SetError("Invalid card renderer open");
         gpu = device;
+        upload_mode = mode;
         view[0] = 2.f / width;
         view[1] = -2.f / height;
         auto* vs = shader(detail::card_vert, SDL_GPU_SHADERSTAGE_VERTEX, 0);
@@ -96,14 +102,19 @@ struct renderer {
             copy_buffer(pass, vertices.ptr, 0, vb);
             copy_buffer(pass, indices.ptr, vb, ib);
             for (const auto& u : uploads) {
+                if (!u.rect.w) continue;
                 const auto& p = cache[u.slot];
                 SDL_GPUTextureTransferInfo src{staging, u.offset};
                 SDL_GPUTextureRegion dst{};
                 dst.texture = p.texture;
-                dst.w = p.width;
-                dst.h = p.height;
+                dst.x = u.rect.x;
+                dst.y = u.rect.y;
+                dst.w = u.rect.w;
+                dst.h = u.rect.h;
                 dst.d = 1;
                 SDL_UploadToGPUTexture(pass, &src, &dst, false);
+                frame.atlas_upload_bytes += size_t(dst.w) * dst.h * 4;
+                ++frame.atlas_copies;
             }
             SDL_EndGPUCopyPass(pass);
         }
@@ -135,9 +146,17 @@ struct renderer {
         SDL_EndGPURenderPass(pass);
         if (!SDL_SubmitGPUCommandBuffer(cmd)) return false;
         for (const auto& u : uploads) {
-            cache[u.slot].revision = u.source->revision;
-            cache[u.slot].ready = true;
+            auto& r = cache[u.slot];
+            if (upload_mode == atlas_upload::dirty_bounds && u.rect.w) {
+                const size_t stride = size_t(r.width) * 4;
+                r.shadow.resize(stride * r.height);
+                auto* dst = r.shadow.data() + stride * u.rect.y + size_t(u.rect.x) * 4;
+                copy_rect(dst, stride, *u.source, u.rect);
+            }
+            r.revision = u.source->revision;
+            r.ready = true;
         }
+        for (const auto& r : cache) frame.atlas_shadow_bytes += r.shadow.capacity();
         out = frame;
         return true;
     }
@@ -152,8 +171,11 @@ private:
         uint32_t width{}, height{};
         uint64_t revision{};
         bool ready{}, listed{};
+        std::vector<uint8_t> shadow; // packed BGRA of the last successful submit, experiment only
     };
-    struct upload { const page* source; size_t slot; uint32_t offset; };
+    struct region { uint32_t x, y, w, h; };
+    struct upload { const page* source; size_t slot; uint32_t offset; region rect; };
+    atlas_upload upload_mode = atlas_upload::full_page;
     SDL_GPUDevice* gpu{};
     SDL_GPUGraphicsPipeline* pipeline{};
     SDL_GPUSampler* sampler{};
@@ -238,6 +260,35 @@ private:
         return nullptr;
     }
 
+    static region difference(const page& p, const resident& r) {
+        // Revision says *when* to scan, not *where*. Compare only actual BGRA pixels,
+        // including transparent writes; unrelated rows and source padding do not transfer.
+        const auto* src = static_cast<const uint8_t*>(p.pixels);
+        const size_t row = size_t(p.width) * 4;
+        uint32_t left = p.width, right = 0, top = p.height, bottom = 0;
+        for (uint32_t y = 0; y < p.height; ++y) {
+            const auto* a = src + size_t(y) * p.stride;
+            const auto* b = r.shadow.data() + size_t(y) * row;
+            if (std::memcmp(a, b, row) == 0) continue;
+            uint32_t lo = 0, hi = p.width;
+            while (std::memcmp(a + size_t(lo) * 4, b + size_t(lo) * 4, 4) == 0) ++lo;
+            while (std::memcmp(a + size_t(hi - 1) * 4, b + size_t(hi - 1) * 4, 4) == 0) --hi;
+            left = (std::min)(left, lo);
+            right = (std::max)(right, hi);
+            top = (std::min)(top, y);
+            bottom = y + 1;
+        }
+        return right ? region{left, top, right - left, bottom - top} : region{};
+    }
+
+    static void copy_rect(uint8_t* dst, size_t stride, const page& p, region rect) {
+        const auto* src = static_cast<const uint8_t*>(p.pixels) + size_t(rect.y) * p.stride + size_t(rect.x) * 4;
+        const size_t row = size_t(rect.w) * 4;
+        if (p.stride == row && stride == row) std::memcpy(dst, src, row * rect.h);
+        else for (uint32_t y = 0; y < rect.h; ++y)
+            std::memcpy(dst + y * stride, src + size_t(y) * p.stride, row);
+    }
+
     bool prepare_pages(const scene& s, uint32_t& bytes, stats& frame) {
         uploads.clear();
         for (auto& r : cache) r.listed = false;
@@ -250,10 +301,15 @@ private:
             if (!r) { cache.push_back({p.key}); r = &cache.back(); }
             if (r->listed) return SDL_SetError("Duplicate card atlas page");
             r->listed = true;
-            if (r->ready && r->width == p.width && r->height == p.height && r->revision == p.revision) continue;
-            const auto len = uint32_t(row * p.height);
-            if (!p.pixels || bytes > UINT32_MAX - len) return SDL_SetError("Missing or oversized card atlas upload");
-            if (r->width != p.width || r->height != p.height) {
+            const bool same_size = r->width == p.width && r->height == p.height;
+            if (r->ready && same_size && r->revision == p.revision) continue;
+            if (!p.pixels) return SDL_SetError("Missing card atlas pixels");
+            auto rect = region{0, 0, p.width, p.height};
+            if (upload_mode == atlas_upload::dirty_bounds && r->ready && same_size && p.revision > r->revision)
+                rect = difference(p, *r);
+            const auto len = uint32_t(size_t(rect.w) * rect.h * 4);
+            if (bytes > UINT32_MAX - len) return SDL_SetError("Card atlas staging overflow");
+            if (!same_size) {
                 auto* t = texture(p.width, p.height, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM);
                 if (!t) return false;
                 if (r->texture) SDL_ReleaseGPUTexture(gpu, r->texture);
@@ -261,9 +317,9 @@ private:
                 r->width = p.width;
                 r->height = p.height;
             }
+            if (upload_mode == atlas_upload::dirty_bounds && rect.w) r->shadow.reserve(size_t(row) * p.height);
             r->ready = false; // Only a successful queue submission publishes the revision.
-            uploads.push_back({&p, size_t(r - cache.data()), bytes});
-            frame.atlas_upload_bytes += len;
+            uploads.push_back({&p, size_t(r - cache.data()), bytes, rect});
             bytes += len;
         }
         for (const auto& r : cache) frame.atlas_live_bytes += size_t(r.width) * r.height * 4;
@@ -295,12 +351,7 @@ private:
         if (vb) std::memcpy(dst, s.vertices.data(), vb);
         if (ib) std::memcpy(dst + vb, s.indices.data(), ib);
         for (const auto& u : uploads) {
-            const auto& p = *u.source;
-            const auto* src = static_cast<const uint8_t*>(p.pixels);
-            const size_t row = size_t(p.width) * 4;
-            if (p.stride == row) std::memcpy(dst + u.offset, src, row * p.height);
-            else for (uint32_t y = 0; y < p.height; ++y)
-                std::memcpy(dst + u.offset + y * row, src + size_t(y) * p.stride, row);
+            if (u.rect.w) copy_rect(dst + u.offset, size_t(u.rect.w) * 4, *u.source, u.rect);
         }
         SDL_UnmapGPUTransferBuffer(gpu, staging);
         return true;

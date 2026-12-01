@@ -142,9 +142,25 @@ bool matches(const std::vector<uint32_t>& pixels, route path, const runs_t& runs
     return true;
 }
 
+struct workload {
+    runs_t normal, extra;
+    oracle base, novel;
+
+    bool prepare(const device& host, std::vector<unsigned char>& font, int count) {
+        trial ref(host);
+        if (!ref.open(font, target_w, target_h)) return false;
+        normal = layout(ref.family.get(), count, false);
+        extra = layout(ref.family.get(), count, true);
+        hb_codepoint_t accent{};
+        if (!hb_font_get_nominal_glyph(ref.family->familys[0]->font, 0xe9, &accent) || !accent) return false;
+        // 113 non-space glyphs per dictionary, 109 after replacing its last line (18 -> 14).
+        return !normal.empty() && !extra.empty() && base.init(ref, normal, 113*count/10) && novel.init(ref, extra, 109*count/10);
+    }
+};
+
 struct frame_data {
     double encode{},submit{},total{},drained{};
-    size_t draws{}, geometry{}, uniforms{}, atlas_live{}, upload{}, shape_misses{}, cached_misses{}, mesh_bytes{}, glyphs{}, cpu_atlas{}, staging{};
+    size_t draws{}, geometry{}, uniforms{}, atlas_live{}, upload{}, shape_misses{}, cached_misses{}, mesh_bytes{}, glyphs{}, cpu_atlas{}, staging{}, atlas_copies{}, atlas_shadow{};
 };
 using clock = std::chrono::steady_clock;
 double micros(clock::duration d) {return std::chrono::duration<double,std::micro>(d).count();}
@@ -154,7 +170,9 @@ struct pipeline {
     card_gpu::renderer gpu;
     card_gpu::scene scene;
     pipeline(trial& t,route p):t(t),path(p),encoder(t.family.get()){}
-    bool init() {return path==route::mesh || gpu.open(t.host.gpu,target_w,target_h);}
+    bool init(card_gpu::atlas_upload mode = card_gpu::atlas_upload::full_page) {
+        return path==route::mesh || gpu.open(t.host.gpu,target_w,target_h,mode);
+    }
     bool render(const runs_t& runs,const brush_t& paint,frame_data& f) {
         const auto start=clock::now();
         if (path==route::mesh) {
@@ -174,6 +192,7 @@ struct pipeline {
             f.draws=g.draws; f.geometry=g.geometry_bytes; f.uniforms=g.uniform_bytes;
             f.atlas_live=g.atlas_live_bytes; f.upload=g.atlas_upload_bytes; f.shape_misses=e.shape_misses;
             f.staging=g.staging_capacity_bytes;
+            f.atlas_copies=g.atlas_copies; f.atlas_shadow=g.atlas_shadow_bytes;
             f.cached_misses=e.cached_misses; f.mesh_bytes=e.cached_vertex_bytes+e.cached_index_bytes;
             f.glyphs=path==route::mask ? e.mask_glyphs : e.cached_hits+e.cached_misses;
         }
@@ -230,6 +249,163 @@ void summary(const char* phase,const std::vector<frame_data>& samples) {
     std::printf(",\"draws\":%zu,\"glyphs\":%zu,\"shape_misses\":%zu,\"mesh_misses\":%zu,\"geometry_B\":%zu,\"uniform_B\":%zu,\"gpu_atlas_B\":%zu,\"atlas_upload_B\":%zu,\"cpu_mesh_B\":%zu,\"cpu_font_atlas_B\":%zu,\"prototype_staging_B\":",f.draws,f.glyphs,f.shape_misses,f.cached_misses,f.geometry,f.uniforms,f.atlas_live,f.upload,f.mesh_bytes,f.cpu_atlas);
     if (f.staging) std::printf("%zu}",f.staging); else std::fputs("null}",stdout);
 }
+
+constexpr const char* upload_names[] = {"full_page", "dirty_bounds"};
+enum atlas_phase { cold_page, new_text, repeated_text, restored_text, atlas_phase_count };
+constexpr const char* phase_names[] = {"first", "new_text", "repeat", "restore"};
+using atlas_trial = std::array<frame_data, atlas_phase_count>;
+
+bool check_successive_updates(const device& host, std::vector<unsigned char>& font) {
+    // Tiny real GPU probe: test a second write against the updated shadow, including
+    // erasure, skipped revisions and source padding. Sample every texel exactly once.
+    constexpr uint32_t w = 8, h = 7, stride = 10, extent = 16;
+    trial t(host);
+    if (!t.open(font, extent, extent)) return false;
+    card_gpu::renderer gpu;
+    if (!gpu.open(host.gpu, extent, extent, card_gpu::atlas_upload::dirty_bounds)) return false;
+    vg_image_t key{};
+    std::array<uint32_t, stride*h> pixels{};
+    pixels[0] = 0xff000000u;
+    pixels[7 + (h-1)*stride] = 0xe0000000u;
+    card_gpu::scene s;
+    s.vertices = {{0,0,0,0}, {w,0,1,0}, {w,h,1,1}, {0,h,0,1}};
+    s.indices = {0,1,2,2,3,0};
+    s.batches = {{0,6,0,float(w),&key}};
+    s.pages = {{&key,pixels.data(),w,h,stride*4,0}};
+    std::vector<uint32_t> read;
+    const auto frame = [&](uint64_t revision, size_t upload) {
+        s.pages[0].revision = revision;
+        card_gpu::stats f;
+        if (!gpu.submit(vgpu_fbo_color_texture(&t.target), s, gold, f) || !SDL_WaitForGPUIdle(host.gpu)) return false;
+        if (f.atlas_upload_bytes != upload || f.atlas_copies != size_t(upload != 0))
+            return SDL_SetError("Atlas revision %llu copied %zu B, expected %zu B",
+                static_cast<unsigned long long>(revision), f.atlas_upload_bytes, upload);
+        if (!readback(t, read)) return false;
+        for (uint32_t y = 0; y < extent; ++y) for (uint32_t x = 0; x < extent; ++x) {
+            const auto want = x < w && y < h ? pixels[y*stride+x] >> 24 : 0;
+            if (read[y*extent+x] >> 24 != want)
+                return SDL_SetError("Atlas revision %llu has wrong alpha at (%u,%u)",
+                    static_cast<unsigned long long>(revision), x, y);
+        }
+        return true;
+    };
+    if (!frame(1, w*h*4)) return false;
+    pixels[2+3*stride] = 0x21000000u;
+    pixels[5+4*stride] = 0xb1000000u;
+    if (!frame(4, 4*2*4)) return false; // bounding rectangle for both writes
+    pixels[2+3*stride] = 0;
+    if (!frame(5, 4)) return false; // only the first edit is reverted
+    pixels[w+3*stride] = 0xffffffffu; // stride padding is not part of the texture
+    return frame(6, 0) && frame(6, 0);
+}
+
+bool run_atlas_trial(const device& host, std::vector<unsigned char>& font, const workload& work,
+                     int warmup, card_gpu::atlas_upload mode, atlas_trial& data,
+                     std::vector<uint32_t>* changed_pixels = nullptr) {
+    trial t(host);
+    if (!t.open(font, target_w, target_h)) return false;
+    pipeline pipe(t, route::mask);
+    if (!pipe.init(mode)) return false;
+
+    const bool delta = mode == card_gpu::atlas_upload::dirty_bounds;
+    std::vector<uint32_t> before, after;
+    const auto frame = [&](const runs_t& runs, const oracle& expected, frame_data& f, size_t misses) {
+        return pipe.render(runs, gold, f) && f.shape_misses == misses &&
+            f.glyphs == expected.ink_glyphs && f.draws == runs.size() && f.geometry && f.uniforms &&
+            f.atlas_live == f.cpu_atlas && f.atlas_live && (delta ? f.atlas_shadow >= f.atlas_live : !f.atlas_shadow);
+    };
+    const auto& [normal, extra, base, novel] = work;
+    const auto transfer_error = [&](const char* phase, const frame_data& f) {
+        return SDL_SetError("%s %s: copied %zu B in %zu calls for a %zu B atlas",
+            upload_names[int(mode)], phase, f.upload, f.atlas_copies, f.atlas_live);
+    };
+    if (!frame(normal, base, data[cold_page], bank.size())) return false;
+    if (data[cold_page].upload != data[cold_page].atlas_live || data[cold_page].atlas_copies != 1)
+        return transfer_error(phase_names[cold_page], data[cold_page]);
+    for (int i = 0; i < warmup; ++i) {
+        frame_data f;
+        if (!frame(normal, base, f, 0)) return false;
+        if (f.upload || f.atlas_copies) return transfer_error("warmup", f);
+    }
+    if (changed_pixels && (!readback(t, before) || !matches(before, route::mask, normal, base, gold))) return false;
+    auto& change = data[new_text];
+    if (!frame(extra, novel, change, 1)) return false;
+    if (change.atlas_copies != 1 ||
+        change.atlas_live != data[cold_page].atlas_live || !change.upload ||
+        (delta ? change.upload >= change.atlas_live : change.upload != change.atlas_live))
+        return transfer_error(phase_names[new_text], change);
+    if (changed_pixels && (!readback(t, *changed_pixels) ||
+        !matches(*changed_pixels, route::mask, extra, novel, gold))) return false;
+    if (!frame(extra, novel, data[repeated_text], 0)) return false;
+    if (data[repeated_text].upload || data[repeated_text].atlas_copies)
+        return transfer_error(phase_names[repeated_text], data[repeated_text]);
+    if (changed_pixels) {
+        if (!readback(t, after)) return false;
+        if (after != *changed_pixels) return SDL_SetError("Redrawing new text changed the pixels");
+    }
+    if (!frame(normal, base, data[restored_text], 0)) return false;
+    if (data[restored_text].upload || data[restored_text].atlas_copies)
+        return transfer_error(phase_names[restored_text], data[restored_text]);
+    if (changed_pixels) {
+        if (!readback(t, after)) return false;
+        if (before != after) return SDL_SetError("The atlas update damaged previously drawn glyphs");
+    }
+    return true;
+}
+
+bool compare_atlas_uploads(const device& host, std::vector<unsigned char>& font, const settings& opts,
+                           int count, const workload& work) {
+    using mode = card_gpu::atlas_upload;
+    constexpr std::array modes{mode::full_page, mode::dirty_bounds};
+    std::array<atlas_trial, 2> verified{};
+    {
+        std::vector<uint32_t> a, b;
+        // Use a dedicated readback pair so downloads don't interrupt timed trials.
+        if (!run_atlas_trial(host, font, work, opts.warmup, modes[0], verified[0], &a) ||
+            !run_atlas_trial(host, font, work, opts.warmup, modes[1], verified[1], &b)) return false;
+        if (a != b) return SDL_SetError("Full and partial atlas uploads differed in final RGBA pixels");
+    }
+    std::array<std::array<std::vector<frame_data>, atlas_phase_count>, 2> timings;
+    std::vector<double> host_delta, drained_delta;
+    for (int i = 0; i < opts.samples; ++i) {
+        std::array<atlas_trial, 2> pair{};
+        for (int j = 0; j < 2; ++j) {
+            const auto k = (i + j) % 2;
+            if (!run_atlas_trial(host, font, work, opts.warmup, modes[k], pair[k])) return false;
+            for (size_t p = 0; p < pair[k].size(); ++p) {
+                const auto& f = pair[k][p];
+                if (f.upload != verified[k][p].upload || f.atlas_copies != verified[k][p].atlas_copies)
+                    return SDL_SetError("Atlas transfer changed between equivalent trials");
+                timings[k][p].push_back(f);
+            }
+        }
+        const auto& a = pair[0][new_text];
+        const auto& b = pair[1][new_text];
+        host_delta.push_back(b.total - a.total);
+        drained_delta.push_back(b.drained - a.drained);
+        if (opts.frames) {
+            std::printf("{\"kind\":\"atlas_pair\",\"labels\":%d,\"pair\":%d,\"first_mode\":\"%s\","
+                "\"full_host_us\":%.3f,\"dirty_host_us\":%.3f,\"full_drained_us\":%.3f,\"dirty_drained_us\":%.3f}\n",
+                count, i, upload_names[i%2], a.total, b.total, a.drained, b.drained);
+        }
+    }
+    for (size_t k = 0; k < timings.size(); ++k) {
+        const auto& change = verified[k][new_text];
+        std::printf("{\"kind\":\"atlas_case\",\"labels\":%d,\"mode\":\"%s\",\"new_text_copy_calls\":%zu,\"shadow_B\":%zu",
+            count, upload_names[k], change.atlas_copies, change.atlas_shadow);
+        for (size_t p = 0; p < timings[k].size(); ++p) {
+            std::putchar(',');
+            summary(phase_names[p], timings[k][p]);
+        }
+        std::puts("}");
+    }
+    std::printf("{\"kind\":\"atlas_paired_delta\",\"labels\":%d,\"direction\":\"dirty_minus_full\",", count);
+    print_distribution("host_us", host_delta);
+    std::putchar(',');
+    print_distribution("queue_drained_us", drained_delta);
+    std::puts("}");
+    return true;
+}
 } // namespace cards
 
 bool run_gradient_cards(const device& host,std::vector<unsigned char>& font,const settings& opts) {
@@ -240,16 +416,26 @@ bool run_gradient_cards(const device& host,std::vector<unsigned char>& font,cons
     std::fputs(",\"font\":\"bundled DejaVuSans.ttf\",\"workset\":\"10 repeated ordinary text excerpts; 13-52 px\","
         "\"target\":\"RGBA8_UNORM 1x\",\"mask\":\"nearest BGRA8 atlas alpha (not R8)\",\"sdl_version\":",stdout);
     std::printf("%d,\"harfbuzz_version\":",SDL_GetVersion()); json_string(hb_version_string());
-    std::printf(",\"width\":%d,\"height\":%d,\"warmup\":%d,\"samples\":%d,\"rounds\":%d,\"gpu_time_us\":null}\n",target_w,target_h,opts.warmup,opts.samples,rounds);
+    std::printf(",\"width\":%d,\"height\":%d,\"warmup\":%d,\"samples\":%d,\"rounds\":%d,\"gpu_time_us\":null",
+        target_w,target_h,opts.warmup,opts.samples,opts.atlas_updates ? opts.samples : rounds);
+    if (opts.atlas_updates) std::fputs(",\"experiment\":\"atlas_updates\",\"samples_unit\":\"pairs\"", stdout);
+    std::puts("}");
+    if (opts.atlas_updates && !check_successive_updates(host,font)) {
+        std::fprintf(stderr,"Successive atlas revisions failed: %s\n",SDL_GetError());
+        return false;
+    }
     for (int count : {10,50,200}) {
         if (opts.labels && opts.labels!=count) continue;
-        runs_t normal,extra; oracle base,novel;
-        { trial ref(host); if(!ref.open(font,target_w,target_h)) return false;
-          normal=layout(ref.family.get(),count,false); extra=layout(ref.family.get(),count,true);
-          hb_codepoint_t accent{};
-          if (!hb_font_get_nominal_glyph(ref.family->familys[0]->font,0xe9,&accent) || !accent) return false;
-          // 113 non-space glyphs per dictionary, 109 after replacing its last line (18 -> 14).
-          if (normal.empty() || extra.empty() || !base.init(ref,normal,113*count/10) || !novel.init(ref,extra,109*count/10)) return false; }
+        workload work;
+        if (!work.prepare(host,font,count)) return false;
+        if (opts.atlas_updates) {
+            if (!compare_atlas_uploads(host,font,opts,count,work)) {
+                std::fprintf(stderr,"Atlas update comparison failed for %d labels: %s\n",count,SDL_GetError());
+                return false;
+            }
+            continue;
+        }
+        const auto& [normal,extra,base,novel] = work;
         std::array<std::array<results,3>,2> collected;
         for(int round=0;round<rounds;++round) for(int m=0;m<2;++m) for(int k=0;k<3;++k) {
             const int motion=(round+m)%2; auto r=routes[(round+k)%3];
