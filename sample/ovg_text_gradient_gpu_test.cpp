@@ -1,4 +1,4 @@
-// O3.1: The same windowless Vulkan acceptance suite exercises both SDL3 renderers.
+// The same windowless O3 Vulkan acceptance suite exercises both SDL3 renderers.
 #include <glm/glm.hpp>
 #include "ovg.h"
 #include "ovg_colr.h"
@@ -896,6 +896,186 @@ void check_cff_fallback(probe& p, const fixture& cff)
     }
 }
 
+void check_atlas_gradient(probe& p)
+{
+    const fixture font(o1_file,OVG_TEXT_GRADIENT_FONT_DIR "/DejaVuSans.ttf");
+    constexpr auto label = "private grayscale atlas gradient";
+    if (!check(font.valid(),label,"load a fresh font cache")) return;
+    constexpr int size = 43;
+    constexpr glm::vec2 origin{55,42}, extent{160,90};
+    // Keep all queried physical centers away from exact nearest-texel ties.
+    const glm::mat3x2 m{{1.75f,.25f},{.125f,1.5f},{13.265625f,5.578125f}};
+    constexpr std::array<ovg_text_gradient_stop,2> stops{{{0,0xff0000ff},{1,0x00ff0000}}};
+    const ovg_text_gradient atlas{{.15f,.2f},{.65f,.75f},stops,true};
+    const auto text = [&](scene& s, const ovg_text_gradient* brush, uint32_t color,
+                          const ovg_text_gradient_test_options* options) {
+        text_st_t t{};
+        // Leave a gap so applying opacity per glyph can be checked against
+        // the white coverage of one glyph at each pixel, not a composite mask.
+        t.text = "A  A"; t.text_len = -1; t.pos = origin;
+        text_style_t st{};
+        st.family = font.family; st.fontsize = size; st.color = color;
+        text_box_rt box{};
+        box.rc.z = extent.x; box.rc.w = extent.y; box.baseline = size;
+        s.draw_text(t,st,box,brush,options);
+    };
+    ovg_text_gradient_stats stats{};
+    const ovg_text_gradient_test_options options{.stats=&stats};
+    const auto mask = [&](frame& out, int clip = 0, bool poison_rgb = false) {
+        if (!p.render(label,out,[&](scene& s) {
+#ifndef TEST_VGUI_SDL3
+            if (clip == 2) {
+                s.cb->reset_clip(s.vg,0);
+                s.cb->new_path(s.vg);
+                s.cb->rectangle(s.vg,125,60,25,155);
+                s.cb->clip(s.vg);
+            }
+#endif
+            if (clip) s.clip(134,65,32,150);
+            s.matrix(m);
+            s.opacity(.75f);
+            text(s,&atlas,0xc0ffffffu,&options);
+            if (poison_rgb) {
+                // Fresh cache: alter RGB before its first descriptor is consumed
+                // so alpha-only and the otherwise identical red channel differ.
+                for (auto* page : font.cache->image_cache._data)
+                    for (int y = 0; y < page->height; ++y)
+                        for (int x = 0; x < page->width; ++x)
+                            page->data[y*(page->stride/4)+x] &= 0xff000000u;
+            }
+        })) return false;
+        return check(stats.atlas_glyphs == 2 && stats.gradient_glyphs == 0 && !stats.fallback_glyphs,label,
+            "both glyphs use atlas quads, not an O3 mesh or the ordinary solid body");
+    };
+    frame cold, hot, coverage;
+    if (!mask(cold,0,true) || !mask(hot) ||
+        !p.render(label,coverage,[&](scene& s) { text(s,nullptr,0xffffffffu,nullptr); })) return;
+    patch_equal(hot,cold,"atlas-only warm and cold pixels agree",85,70,207,125);
+
+    const auto d = extent*(atlas.end-atlas.start);
+    const glm::mat3 inv = glm::inverse(glm::mat3(m));
+    unsigned edges = 0, interior = 0, second_ink = 0;
+    for (int y = 70; y < 195; ++y) for (int x = 85; x < 292; ++x) {
+        const auto xy = glm::vec2(inv*glm::vec3(x+.5f,y+.5f,1));
+        // Legacy raster text uses the geometry projection. Read its identity
+        // draw as the glyph mask, then nearest-sample it in the inverse affine.
+        const auto texel = glm::ivec2(glm::floor(xy));
+        const double a = channel(coverage.at(texel.x,texel.y),24)/255.;
+        const auto q = xy - origin - extent*atlas.start;
+        const double t = std::clamp(double(glm::dot(q,d))/glm::dot(d,d),0.,1.);
+        const int pm = static_cast<int>(std::lround(a*(1-t)*192*.75));
+        if (a > .12 && a < .88 && pm > 5) ++edges;
+        if (a == 1 && pm > 5) ++interior;
+        if (xy.x > origin.x + 43 && pm > 5) ++second_ink;
+        if (!pixel(cold,label,x,y,rgba(pm,0,0,pm),2)) return;
+    }
+    check(edges >= 6 && interior >= 12,label,"contains interior and partially covered pixels, not just binary geometry");
+    check(second_ink >= 12,label,"second glyph tests the same paragraph gradient at its own position");
+    for (int clip = 1; clip <=
+#ifdef TEST_VGUI_SDL3
+        1
+#else
+        2
+#endif
+        ; ++clip) {
+        frame clipped;
+        if (!mask(clipped,clip)) return;
+        unsigned kept = 0, dropped = 0;
+        for (int y = 70; y < 195; ++y) for (int x = 85; x < 292; ++x) {
+            const bool visible = x >= 134 && x < (clip == 2 ? 150 : 166);
+            const auto expected = visible ? cold.at(x,y) : 0u;
+            if (cold.at(x,y)) ++(visible ? kept : dropped);
+            if (!pixel(clipped,label,x,y,expected)) return;
+        }
+        check(kept && dropped,label,"scissor keeps some atlas ink and rejects other ink");
+    }
+}
+
+void check_atlas_fallbacks(probe& p, const fixture& font)
+{
+    constexpr auto label = "atlas fit, LCD and color qualification";
+    const fixture lcd(OVG_TEXT_GRADIENT_FONT_DIR "/DejaVuSans.ttf");
+    if (!check(lcd.valid(),label,"load LCD fixture")) return;
+    auto atlas = horizontal;
+    atlas.prefer_atlas_alpha = true;
+    ovg_text_gradient_stats stats{};
+    const ovg_text_gradient_test_options options{.stats=&stats};
+    const auto render = [&](frame& f, const fixture& face, const char* str, int ppem, int lcd_cutoff,
+                            const ovg_text_gradient& brush) {
+        return p.render(label,f,[&](scene& s) {
+            text_st_t t{};
+            t.text = str; t.text_len = -1; t.pos = {51,53};
+            text_style_t st{};
+            st.family = face.family; st.fontsize = float(ppem); st.color = solid; st.min_subpixel = lcd_cutoff;
+            text_box_rt box{};
+            box.baseline = ppem;
+            s.draw_text(t,st,box,&brush,&options);
+        });
+    };
+    frame selected, old;
+    if (render(selected,font,"A",129,0,atlas)) {
+        check(!stats.atlas_glyphs && stats.gradient_glyphs == 1,label,"large ppem still draws a mesh");
+        if (render(old,font,"A",129,0,horizontal))
+            patch_equal(selected,old,"large ppem remains on its O3 mesh",40,48,150,138);
+    }
+    if (render(selected,lcd,"A",24,0,atlas)) {
+        check(stats.atlas_glyphs == 1,label,"prewarm the same face, glyph and ppem in the grayscale cache");
+    }
+    if (render(selected,lcd,"A",24,32,atlas)) {
+        check(!lcd.cache->_sub_glyph_cache.empty() && !stats.atlas_glyphs && stats.gradient_glyphs == 1,
+            label,"actual LCD cache entry does not qualify");
+        if (render(old,lcd,"A",24,32,horizontal))
+            patch_equal(selected,old,"LCD request retains the old O3 path",40,48,40,40);
+    }
+    const auto mixed = std::string("A")+v0;
+    if (render(selected,font,mixed.c_str(),64,0,atlas)) {
+        check(stats.atlas_glyphs == 1 && !stats.gradient_glyphs,label,"same face: A selects the atlas, COLRv0 stays colored");
+        if (render(old,font,mixed.c_str(),64,0,horizontal)) {
+            // The O1 fixture's colored glyph is well past the preceding A.
+            pixel(old,label,121,87,0xffff0000u);
+            patch_equal(selected,old,"color island remains byte-identical beside a masked A",112,62,38,57);
+        }
+    }
+}
+
+void check_atlas_upload_abort(probe& p)
+{
+    const fixture font;
+    constexpr auto label = "missing required atlas cancels the private frame";
+    if (!check(font.valid(),label,"load a cold atlas")) return;
+    auto brush = horizontal;
+    brush.prefer_atlas_alpha = true;
+    frame before, after;
+    const auto draw = [&](scene& s) {
+        s.text(font,"A",64,100,120,solid,&brush);
+        s.text(font,v1,400,205,24); // cold O1 tile must not be poisoned by the cancelled mask
+    };
+    if (!p.render(label,before,[](scene&) {},true,false,670,460)) return;
+    struct request { probe& p; const fixture& font; const decltype(draw)& draw_mask; bool poisoned{}; } req{p,font,draw};
+    const bool submitted = render_gradient(p.canvas,&p.fbo,true,[](void* user, rvg_t* vg) {
+        auto& r = *static_cast<request*>(user);
+        scene s{r.p.cb,vg};
+        r.draw_mask(s);
+        if (!r.font.cache->image_cache._data.empty()) {
+            auto* page = r.font.cache->image_cache._data.front();
+            vg_image_desc_t broken{};
+            broken.width = page->width; broken.height = page->height;
+            broken.stride = page->stride; broken.format = VG_FORMAT_BGRA8;
+            broken.idx = ovg_scoped_atlas_tag; // Missing CPU pixels: stage cannot produce a required binding.
+            s.cb->image_update(vg,page,&broken);
+            r.poisoned = true;
+        }
+    },&req,false);
+    if (!check(req.poisoned && !submitted && std::string(SDL_GetError()).find("coverage atlas page") != std::string::npos,
+            label,"upload refusal rejects the frame instead of sampling white or clearing the target")) return;
+    if (check(p.read(after,before.width,before.height),label,"read target after cancellation"))
+        check(after.pixels == before.pixels,label,"cancelled frame does not touch target pixels");
+    if (p.render(label,after,draw,true,false,670,460)) {
+        check(after.at(132,168) != 0,label,"next frame registers and draws the page normally");
+        pixel(after,label,405,296,rgba(0,255,0),2);
+    }
+}
+
 } // namespace
 
 int main()
@@ -920,6 +1100,9 @@ int main()
     check_targets(p,primary);
     check_atlas_revision(p);
     check_state(p,primary);
+    check_atlas_gradient(p);
+    check_atlas_fallbacks(p,primary);
+    check_atlas_upload_abort(p);
     if (!failures) std::printf("PASS %s Vulkan text gradient pixel acceptance\n",backend);
     return failures ? 1 : 0;
 }

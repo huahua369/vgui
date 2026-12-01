@@ -935,7 +935,7 @@ bool upload_image_desc(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, SDL_GPUCopyPa
 
 void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 	const std::vector<ovg_draw_data_t*>& items, bool scoped, bool fail_upload, rvg_t* atlas_canvas,
-	ovg_text_gradient_frame_metrics* metrics)
+	ovg_text_gradient_frame_metrics* metrics, bool atlas_only)
 {
 	SDL_GPUCopyPass* copy = nullptr;
 
@@ -947,7 +947,9 @@ void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 			vg_image_desc_t* desc = data->image_desc[i];
 			if (!desc || !desc->img)
 				continue;
-			if (atlas_canvas && desc->idx == ovg_scoped_atlas_tag) {
+			const bool private_atlas = atlas_canvas && desc->idx == ovg_scoped_atlas_tag;
+			if (atlas_only != private_atlas) continue;
+			if (private_atlas) {
 				const auto format = static_cast<vg_format_t>(desc->format);
 				auto* page = ctx->scoped_atlases.prepare(atlas_canvas, *desc, to_sdl_format(format),
 					format_bpp(format), [ctx](int w, int h, SDL_GPUTextureFormat fmt) {
@@ -1872,6 +1874,12 @@ void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* cmd,
 			if (state->pattern->type == vg_pattern_type_t::VG_PATTERN_TYPE_LINEAR &&
 				gradient.type == ovg_colr_linear) {
 				pattern_type = ovg_colr_linear;  // Affine t is already in the mesh UV.x.
+			}
+			else if (const auto* page = ovg_text_atlas_page(*cmd)) {
+				const auto* atlas = ctx->scoped_atlases.find(page);
+				if (!atlas || atlas->upload_pending) return; // Checked before submitting the render pass.
+				binding = {atlas->texture->texture, atlas->texture->sampler};
+				pattern_type = ovg_text_atlas_linear;
 			}
 			else {
 				glm::mat3 pattern_matrix = glm::mat3(1.0f);
@@ -2907,7 +2915,17 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 		return false;
 	}
 
-	process_image_descs(ctx, ctx->current_cmd, items, scoped, fail_upload, atlas_canvas, metrics);
+	if (atlas_canvas) {
+		// Validate required copies before mutating the legacy image or O1 tile caches.
+		process_image_descs(ctx, ctx->current_cmd, items, scoped, fail_upload, atlas_canvas, metrics, true);
+		if (!ctx->scoped_atlases.text_masks_ready(*data)) {
+			SDL_CancelGPUCommandBuffer(ctx->current_cmd);
+			ctx->current_cmd = nullptr;
+			staging_release_frame(ctx);
+			return false;
+		}
+	}
+	process_image_descs(ctx, ctx->current_cmd, items, scoped, fail_upload, atlas_canvas, metrics, false);
 	upload_buffers(ctx, ctx->current_cmd, items, metrics);
 
 	// 特效必须在主 pass 之前算完：每条带 vg_effect_t 的 fill/stroke 先渲染
