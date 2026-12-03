@@ -510,15 +510,14 @@ bool app_mgr::init_gpu(bool is_vulkan)
 		vk11Features.variablePointers = VK_FALSE;
 		vk11Features.protectedMemory = VK_FALSE;
 		vk11Features.samplerYcbcrConversion = VK_TRUE;
-		const char* devext[] = { VK_KHR_MAINTENANCE_4_EXTENSION_NAME,
-			VK_KHR_MAINTENANCE_5_EXTENSION_NAME,VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME };
+		const char* devext[] = { VK_KHR_MAINTENANCE_4_EXTENSION_NAME, VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME };
 		const char* insext[] = { VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME };
 		// 2. 填充 SDL_GPUVulkanOptions
 		SDL_GPUVulkanOptions vkOpts = {
 			.vulkan_api_version = VK_API_VERSION_1_2,  // 必须 >= 1.2 才能启用 scalarBlockLayout
 			.feature_list = &vk11Features,             // pNext 链头
 			.vulkan_10_physical_device_features = NULL, // 不需要额外 1.0 特性
-			.device_extension_count = 3,
+			.device_extension_count = 2,
 			.device_extension_names = devext,
 			.instance_extension_count = 1,
 			.instance_extension_names = insext,
