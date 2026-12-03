@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <unordered_map>
 #include <utility>
@@ -72,6 +73,9 @@ struct vgpu_texture_t {
 	// External textures are borrowed from the application; the renderer must
 	// never release them.
 	bool owns_texture = true;
+	// Legacy sampled images are not ready until an upload in this or an
+	// earlier acknowledged submission. Native bindings have their own owner.
+	bool image_ready = false;
 };
 
 namespace {
@@ -245,6 +249,7 @@ struct geom_pipeline_t {
 // requested by offscreen FBOs with an explicit color-format override.
 struct vg_pipeline_set {
 	SDL_GPUGraphicsPipeline* pipelines[4] = {};
+	bool legacy_initialized = false;
 };
 
 struct gpu_buffer_t {
@@ -391,6 +396,7 @@ struct vgpu_ctx_t {
 	//   mask 写入 R8 → compute 两趟模糊到 R16F → 在主 pass 里合成。
 	// 硬件不支持时 fx_supported 保持 false，所有特效静默跳过（不崩、不报错）。
 	// ------------------------------------------------------------------
+	bool fx_capable = false;
 	bool fx_supported = false;
 	SDL_GPUTextureFormat fx_mask_format = SDL_GPU_TEXTUREFORMAT_R8_UNORM;
 	SDL_GPUTextureFormat fx_blur_format = SDL_GPU_TEXTUREFORMAT_R16_FLOAT;
@@ -599,7 +605,9 @@ vgpu_texture_t* create_texture(vgpu_device_t* device, int width, int height,
 	SDL_GPUTextureFormat format, SDL_GPUTextureUsageFlags usage,
 	SDL_GPUSampleCount samples = SDL_GPU_SAMPLECOUNT_1)
 {
-	if (!device || !device->gpu_device || width <= 0 || height <= 0 ||
+	if (!vgpu_device_accepts_work(device))
+		return nullptr;
+	if (width <= 0 || height <= 0 ||
 		format == SDL_GPU_TEXTUREFORMAT_INVALID)
 		return nullptr;
 
@@ -622,7 +630,11 @@ vgpu_texture_t* create_texture(vgpu_device_t* device, int width, int height,
 	info.usage = usage;
 	texture->texture = SDL_CreateGPUTexture(device->gpu_device, &info);
 	if (!texture->texture) {
-		SDL_LogError(SDL_LOG_CATEGORY_GPU, "vgui: failed to create texture: %s", SDL_GetError());
+		// SDL Vulkan may have failed its implicit layout-transition submit.
+		if (device->managed)
+			stop_gpu(device, gpu_stop::ambiguous, "GPU texture creation could not be confirmed");
+		else
+			SDL_LogError(SDL_LOG_CATEGORY_GPU, "vgui: failed to create texture: %s", SDL_GetError());
 		delete texture;
 		return nullptr;
 	}
@@ -660,13 +672,7 @@ vgpu_texture_t* create_empty_texture(vgpu_device_t* device)
 	auto* texture = create_texture(device, 1, 1,
 		SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
 		SDL_GPU_TEXTUREUSAGE_SAMPLER);
-	if (!texture) {
-		// SDL's Vulkan CreateTexture can fail on its internal transition
-		// submit. The public null result does not identify that case.
-		if (device->managed)
-			stop_gpu(device, gpu_stop::ambiguous, "GPU bootstrap texture creation failed");
-		return nullptr;
-	}
+	if (!texture) return nullptr;
 
 	const auto abandon_upload = [device, texture](SDL_GPUTransferBuffer* transfer) -> vgpu_texture_t* {
 		// The SDL texture was already created, which may have submitted its
@@ -812,12 +818,9 @@ SDL_GPUGraphicsPipeline* create_pipeline(
 	return pipeline;
 }
 
-// Builds the four vg pipelines for one (color format, sample count)
-// combination.  Used for the context's own format at context creation and,
-// lazily, for offscreen FBOs with an explicit color-format override (HDR /
-// sRGB targets).  Returns false when any pipeline failed to create.
-bool create_vg_pipeline_set(vgpu_ctx_t* ctx, SDL_GPUTextureFormat format,
-	SDL_GPUSampleCount samples, vg_pipeline_set* out)
+// Build one operator for the target's (color format, sample count).
+SDL_GPUGraphicsPipeline* create_vg_pipeline(vgpu_ctx_t* ctx,
+	SDL_GPUTextureFormat format, SDL_GPUSampleCount samples, int op)
 {
 	static const SDL_GPUVertexAttribute attributes[] = {
 		{ 0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 0 },
@@ -825,18 +828,22 @@ bool create_vg_pipeline_set(vgpu_ctx_t* ctx, SDL_GPUTextureFormat format,
 		{ 2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, 16 },
 	};
 
+	// 只有 CLEAR 使用无混合；其余操作保持参考实现的预乘 OVER 结果。
+	const int blend = (op == static_cast<int>(vg_operator_t::VG_OPERATOR_CLEAR))
+		? static_cast<int>(blendMode_e::none)
+		: static_cast<int>(blendMode_e::normal_prem);
+	return create_pipeline(ctx->device, ctx->device->vg_vert, ctx->device->vg_frag,
+		format, samples, SDL_GPU_PRIMITIVETYPE_TRIANGLELIST, blend,
+		OVG_VERTEX_SIZE, attributes, 3, SDL_GPU_FILLMODE_FILL,
+		SDL_GPU_CULLMODE_NONE, SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE);
+}
+
+bool create_vg_pipeline_set(vgpu_ctx_t* ctx, SDL_GPUTextureFormat format,
+	SDL_GPUSampleCount samples, vg_pipeline_set* out)
+{
 	for (int op = 0; op < 4; ++op) {
-		// 只有 CLEAR 使用无混合；其余操作保持参考实现的预乘 OVER 结果。
-		const int blend = (op == static_cast<int>(vg_operator_t::VG_OPERATOR_CLEAR))
-			? static_cast<int>(blendMode_e::none)
-			: static_cast<int>(blendMode_e::normal_prem);
-		out->pipelines[op] = create_pipeline(
-			ctx->device, ctx->device->vg_vert, ctx->device->vg_frag,
-			format, samples,
-			SDL_GPU_PRIMITIVETYPE_TRIANGLELIST, blend,
-			OVG_VERTEX_SIZE, attributes, 3,
-			SDL_GPU_FILLMODE_FILL, SDL_GPU_CULLMODE_NONE,
-			SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE);
+		if (!out->pipelines[op])
+			out->pipelines[op] = create_vg_pipeline(ctx, format, samples, op);
 		if (!out->pipelines[op])
 			return false;
 	}
@@ -851,7 +858,7 @@ void create_vg_pipelines(vgpu_ctx_t* ctx)
 		ctx->vg_pipelines[op] = set.pipelines[op];
 }
 
-SDL_GPUGraphicsPipeline* get_vg_pipeline(vgpu_ctx_t* ctx, vg_fbo_t* fbo, int op)
+SDL_GPUGraphicsPipeline* get_vg_pipeline(vgpu_ctx_t* ctx, vg_fbo_t* fbo, int op, bool exact = false)
 {
 	if (op < 0 || op >= 4)
 		op = static_cast<int>(vg_operator_t::VG_OPERATOR_OVER);
@@ -864,22 +871,23 @@ SDL_GPUGraphicsPipeline* get_vg_pipeline(vgpu_ctx_t* ctx, vg_fbo_t* fbo, int op)
 			? fbo->color_format
 			: ctx->color_format;
 	if (format == ctx->color_format && samples == ctx->samples) {
-		if (!ctx->vg_pipelines[op])
+		if (!ctx->vg_pipelines[op] && !exact)
 			return ctx->vg_pipelines[static_cast<int>(vg_operator_t::VG_OPERATOR_OVER)];
 		return ctx->vg_pipelines[op];
 	}
 
 	const uint64_t key = (static_cast<uint64_t>(format) << 8) |
 		static_cast<uint64_t>(samples);
-	auto it = ctx->alt_vg_pipelines.find(key);
-	if (it == ctx->alt_vg_pipelines.end()) {
-		vg_pipeline_set set = {};
+	auto& set = ctx->alt_vg_pipelines.try_emplace(key).first->second;
+	if (!exact && !set.legacy_initialized) {
+		set.legacy_initialized = true;
 		create_vg_pipeline_set(ctx, format, samples, &set);
-		it = ctx->alt_vg_pipelines.emplace(key, set).first;
 	}
-	if (!it->second.pipelines[op])
-		return it->second.pipelines[static_cast<int>(vg_operator_t::VG_OPERATOR_OVER)];
-	return it->second.pipelines[op];
+	if (exact && !set.pipelines[op])
+		set.pipelines[op] = create_vg_pipeline(ctx, format, samples, op);
+	if (!set.pipelines[op] && !exact)
+		return set.pipelines[static_cast<int>(vg_operator_t::VG_OPERATOR_OVER)];
+	return set.pipelines[op];
 }
 
 uint64_t make_geom_key(const gem_info_t* info, SDL_GPUTextureFormat format,
@@ -931,7 +939,7 @@ SDL_GPUGraphicsPipeline* create_geom_pipeline(vgpu_ctx_t* ctx, const gem_info_t*
 }
 
 SDL_GPUGraphicsPipeline* get_geom_pipeline(vgpu_ctx_t* ctx, vg_fbo_t* fbo,
-	const gem_info_t* info, ovg_text_gradient_frame_metrics* metrics)
+	const gem_info_t* info, ovg_text_gradient_frame_metrics* metrics, bool retry = false)
 {
 	const SDL_GPUSampleCount samples = fbo ? fbo->samples : ctx->samples;
 	const SDL_GPUTextureFormat format =
@@ -940,12 +948,12 @@ SDL_GPUGraphicsPipeline* get_geom_pipeline(vgpu_ctx_t* ctx, vg_fbo_t* fbo,
 			: ctx->color_format;
 	const uint64_t key = make_geom_key(info, format, samples);
 	auto it = ctx->geom_pipelines.find(key);
-	if (it != ctx->geom_pipelines.end())
+	if (it != ctx->geom_pipelines.end() && (it->second.pipeline || !retry))
 		return it->second.pipeline;
 
 	SDL_GPUGraphicsPipeline* pipeline = create_geom_pipeline(ctx, info, format,
 		samples);
-	ctx->geom_pipelines.emplace(key, geom_pipeline_t{ pipeline });
+	ctx->geom_pipelines.insert_or_assign(key, geom_pipeline_t{ pipeline });
 	if (metrics && pipeline)
 		++metrics->geometry_pipeline_creations;
 	return pipeline;
@@ -1019,11 +1027,19 @@ size_t upload_image_desc(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, SDL_GPUCopy
 	return total_bytes;
 }
 
-void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
+bool process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 	const std::vector<ovg_draw_data_t*>& items, bool scoped, bool fail_upload, rvg_t* atlas_canvas,
 	ovg_text_gradient_frame_metrics* metrics, bool atlas_only)
 {
-	SDL_GPUCopyPass* copy = nullptr;
+	struct copy_scope {
+		SDL_GPUCopyPass* pass = nullptr;
+		void end() {
+			if (pass)
+				SDL_EndGPUCopyPass(std::exchange(pass, nullptr));
+		}
+		~copy_scope() { end(); }
+	} copy;
+	bool complete = true;
 
 	for (ovg_draw_data_t* data : items) {
 		if (!data)
@@ -1038,9 +1054,12 @@ void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 			if (private_atlas) {
 				const auto format = static_cast<vg_format_t>(desc->format);
 				auto* page = ctx->scoped_atlases.prepare(atlas_canvas, *desc, to_sdl_format(format),
-					format_bpp(format), [ctx](int w, int h, SDL_GPUTextureFormat fmt) {
+					format_bpp(format), [ctx, &copy](int w, int h, SDL_GPUTextureFormat fmt) {
+						copy.end();
 						return create_texture(ctx->device, w, h, fmt, SDL_GPU_TEXTUREUSAGE_SAMPLER);
 					}, destroy_texture);
+				if (reject_render(ctx->device))
+					return false;
 				size_t uploaded_bytes = 0;
 				if (page) {
 					auto upload = *desc; // Keep the canonical page descriptor intact.
@@ -1050,7 +1069,7 @@ void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 						upload.w = dirty->w;
 						upload.h = dirty->h;
 					}
-					uploaded_bytes = upload_image_desc(ctx, cmd, copy, upload, page->texture, fail_upload);
+					uploaded_bytes = upload_image_desc(ctx, cmd, copy.pass, upload, page->texture, fail_upload);
 					page->upload_pending = uploaded_bytes == 0;
 				}
 				if (metrics) {
@@ -1067,11 +1086,12 @@ void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 			}
 			if (desc->idx == ovg_color_tile_tag) {
 				if (auto tile = ovg_find_color_tile(desc->img)) {
-					if (copy) {
-						SDL_EndGPUCopyPass(copy);
-						copy = nullptr;
+					copy.end();
+					if (!ctx->color_tiles.prepare(ctx->device->gpu_device, cmd, ctx->device->retired_color_tiles, tile) &&
+						ctx->device->managed) {
+						stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU glyph texture creation could not be confirmed");
+						return false;
 					}
-					ctx->color_tiles.prepare(ctx->device->gpu_device, cmd, ctx->device->retired_color_tiles, tile);
 					continue;
 				}
 			}
@@ -1092,8 +1112,11 @@ void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 			}
 
 			const SDL_GPUTextureFormat format = to_sdl_format(static_cast<vg_format_t>(desc->format));
-			if (format == SDL_GPU_TEXTUREFORMAT_INVALID || desc->width == 0 || desc->height == 0)
+			if (format == SDL_GPU_TEXTUREFORMAT_INVALID || desc->width == 0 || desc->height == 0) {
+				if (texture) texture->image_ready = false;
+				complete = false;
 				continue;
+			}
 
 			const bool needs_new = !texture ||
 				texture == ctx->device->empty_texture ||
@@ -1123,11 +1146,14 @@ void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 					 * leaking the overwritten GPU texture. */
 					ctx->next_image_id = id + 1;
 				}
+				copy.end();
 				texture = create_texture(ctx->device,
 					static_cast<int>(desc->width), static_cast<int>(desc->height),
 					format, SDL_GPU_TEXTUREUSAGE_SAMPLER);
 				if (!texture) {
 					desc->img->id = 0;
+					if (reject_render(ctx->device)) return false;
+					complete = false;
 					continue;
 				}
 				texture->id = id;
@@ -1135,7 +1161,16 @@ void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 				ctx->textures[id] = texture;
 			}
 
-			if (!upload_image_desc(ctx, cmd, copy, *desc, texture, fail_upload))
+			const auto bytes = upload_image_desc(ctx, cmd, copy.pass, *desc, texture, fail_upload);
+			const size_t pixel_bytes = format_bpp(static_cast<vg_format_t>(desc->format));
+			// A partial patch does not initialize a blank or previously
+			// corrupted image. A full upload can restore readiness.
+			const bool full_upload = desc->x == 0 && desc->y == 0 &&
+				bytes / pixel_bytes / desc->height == desc->width;
+			texture->image_ready = bytes && (texture->image_ready || full_upload);
+			if (!texture->image_ready)
+				complete = false;
+			if (!bytes)
 				continue;
 			if (scoped)
 				desc->dirty = false; // Copy recorded; the scope still needs a successful submission.
@@ -1144,40 +1179,45 @@ void process_image_descs(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 		}
 	}
 
-	if (copy)
-		SDL_EndGPUCopyPass(copy);
+	return complete;
 }
 
-void upload_buffers(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
-	const std::vector<ovg_draw_data_t*>& items, ovg_text_gradient_frame_metrics* metrics)
+bool upload_buffers(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
+	const std::vector<ovg_draw_data_t*>& items, ovg_text_gradient_frame_metrics* metrics, bool checked)
 {
 	size_t vbo_bytes = 0;
 	size_t ibo_bytes = 0;
+	// SDL buffer capacity, copy ranges and the packed transfer offsets are
+	// Uint32, including the backend's rounding of each GPU buffer to 256 bytes.
+	constexpr size_t max_buffer = (std::numeric_limits<Uint32>::max)() & ~size_t{255};
+	const auto append = [checked](size_t& total, size_t count, size_t stride, const void* data) {
+		if (checked && count && (!data || count > (max_buffer - total) / stride))
+			return false;
+		total = align_up(total + count * stride, 4);
+		return true;
+	};
 
 	for (ovg_draw_data_t* data : items) {
 		if (!data)
 			continue;
 		data->vg_offset.x = static_cast<uint32_t>(vbo_bytes);
-		vbo_bytes += data->v_count * sizeof(ovgVertex);
-		vbo_bytes = align_up(vbo_bytes, 4);
+		if (!append(vbo_bytes, data->v_count, sizeof(ovgVertex), data->vg_vertex)) return false;
 
 		data->vg_offset.y = static_cast<uint32_t>(ibo_bytes);
-		ibo_bytes += data->i_count * sizeof(uint32_t);
-		ibo_bytes = align_up(ibo_bytes, 4);
+		if (!append(ibo_bytes, data->i_count, sizeof(uint32_t), data->vg_indices)) return false;
 
 		data->geom_offset.x = static_cast<uint32_t>(vbo_bytes);
-		vbo_bytes += data->v1_count * sizeof(geomVertex1);
-		vbo_bytes = align_up(vbo_bytes, 4);
+		if (!append(vbo_bytes, data->v1_count, sizeof(geomVertex1), data->vertex1)) return false;
 
 		// v2 在本后端不绘制，但仍保留偏移，避免数据布局和 OVG 不一致。
 		data->geom_offset.y = static_cast<uint32_t>(vbo_bytes);
-		vbo_bytes += data->v2_count * sizeof(geomVertex2);
-		vbo_bytes = align_up(vbo_bytes, 4);
+		if (!append(vbo_bytes, data->v2_count, sizeof(geomVertex2), data->vertex2)) return false;
 
 		data->geom_offset.z = static_cast<uint32_t>(ibo_bytes);
-		ibo_bytes += data->ig_count * sizeof(uint32_t);
-		ibo_bytes = align_up(ibo_bytes, 4);
+		if (!append(ibo_bytes, data->ig_count, sizeof(uint32_t), data->geom_indices)) return false;
 	}
+	if (checked && ibo_bytes > (std::numeric_limits<Uint32>::max)() - vbo_bytes)
+		return false;
 
 	const auto ensure = [ctx](gpu_buffer_t& buffer, size_t bytes, SDL_GPUBufferUsageFlags usage) {
 		const auto result = buffer.ensure(ctx->device->gpu_device, bytes, usage, ctx->device->managed);
@@ -1186,19 +1226,19 @@ void upload_buffers(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 		return result == gpu_buffer_t::allocation::ready;
 	};
 	if (!ensure(ctx->vbo, vbo_bytes, SDL_GPU_BUFFERUSAGE_VERTEX))
-		return;
+		return false;
 	if (!ensure(ctx->ibo, ibo_bytes, SDL_GPU_BUFFERUSAGE_INDEX))
-		return;
+		return false;
 	if (vbo_bytes == 0 && ibo_bytes == 0)
-		return;
+		return true;
 
 	SDL_GPUTransferBuffer* transfer = staging_acquire(ctx, vbo_bytes + ibo_bytes);
 	if (!transfer)
-		return;
+		return false;
 
 	void* mapped = SDL_MapGPUTransferBuffer(ctx->device->gpu_device, transfer, false);
 	if (!mapped)
-		return;
+		return false;
 
 	auto* base = static_cast<uint8_t*>(mapped);
 	for (ovg_draw_data_t* data : items) {
@@ -1229,7 +1269,7 @@ void upload_buffers(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 
 	SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
 	if (!copy)
-		return;
+		return false;
 	if (vbo_bytes > 0) {
 	SDL_GPUTransferBufferLocation src = {};
 	src.transfer_buffer = transfer;
@@ -1261,6 +1301,7 @@ void upload_buffers(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 		metrics->vertex_payload_bytes = vbo_bytes;
 		metrics->index_payload_bytes = ibo_bytes;
 	}
+	return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1327,12 +1368,12 @@ void destroy_fx_set(vgpu_device_t* device, fx_set_t* set)
 
 // A composite PSO is specific to the target format, sample count and blend.
 SDL_GPUGraphicsPipeline* get_fx_present_pipeline(vgpu_ctx_t* ctx,
-	SDL_GPUTextureFormat format, SDL_GPUSampleCount samples, bool additive)
+	SDL_GPUTextureFormat format, SDL_GPUSampleCount samples, bool additive, bool checked = false)
 {
 	const uint64_t key = (static_cast<uint64_t>(format) << 16) |
 		(static_cast<uint64_t>(samples) << 8) | static_cast<uint64_t>(additive);
 	auto it = ctx->fx_present_pipelines.find(key);
-	if (it != ctx->fx_present_pipelines.end())
+	if (it != ctx->fx_present_pipelines.end() && (it->second || !checked))
 		return it->second;
 
 	SDL_GPUDevice* device = ctx->device->gpu_device;
@@ -1386,16 +1427,14 @@ SDL_GPUGraphicsPipeline* get_fx_present_pipeline(vgpu_ctx_t* ctx,
 	}
 	if (vert) SDL_ReleaseGPUShader(device, vert);
 	if (frag) SDL_ReleaseGPUShader(device, frag);
-	// Cache failure per variant: ADD failure must neither retry every draw nor disable OVER.
-	ctx->fx_present_pipelines.emplace(key, pipeline);
+	// Legacy draws keep the cached fallback; a checked frame may retry a miss.
+	ctx->fx_present_pipelines.insert_or_assign(key, pipeline);
 	return pipeline;
 }
 
-// 探测格式并建好 mask / 合成 / 模糊三条管线；任何一步失败都整体关闭。
-bool create_fx_resources(vgpu_ctx_t* ctx)
+// Check capability once; observable allocation failures do not change it.
+bool detect_fx_capability(vgpu_ctx_t* ctx)
 {
-	if (!ctx || !ctx->device || !ctx->device->gpu_device)
-		return false;
 	SDL_GPUDevice* device = ctx->device->gpu_device;
 
 	const bool mask_r8 = SDL_GPUTextureSupportsFormat(device,
@@ -1412,19 +1451,23 @@ bool create_fx_resources(vgpu_ctx_t* ctx)
 	ctx->fx_mask_format = mask_r8 ? SDL_GPU_TEXTUREFORMAT_R8_UNORM
 		: SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 	ctx->fx_blur_format = SDL_GPU_TEXTUREFORMAT_R16_FLOAT;
+	return true;
+}
 
-	ctx->fx_sampler = create_sampler(device);
+bool ensure_fx_resources(vgpu_ctx_t* ctx, bool need_blur)
+{
+	SDL_GPUDevice* device = ctx->device->gpu_device;
+	if (!ctx->fx_sampler)
+		ctx->fx_sampler = create_sampler(device);
 	if (!ctx->fx_sampler)
 		return false;
 
 	// mask：与 a_vg 顶点布局相同，片元只输出覆盖度 alpha，单采样、无混合。
-	SDL_GPUShader* mask_frag = compile_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-		a_effect_mask_frag, sizeof(a_effect_mask_frag), 0, 0, 0, 0);
-	if (!ctx->device->vg_vert || !mask_frag) {
-		if (mask_frag) SDL_ReleaseGPUShader(device, mask_frag);
-		return false;
-	}
-	{
+	if (!ctx->fx_mask_pipeline) {
+		SDL_GPUShader* mask_frag = compile_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
+			a_effect_mask_frag, sizeof(a_effect_mask_frag), 0, 0, 0, 0);
+		if (!mask_frag)
+			return false;
 		static const SDL_GPUVertexAttribute attributes[] = {
 			{ 0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 0 },
 			{ 1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 8 },
@@ -1480,7 +1523,7 @@ bool create_fx_resources(vgpu_ctx_t* ctx)
 
 	// 模糊：blur.comp 每次处理 8x8，读写各一张纹理。参数来自 device 的
 	// threadcount 约定（8,8,1）。
-	{
+	if (need_blur && !ctx->fx_blur_pipeline) {
 		SDL_GPUComputePipelineCreateInfo cp = {};
 		cp.code_size = sizeof(a_blur_comp);
 		cp.code = reinterpret_cast<const Uint8*>(a_blur_comp);
@@ -1497,10 +1540,6 @@ bool create_fx_resources(vgpu_ctx_t* ctx)
 			return false;
 	}
 
-	if (!get_fx_present_pipeline(ctx, ctx->color_format, ctx->samples, false))
-		return false;
-
-	ctx->fx_supported = true;
 	return true;
 }
 
@@ -1575,9 +1614,12 @@ fx_set_t* fx_acquire(vgpu_ctx_t* ctx, int w, int h, bool need_blur)
 		const SDL_GPUTextureUsageFlags blur_usage =
 			SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
 		set->tmp = create_texture(ctx->device, w, h, ctx->fx_blur_format, blur_usage);
-		set->blur = create_texture(ctx->device, w, h, ctx->fx_blur_format, blur_usage);
+		if (set->tmp)
+			set->blur = create_texture(ctx->device, w, h, ctx->fx_blur_format, blur_usage);
 		if (!set->tmp || !set->blur) {
-			destroy_fx_set(ctx->device, set);
+			// On an implicit-submit failure the managed process retains the
+			// unproved handles instead of releasing them on this command path.
+			if (vgpu_device_cleanup_allowed(ctx->device)) destroy_fx_set(ctx->device, set);
 			return nullptr;
 		}
 	}
@@ -1688,43 +1730,41 @@ bool dispatch_fx_blur(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 }
 
 // 主 pass 之前把一条命令的特效算好：mask → 水平模糊 → 垂直模糊。
-void prepare_effect(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
-	ovg_draw_data_t* kd, vgcmd_t* c, vg_fbo_t* fbo, fx_result_t* out)
+bool prepare_effect(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
+	ovg_draw_data_t* kd, vgcmd_t* c, vg_fbo_t* fbo, fx_result_t* out, bool checked)
 {
-	if (!out)
-		return;
 	out->tex = nullptr;
-	if (!ctx || !ctx->fx_supported || !cmd || !kd || !c || !c->state || !fbo)
-		return;
 	const vg_effect_t& e = c->state->effect;
 	if (c->ref < 0 || e.type == VG_EFFECT_NONE || e.opacity <= 0.0f)
-		return;
+		return true;
 	if (((e.color >> 24) & 0xFF) == 0)
-		return;
+		return true;
 	if (c->index.y == 0 && c->vertex.y == 0)
-		return;
+		return true;
+	glm::ivec4 roi;
+	if (!fx_roi_from_bounds(c, fbo, roi))
+		return true;
+	const bool need_blur = e.sigma > 0.01f;
+	if (checked && !ensure_fx_resources(ctx, need_blur))
+		return false;
 	// 合成管线绑定在目标 pass 上，格式/采样数必须对得上；对不上就跳过特效，
 	// 主体照常绘制（HDR 或自定义采样的离屏 FBO 走这条路）。
 	const SDL_GPUTextureFormat target_format = (fbo->color_format != SDL_GPU_TEXTUREFORMAT_INVALID)
 		? fbo->color_format : ctx->color_format;
 	SDL_GPUGraphicsPipeline* pipeline = get_fx_present_pipeline(ctx, target_format,
-		fbo->samples, e.blend == VG_EFFECT_BLEND_ADD);
+		fbo->samples, e.blend == VG_EFFECT_BLEND_ADD, checked);
 	if (!pipeline)
-		return;
+		return false;
 
-	glm::ivec4 roi;
-	if (!fx_roi_from_bounds(c, fbo, roi))
-		return;
 	const int w = roi.z;
 	const int h = roi.w;
-	const bool need_blur = e.sigma > 0.01f;
 
 	fx_set_t* set = fx_acquire(ctx, w, h, need_blur);
 	if (!set)
-		return;
+		return false;
 	ctx->fx_in_use.push_back(set);
 	if (!render_effect_mask(ctx, cmd, kd, c, set->mask, roi))
-		return;
+		return false;
 
 	if (need_blur) {
 		fx_blur_params_t bp = {};
@@ -1732,10 +1772,10 @@ void prepare_effect(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 		bp.sigma = e.sigma;
 		bp.axis = 0;
 		if (!dispatch_fx_blur(ctx, cmd, set->tmp, set->mask, bp, w, h))
-			return;
+			return false;
 		bp.axis = 1;
 		if (!dispatch_fx_blur(ctx, cmd, set->blur, set->tmp, bp, w, h))
-			return;
+			return false;
 	}
 
 	out->pipeline = pipeline;
@@ -1753,6 +1793,7 @@ void prepare_effect(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 	out->opacity = e.opacity;
 	out->mode = (e.type == VG_EFFECT_OUTER_GLOW) ? 0
 		: (e.type == VG_EFFECT_INNER_GLOW) ? 1 : 2;
+	return true;
 }
 
 // 在目标 pass 里叠一层特效：scissor 到 ROI ∩ 当前裁剪，画一个全屏三角形，
@@ -1921,12 +1962,23 @@ void transform_gradient(vg_gradient_t* gradient, int type,
 
 void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* cmd,
 	SDL_Rect* current_scissor, const glm::uvec2& offset,
-	const fx_result_t* fx, ovg_text_gradient_frame_metrics* metrics, ovg_text_atlas_draw_counts* masks)
+	const fx_result_t* fx, ovg_text_gradient_frame_metrics* metrics, ovg_text_atlas_draw_counts* masks,
+	bool checked)
 {
 	if (!cmd || !fbo || !fbo->ctx)
 		return;
 
 	vgpu_ctx_t* ctx = fbo->ctx;
+	if (checked) {
+		// Clip and clear are state/pass operations, not mesh draws.
+		if (cmd->type == 2) {
+			if (static_cast<int>(cmd->bounds.z) && static_cast<int>(cmd->bounds.w))
+				apply_scissor(fbo, pass, &cmd->bounds, current_scissor);
+			return;
+		}
+		if (cmd->type == 4 || (cmd->type <= 1 && !cmd->index.y && !cmd->vertex.y))
+			return;
+	}
 
 	// 外发光/阴影叠在主体之前，内发光叠在主体之后（neon 那种“描边自己发亮”
 	// 就是 outer glow，文字发光仍靠上层叠副本，见 sample/vgui_demo.cpp）。
@@ -1996,7 +2048,7 @@ void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* cmd,
 	}
 
 	SDL_GPUGraphicsPipeline* vg_pipeline = get_vg_pipeline(ctx, fbo,
-		state ? static_cast<int>(state->curOperator) : static_cast<int>(vg_operator_t::VG_OPERATOR_OVER));
+		state ? static_cast<int>(state->curOperator) : static_cast<int>(vg_operator_t::VG_OPERATOR_OVER), checked);
 	if (!vg_pipeline)
 		return;
 	SDL_BindGPUGraphicsPipeline(pass, vg_pipeline);
@@ -2056,9 +2108,11 @@ void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* cmd,
 }
 
 void draw_geom(vg_fbo_t* fbo, SDL_GPURenderPass* pass, geom_cmd_t* cmd,
-	const glm::uvec3& offset, bool scoped_atlas, ovg_text_gradient_frame_metrics* metrics)
+	const glm::uvec3& offset, bool scoped_atlas, ovg_text_gradient_frame_metrics* metrics, bool checked)
 {
 	if (!cmd || !fbo || !fbo->ctx)
+		return;
+	if (checked && !cmd->elemCount)
 		return;
 
 	vgpu_ctx_t* ctx = fbo->ctx;
@@ -2104,7 +2158,9 @@ void draw_geom(vg_fbo_t* fbo, SDL_GPURenderPass* pass, geom_cmd_t* cmd,
 	PushConstants pc = { cmd->mat, cmd->instance_ssbo_pos };
 	SDL_PushGPUVertexUniformData(fbo->cmd, 0, &pc, sizeof(pc));
 
-	if (cmd->firstIndex >= 0) {
+	// OVG reserves UINT32_MAX for non-indexed draw data.
+	const bool indexed = !checked || cmd->firstIndex != (std::numeric_limits<uint32_t>::max)();
+	if (indexed) {
 		SDL_DrawGPUIndexedPrimitives(pass, cmd->elemCount, 1,
 			static_cast<Uint32>(cmd->firstIndex), cmd->vertexOffset, 0);
 	}
@@ -2116,9 +2172,91 @@ void draw_geom(vg_fbo_t* fbo, SDL_GPURenderPass* pass, geom_cmd_t* cmd,
 		++metrics->primary_draws;
 		if (atlas) {
 			++metrics->atlas_draws;
-			if (cmd->firstIndex >= 0) metrics->atlas_indices += cmd->elemCount;
+			if (indexed) metrics->atlas_indices += cmd->elemCount;
 		}
 	}
+}
+
+// Checked hosts use one draw list. Resolve all fallible primary draw
+// dependencies before touching the destination; encode uses these same caches.
+vgpu_frame_result check_draws(vgpu_ctx_t* ctx, ovg_draw_data_t& data, bool allow_clear_only)
+{
+	auto* fbo = data.fbo;
+	if ((data.count && !data.d) || !fbo->width || !fbo->height ||
+		(fbo->samples != SDL_GPU_SAMPLECOUNT_1 &&
+			(!fbo->color_msaa_tex || !fbo->color_msaa_tex->texture)))
+		return vgpu_frame_result::incomplete;
+	const auto in_range = [](size_t first, size_t count, size_t total) {
+		return first <= total && count <= total - first;
+	};
+	auto result = vgpu_frame_result::complete;
+	bool has_draw = false;
+	for (size_t i = 0; i < data.count; ++i) {
+		const auto& command = data.d[i];
+		if (command.g.stype == DRAW_VG) {
+			const auto& draw = command.vg;
+			switch (draw.type) {
+			case 0:
+			case 1:
+				if (!draw.index.y && !draw.vertex.y) continue;
+				if (!in_range(draw.vertex.x, draw.vertex.y, data.v_count) ||
+					!in_range(draw.index.x, draw.index.y, data.i_count))
+					return vgpu_frame_result::incomplete;
+				break;
+			case 2:
+				if (draw.vertex.y || draw.index.y) // Path stencil is not supported.
+					return vgpu_frame_result::incomplete;
+				continue;
+			case 3:
+				if (!in_range(draw.full_screen_quad, 3, data.v_count))
+					return vgpu_frame_result::incomplete;
+				break;
+			case 4: continue;
+			default: return vgpu_frame_result::incomplete;
+			}
+			// VGUI's checked 2D images are indexed geometry, not OVG surface patterns.
+			const auto* state = draw.state;
+			if (state && state->pattern &&
+				state->pattern->type == vg_pattern_type_t::VG_PATTERN_TYPE_SURFACE)
+				return vgpu_frame_result::incomplete;
+			const auto op = state ? state->curOperator : vg_operator_t::VG_OPERATOR_OVER;
+			if (!get_vg_pipeline(ctx, fbo, static_cast<int>(op), true))
+				return vgpu_frame_result::incomplete;
+			has_draw = true;
+		}
+		else if (command.g.stype == DRAW_GEOM) {
+			const auto& draw = command.g;
+			if (!draw.elemCount) continue;
+			if (draw.v_offset || draw.texture_mask || draw.instance_count > 1 ||
+				static_cast<size_t>(draw.vertexOffset) >= data.v1_count)
+				return vgpu_frame_result::incomplete;
+			if (draw.firstIndex == (std::numeric_limits<uint32_t>::max)()) {
+				if (!in_range(draw.vertexOffset, draw.elemCount, data.v1_count))
+					return vgpu_frame_result::incomplete;
+			}
+			else if (!in_range(draw.firstIndex, draw.elemCount, data.ig_count))
+				return vgpu_frame_result::incomplete;
+			if (!get_geom_pipeline(ctx, fbo, &draw.state, nullptr, true))
+				return vgpu_frame_result::incomplete;
+			has_draw = true;
+			if (const auto* image = static_cast<const vg_image_t*>(draw.texture)) {
+				SDL_GPUTextureSamplerBinding tile{};
+				if (ctx->color_tiles.bind(image, tile)) {
+					if (!tile.texture || !tile.sampler)
+						result = vgpu_frame_result::glyph_fallback;
+				}
+				else {
+					const auto it = ctx->textures.find(image->id);
+					if (it == ctx->textures.end() || !it->second->texture ||
+						(it->second->owns_texture && !it->second->image_ready))
+						return vgpu_frame_result::incomplete;
+				}
+			}
+		}
+		else
+			return vgpu_frame_result::incomplete;
+	}
+	return has_draw || (allow_clear_only && fbo->clear) ? result : vgpu_frame_result::incomplete;
 }
 
 // ---------------------------------------------------------------------------
@@ -2220,6 +2358,14 @@ bool ensure_swapchain(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, vg_fbo_t* fbo,
 	const bool ok = wait
 		? SDL_WaitAndAcquireGPUSwapchainTexture(cmd, fbo->window, &swapchain, &width, &height)
 		: SDL_AcquireGPUSwapchainTexture(cmd, fbo->window, &swapchain, &width, &height);
+	if (swapchain && ctx->device->managed)
+		ctx->swapchain_acquired = true;
+	if (!ok && ctx->device->managed) {
+		// A false result can include a failed swapchain wait/recreation.
+		// Only true + null is the documented no-image, retryable result.
+		stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU swapchain acquisition failed");
+		return false;
+	}
 	if (!ok || !swapchain)
 		return false;
 	if (width == 0 || height == 0) {
@@ -2238,6 +2384,8 @@ bool ensure_swapchain(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, vg_fbo_t* fbo,
 			return false;
 		}
 		vgpu_reset_fbo(fbo, static_cast<int>(width), static_cast<int>(height));
+		if (reject_render(ctx->device))
+			return false;
 	}
 	fbo->swapchain = swapchain;
 	fbo->display_size = { static_cast<int>(width), static_cast<int>(height) };
@@ -2419,8 +2567,11 @@ vgpu_ctx_t* vgpu_create_context(vgpu_device_t* device,
 			return nullptr;
 		}
 	}
-	// 特效管线是可选增强：探测失败就保持关闭，不让整个上下文建不起来。
-	create_fx_resources(ctx);
+	// Preserve the legacy optional effect path; checked draws distinguish an
+	// unsupported format from a failure creating resources on a capable device.
+	ctx->fx_capable = detect_fx_capability(ctx);
+	ctx->fx_supported = ctx->fx_capable && ensure_fx_resources(ctx, true) &&
+		get_fx_present_pipeline(ctx, ctx->color_format, ctx->samples, false);
 	ctx->textures[0] = device->empty_texture;
 	if (device->managed) {
 		ctx->next_managed = device->managed_contexts;
@@ -2660,7 +2811,8 @@ bool vgpu_colr_target_eligible(vg_fbo_t* fbo, bool srgb_byte_blend)
 
 static bool vgpu_render_frame_impl(vgpu_ctx_t*, ovg_draw_data_t*, size_t,
 	bool scoped, bool fail_upload, rvg_t* atlas_canvas = nullptr, ovg_text_gradient_frame_metrics* metrics = nullptr,
-	ovg_text_atlas_draw_counts* masks = nullptr, bool require_pass = false);
+	ovg_text_atlas_draw_counts* masks = nullptr, bool require_pass = false,
+	vgpu_frame_result* receipt = nullptr, bool allow_clear_only = false);
 
 static bool submit_offscreen_frame(ovg_draw_data_t& data, bool fail_upload, rvg_t* atlas_canvas = nullptr,
 	ovg_text_gradient_frame_metrics* metrics = nullptr, ovg_text_atlas_draw_counts* masks = nullptr,
@@ -3079,8 +3231,11 @@ int vgpu_acquire_swapchain(vgpu_ctx_t* ctx, vg_fbo_t* fbo, int count, bool wait)
 	}
 
 	SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
-	if (!cmd)
+	if (!cmd) {
+		if (ctx->device->managed)
+			stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU window command acquisition failed");
 		return 0;
+	}
 
 	int acquired = 0;
 	for (int i = 0; i < count; ++i) {
@@ -3120,8 +3275,9 @@ catch (const std::bad_alloc&)
 
 static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_t count,
 	bool scoped, bool fail_upload, rvg_t* atlas_canvas, ovg_text_gradient_frame_metrics* metrics,
-	ovg_text_atlas_draw_counts* masks, bool require_pass)
+	ovg_text_atlas_draw_counts* masks, bool require_pass, vgpu_frame_result* receipt, bool allow_clear_only)
 {
+	const bool checked = receipt != nullptr;
 	if (!ctx || !ctx->device || !ctx->device->gpu_device)
 		return false;
 	if (reject_render(ctx->device))
@@ -3153,8 +3309,11 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 
 	if (!ctx->current_cmd) {
 		ctx->current_cmd = SDL_AcquireGPUCommandBuffer(ctx->device->gpu_device);
-		if (!ctx->current_cmd)
+		if (!ctx->current_cmd) {
+			if (checked)
+				stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU frame command acquisition failed");
 			return false;
+		}
 	}
 
 	std::vector<ovg_draw_data_t*> items;
@@ -3192,6 +3351,8 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 	if (atlas_canvas) {
 		// Validate required copies before mutating the legacy image or O1 tile caches.
 		process_image_descs(ctx, ctx->current_cmd, items, scoped, fail_upload, atlas_canvas, metrics, true);
+		if (reject_render(ctx->device))
+			return false;
 		ctx->scoped_atlases.sample_previous_fence(ctx->device->gpu_device, ctx->last_frame_fence);
 		if (!ctx->scoped_atlases.ready(atlas_canvas, *data) || ctx->scoped_atlases.inject_cancel()) {
 			const bool cancelled = SDL_CancelGPUCommandBuffer(ctx->current_cmd) && !ctx->scoped_atlases.inject_failed_cancel();
@@ -3211,17 +3372,25 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 			return false; // No final pass, but the atlas copy may have submitted.
 		}
 	}
-	process_image_descs(ctx, ctx->current_cmd, items, scoped, fail_upload, atlas_canvas, metrics, false);
-	upload_buffers(ctx, ctx->current_cmd, items, metrics);
+	const bool images_ready = process_image_descs(ctx, ctx->current_cmd, items,
+		scoped, fail_upload, atlas_canvas, metrics, false);
 	if (reject_render(ctx->device))
 		return false;
+	const bool geometry_ready = (!checked || images_ready) &&
+		upload_buffers(ctx, ctx->current_cmd, items, metrics, checked);
+	if (reject_render(ctx->device))
+		return false;
+
+	if (checked)
+		*receipt = geometry_ready ? check_draws(ctx, *data, allow_clear_only) : vgpu_frame_result::incomplete;
+	const auto draw_ready = [&] { return !checked || *receipt == vgpu_frame_result::complete; };
 
 	// 特效必须在主 pass 之前算完：每条带 vg_effect_t 的 fill/stroke 先渲染
 	// mask、跑两趟 compute 模糊，结果按命令的 ref 槽位存好，绘制时查表合成。
 	// ref 由录制阶段的 apply_effect_bounds() 分配，这里是同一个 vgcmd_t。
 	// 用 item 指针做键：下面会按 FBO 顺序 stable_sort，按下标存会错位。
 	std::unordered_map<const ovg_draw_data_t*, std::vector<fx_result_t>> fx_by_item;
-	if (ctx->fx_supported) {
+	if ((checked ? ctx->fx_capable : ctx->fx_supported) && draw_ready()) {
 		for (ovg_draw_data_t* item : items) {
 			int max_slot = -1;
 			for (size_t i = 0; i < item->count; ++i) {
@@ -3244,9 +3413,16 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 					continue;
 				vgcmd_t& cc = command.vg;
 				if ((cc.type == 0 || cc.type == 1) && cc.state &&
-					cc.state->effect.type != VG_EFFECT_NONE && cc.ref >= 0)
-					prepare_effect(ctx, ctx->current_cmd, item, &cc, item->fbo,
-						&slot[static_cast<size_t>(cc.ref)]);
+					cc.state->effect.type != VG_EFFECT_NONE && cc.ref >= 0) {
+					const bool prepared = prepare_effect(ctx, ctx->current_cmd, item, &cc, item->fbo,
+						&slot[static_cast<size_t>(cc.ref)], checked);
+					if (reject_render(ctx->device))
+						return false;
+					if (checked && !prepared) {
+						*receipt = vgpu_frame_result::incomplete;
+						break;
+					}
+				}
 			}
 		}
 	}
@@ -3268,6 +3444,7 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 	vg_fbo_t* current_fbo = nullptr;
 	bool pass_started = false;
 	for (ovg_draw_data_t* item : items) {
+		if (!draw_ready()) break;
 		vg_fbo_t* fbo = item->fbo;
 		if (fbo != current_fbo) {
 			if (current_fbo)
@@ -3276,8 +3453,10 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 			begin_pass(ctx, fbo, fbo->clear);
 		}
 		SDL_GPURenderPass* pass = ctx->pass;
-		if (!pass)
+		if (!pass) {
+			if (checked) *receipt = vgpu_frame_result::incomplete;
 			continue;
+		}
 		pass_started = true;
 
 		// 每个 draw data 是独立 rvg 的绘制列表，裁剪状态在列表边界复位。
@@ -3299,11 +3478,11 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 						static_cast<size_t>(command.vg.ref) < it->second.size())
 						fx = &it->second[static_cast<size_t>(command.vg.ref)];
 				}
-				draw_vg(fbo, pass, &command.vg, &scissor, item->vg_offset, fx, metrics, masks);
+				draw_vg(fbo, pass, &command.vg, &scissor, item->vg_offset, fx, metrics, masks, checked);
 				break;
 			}
 			case cmd_type_e::DRAW_GEOM:
-				draw_geom(fbo, pass, &command.g, item->geom_offset, atlas_canvas != nullptr, metrics);
+				draw_geom(fbo, pass, &command.g, item->geom_offset, atlas_canvas != nullptr, metrics, checked);
 				break;
 			}
 		}
@@ -3312,7 +3491,14 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 	if (current_fbo)
 		end_pass(ctx, current_fbo);
 
-	const bool submitted = submit_with_fence(ctx, ctx->current_cmd, atlas_canvas != nullptr);
+	bool submitted = false;
+	// Recorded legacy image updates may already have consumed CPU dirty bits.
+	// Even on rejected geometry, submit those uploads; cancellation would
+	// make the next frame reuse a never-initialized atlas/texture.
+	if (draw_ready() || ctx->swapchain_acquired || data->image_desc_count != 0)
+		submitted = submit_with_fence(ctx, ctx->current_cmd, atlas_canvas != nullptr);
+	else
+		cancel_frame(ctx, ctx->current_cmd);
 	ctx->current_cmd = nullptr;
 	ctx->pass = nullptr;
 	ctx->swapchain_acquired = false;
@@ -3335,7 +3521,7 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 		}
 		ctx->pending_destroy.clear();
 	}
-	return submitted && ((!atlas_canvas && !require_pass) || pass_started);
+	return submitted && ((!atlas_canvas && !require_pass && !checked) || (pass_started && draw_ready()));
 }
 
 void vgpu_render_frame(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_t count) try
@@ -3347,6 +3533,62 @@ catch (const std::bad_alloc&)
 	if (!ctx->device->managed) throw;
 	SDL_SetError("out of memory while recording or submitting a GPU frame");
 	stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU frame interrupted");
+}
+
+static vgpu_frame_result render_checked(vgpu_ctx_t* ctx, ovg_draw_data_t* data,
+	bool offscreen, bool allow_clear_only) try
+{
+	if (!vgpu_context_managed(ctx))
+		return vgpu_frame_result::incomplete;
+	if (!vgpu_context_accepts_work(ctx))
+		return vgpu_frame_result::stopped;
+	if (offscreen && (ctx->current_cmd || ctx->pass || ctx->swapchain_acquired)) {
+		SDL_SetError("checked offscreen rendering requires an idle encoder");
+		vgpu_seal_context(ctx, vgpu_fault::ambiguous, "GPU offscreen frame rejected");
+		return vgpu_frame_result::stopped;
+	}
+	if (!data || !data->fbo || data->fbo->ctx != ctx ||
+		offscreen == (data->fbo->window != nullptr)) {
+		if (ctx->current_cmd) {
+			SDL_SetError("invalid target while a checked frame owns an encoder");
+			vgpu_seal_context(ctx, vgpu_fault::ambiguous, "GPU frame rejected");
+			return vgpu_frame_result::stopped;
+		}
+		return vgpu_frame_result::incomplete;
+	}
+
+	vgpu_frame_result result = vgpu_frame_result::incomplete;
+	const bool submitted = vgpu_render_frame_impl(ctx, data, 1,
+		false, false, nullptr, nullptr, nullptr, true, &result, allow_clear_only);
+	if (reject_render(ctx->device))
+		return vgpu_frame_result::stopped;
+	if (!submitted)
+		return result == vgpu_frame_result::complete ? vgpu_frame_result::incomplete : result;
+	if (offscreen) {
+		// Only the complete branch can use the flight from this submission.
+		SDL_GPUFence* fence = ctx->last_frame_fence;
+		if (!SDL_WaitForGPUFences(ctx->device->gpu_device, true, &fence, 1)) {
+			vgpu_seal_context(ctx, vgpu_fault::wait_failed, "GPU offscreen frame wait failed");
+			return vgpu_frame_result::stopped;
+		}
+	}
+	return vgpu_frame_result::complete;
+}
+catch (const std::bad_alloc&)
+{
+	SDL_SetError("out of memory while preparing a checked frame");
+	stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU frame interrupted");
+	return vgpu_frame_result::stopped;
+}
+
+vgpu_frame_result vgpu_render_frame_checked(vgpu_ctx_t* ctx, ovg_draw_data_t* data)
+{
+	return render_checked(ctx, data, false, false);
+}
+
+vgpu_frame_result vgpu_render_offscreen_checked(vgpu_ctx_t* ctx, ovg_draw_data_t* data, bool allow_clear_only)
+{
+	return render_checked(ctx, data, true, allow_clear_only);
 }
 
 bool vgpu_render_offscreen_wait(vgpu_ctx_t* ctx, ovg_draw_data_t* data) try

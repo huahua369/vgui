@@ -175,7 +175,8 @@ void destroy_partial(vgui_render_target* target)
 	target->vg = nullptr;
 	// target->cb is borrowed and owned by the host; do not free it here.
 	target->cb = nullptr;
-	vgpu_destroy_fbo(&target->fbo);
+	if (vgpu_context_cleanup_allowed(target->gpu_ctx))
+		vgpu_destroy_fbo(&target->fbo);
 	delete target;
 }
 
@@ -370,6 +371,12 @@ vgui_render_target* vgui_render_target_create(vgui_context* owner,
 		target->sample_override);
 	target->fbo.clear = target->clear;
 	target->fbo.cycle_target = target->clear;
+	if (!vgpu_context_accepts_work(gpu_ctx))
+	{
+		set_create_error("GPU target creation could not be confirmed");
+		destroy_partial(target);
+		return nullptr;
+	}
 	if (!vgpu_fbo_color_texture(&target->fbo))
 	{
 		set_create_error("failed to create offscreen fbo");
@@ -499,6 +506,11 @@ int vgui_render_target_resize(vgui_render_target* target, int width, int height)
 	// intact.
 	vg_fbo_t next = vgpu_create_fbo(target->gpu_ctx, width, height, nullptr,
 		target->depth ? 1 : 0, target->sdl_format, target->sample_override);
+	if (!vgpu_context_accepts_work(target->gpu_ctx))
+	{
+		target->error = "GPU target resize could not be confirmed";
+		return 0;
+	}
 	next.clear = target->fbo.clear;
 	next.cycle_target = target->fbo.cycle_target;
 	if (!vgpu_fbo_color_texture(&next))
@@ -751,6 +763,19 @@ int vgui_render_target_rebuild(vgui_render_target* target,
 		target->sample_override);
 	next.clear = target->fbo.clear;
 	next.cycle_target = target->fbo.cycle_target;
+	if (!vgpu_context_accepts_work(new_ctx))
+	{
+		// The replacement's handles belong to the sealed device. If the old
+		// owner is independent and still healthy, retire its drained FBO and
+		// leave no reference to a context the caller can now destroy.
+		if (vgpu_context_cleanup_allowed(old_ctx)) {
+			vgpu_destroy_fbo(&target->fbo);
+			target->fbo = next;
+			target->gpu_ctx = new_ctx;
+		}
+		target->error = "GPU target rebuild could not be confirmed";
+		return 0;
+	}
 	bool ok = vgpu_fbo_color_texture(&next) != nullptr &&
 		(!target->depth || vgpu_fbo_depth_texture(&next) != nullptr);
 	if (ok && target->texture)

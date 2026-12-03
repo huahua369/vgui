@@ -225,6 +225,14 @@ void vgpu_blit_texture(vgpu_ctx_t* ctx, SDL_GPUTexture* dst, int dst_w,
 // blit -> LOAD); offscreen FBOs rewritten every frame should set
 // vg_fbo_t::cycle_target.
 void vgpu_render_frame(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_t count);
+// Single-target receipts for a managed device. Any submitted incomplete
+// frame is only command/texture retirement, not a picture to publish.
+enum class vgpu_frame_result { complete, glyph_fallback, incomplete, stopped };
+vgpu_frame_result vgpu_render_frame_checked(vgpu_ctx_t* ctx, ovg_draw_data_t* data);
+// allow_clear_only is for a deliberately blank offscreen scene, not for
+// ignoring failed draws; the target must clear and all checks still apply.
+vgpu_frame_result vgpu_render_offscreen_checked(vgpu_ctx_t* ctx, ovg_draw_data_t* data,
+	bool allow_clear_only = false);
 // On an idle encoder, submit one offscreen pass and wait for its own flight.
 // This acknowledges the pass submission, not the completeness of each draw.
 bool vgpu_render_offscreen_wait(vgpu_ctx_t* ctx, ovg_draw_data_t* data);

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -211,6 +212,55 @@ bool submit_and_download(gpu_state& gpu, ovg_draw_data_t* passes,
 	vgui_render_target_get_size(readback, &width, &height);
 	return download_texture(gpu.device,
 		vgui_render_target_native_texture(readback), width, height, pixels);
+}
+
+// Keep a resident target with known pixels. A rejected list must not clear it,
+// publish its old pixels as a new frame, or consume the next encoder.
+bool check_checked_frame()
+{
+	app_mgr app;
+	if (!app.init_gpu(true, true))
+	{
+		if (vgpu_device_fault(app.vgdev) != vgpu_fault::none) std::_Exit(1);
+		return false;
+	}
+	app.vgctx = vgpu_create_context(app.vgdev, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+		SDL_GPU_TEXTUREFORMAT_INVALID, SDL_GPU_SAMPLECOUNT_1);
+	auto* cb = new_ctx_cb();
+	auto* ui = vgui_create(nullptr, 16.0f);
+	vgui_render_target_desc desc;
+	vgui_render_target_desc_default(&desc);
+	desc.width = desc.height = 16;
+	auto* target = vgui_render_target_create(ui, app.vgctx, cb, &desc);
+	ovg_draw_data_t frame{};
+	bool ok = target &&
+		vgui_render_target_record(target, draw_full_red, nullptr, &frame) &&
+		vgpu_render_offscreen_checked(app.vgctx, &frame) == vgpu_frame_result::complete;
+	if (ok)
+	{
+		auto malformed = frame;
+		malformed.vg_vertex = nullptr;
+		ok = frame.v_count != 0 &&
+			vgpu_render_offscreen_checked(app.vgctx, &malformed) == vgpu_frame_result::incomplete &&
+			!vgpu_current_command_buffer(app.vgctx);
+	}
+	std::vector<uint32_t> pixels;
+	ok = ok && download_texture(app.device, vgui_render_target_native_texture(target), 16, 16, pixels)
+		&& pixels[8 * 16 + 8] == rgba(255, 0, 0);
+	if (ok)
+	{
+		ovg_draw_data_t clear{};
+		clear.fbo = frame.fbo;
+		ok = vgpu_render_offscreen_checked(app.vgctx, &clear) == vgpu_frame_result::incomplete &&
+			vgpu_render_offscreen_checked(app.vgctx, &clear, true) == vgpu_frame_result::complete &&
+			download_texture(app.device, vgui_render_target_native_texture(target), 16, 16, pixels)
+			&& pixels[8 * 16 + 8] == 0;
+	}
+	if (!app.prepare_gpu_retirement()) std::_Exit(1);
+	vgui_render_target_destroy(target);
+	if (ui) vgui_destroy(ui);
+	if (cb) free_ctx_cb(cb);
+	return ok;
 }
 
 } // namespace
@@ -874,6 +924,7 @@ int main()
 	free_ctx_cb(cb);
 	shutdown_gpu(gpu);
 
+	check(check_checked_frame(), "checked frame rejects missing data and permits intentional transparent clear");
 	std::printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
 	return failures ? 1 : 0;
 }
