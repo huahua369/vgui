@@ -250,6 +250,7 @@ public:
 	~app_mgr();
 
 	bool init_gpu(bool is_vulkan);
+	bool init_gpu(bool is_vulkan, bool managed);
 	// Creates the main/regular window.
 	os_window* create(const char* title, int w, int h, uint32_t flags, bool vsync);
 	// Creates a regular, menu, tooltip or utility window with an optional parent.
@@ -258,6 +259,9 @@ public:
 	void destroy(uint32_t id);
 
 	void wait_gpu();
+	// After the host commits exit, check whether a sealed device can go through
+	// ordinary destruction. False means abandon the GPU owner at process exit.
+	bool prepare_gpu_retirement();
 	void shutdown();
 
 	size_t window_count() const;

@@ -23,6 +23,7 @@ vgui sdl3实现
 #include <cmath>
 #include <ovg_c.h>
 #include <vgui_internal.h>
+#include <vgui/backend/vgui_render_target.h>
 #include <vgui/backend/vgui_sdl3.h>
 #include "vgui_sdl3_dialog.h"
 #include <stb_image.h>
@@ -477,6 +478,11 @@ app_mgr::~app_mgr() {
 
 bool app_mgr::init_gpu(bool is_vulkan)
 {
+	return init_gpu(is_vulkan, false);
+}
+
+bool app_mgr::init_gpu(bool is_vulkan, bool managed)
+{
 	if (device)return false;
 	bool debugmode = false;
 #ifdef _DEBUG
@@ -537,14 +543,14 @@ bool app_mgr::init_gpu(bool is_vulkan)
 		return false;
 	}
 	assert(!vgdev);
-	vgdev = vgpu_create_device(device);
+	vgdev = vgpu_create_device(device, managed);
 	if (!vgdev) {
 		SDL_Log("Failed to create vgui SDL3 GPU renderer: %s", SDL_GetError());
 		SDL_DestroyGPUDevice(device);
 		device = nullptr;
 		return false;
 	}
-	return true;
+	return vgpu_device_accepts_work(vgdev);
 }
 SDL_GPUSampleCount get_gpusamplecount(SDL_GPUDevice* device, SDL_GPUTextureFormat color_fmt = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPUTextureFormat depth_fmt = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT)
 {
@@ -602,7 +608,8 @@ bool app_mgr::has_maximized(void* nwptr)
 }
 os_window* app_mgr::create(const char* title, int w, int h, uint32_t iflags, bool vsync) {
 	SDL_Window* window = 0;
-	if (!device || !vgdev)return 0;
+	if (!device || !vgpu_device_accepts_work(vgdev))
+		return nullptr;
 	auto flags = pce::get_flags(iflags);
 	SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "1");
 	window = SDL_CreateWindow(title, w, h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
@@ -663,6 +670,8 @@ os_window* app_mgr::create(const char* title, int w, int h, uint32_t iflags, boo
 	return p;
 }
 os_window* app_mgr::create2(const char* title, int x, int y, int w, int h, uint32_t iflags, os_window* parent) {
+	if (!device || !vgpu_device_accepts_work(vgdev))
+		return nullptr;
 	SDL_Window* window = 0;
 	auto flags = pce::get_flags(iflags);
 	if (iflags & ef_tooltip || iflags & ef_popup)
@@ -728,6 +737,9 @@ os_window* app_mgr::create2(const char* title, int x, int y, int w, int h, uint3
 }
 int app_mgr::set_msaa_samples(int samples)
 {
+	if (vgdev && !vgpu_device_accepts_work(vgdev))
+		return msaa_samples;
+
 	// Retired contexts outlive the rebuild by one call: the free of a host's
 	// native texture is queued against the old context and runs in the next
 	// vgui_draw(), so it must still be alive when that happens.
@@ -755,7 +767,7 @@ int app_mgr::set_msaa_samples(int samples)
 			return (int)vgpu_context_samples(vgctx);
 	}
 
-	if (!vgdev || !device)
+	if (!vgctx)
 	{
 		msaa_samples = samples;
 		msaa_requested = samples;
@@ -768,8 +780,9 @@ int app_mgr::set_msaa_samples(int samples)
 	// so the swap is: drop the FBOs, drop the context, rebuild both.  The GPU has
 	// to be idle first -- the previous frame's submission may still be sampling
 	// these attachments, and vgpu releases textures immediately.
-	if (device)
-		SDL_WaitForGPUIdle(device);
+	if (device && !SDL_WaitForGPUIdle(device) &&
+		vgpu_seal_context(vgctx, vgpu_fault::wait_failed, "GPU MSAA switch wait failed"))
+		return msaa_samples;
 	struct window_slot { os_window* win; int w; int h; };
 	std::vector<window_slot> slots;
 	slots.reserve(windows_.size());
@@ -829,6 +842,8 @@ os_window* app_mgr::find(uint32_t id) {
 }
 
 void app_mgr::destroy(uint32_t id) {
+	if (!vgpu_device_cleanup_allowed(vgdev))
+		return;
 	for (auto it = windows_.begin(); it != windows_.end(); ++it) {
 		if ((*it)->id == id) {
 			os_window* victim = it->get();
@@ -856,23 +871,49 @@ void app_mgr::destroy(uint32_t id) {
 }
 void app_mgr::wait_gpu()
 {
-	if (device)
+	if (device && vgpu_device_accepts_work(vgdev))
 		SDL_WaitForGPUIdle(device);
 }
+
+bool app_mgr::prepare_gpu_retirement()
+{
+	if (!vgpu_prepare_device_retirement(vgdev))
+		return false;
+	vgui_render_target_retire_device(device);
+	return true;
+}
+
 void app_mgr::shutdown() {
-	if (device)
-		SDL_WaitForGPUIdle(device);
+	if (!vgpu_device_cleanup_allowed(vgdev))
+		return;
+	wait_gpu();
+	const auto destroy_contexts = [this] {
+		for (vgpu_ctx_t* retired : retired_ctxs_)
+			vgpu_destroy_context(retired);
+		retired_ctxs_.clear();
+		vgpu_destroy_context(vgctx); vgctx = nullptr;
+		vgpu_destroy_device(vgdev); vgdev = nullptr;
+	};
+	const bool approved = vgpu_device_retirement_approved(vgdev);
+	if (approved) {
+		main_window = nullptr;
+		active_viewport_ = nullptr;
+		for (auto& w : windows_) {
+			w->fbo.ctx = nullptr;
+			w->fbo.window = nullptr;
+			vgpu_destroy_fbo(&w->fbo);
+			delete w->viewport;
+			w->viewport = nullptr;
+		}
+		destroy_contexts();
+	}
 	for (auto& w : windows_) {
 		SDL_ReleaseWindowFromGPUDevice(device, w->window);
 		if (!w->parent)
 			SDL_DestroyWindow(w->window);
 	}
 	windows_.clear();
-	for (vgpu_ctx_t* retired : retired_ctxs_)
-		vgpu_destroy_context(retired);
-	retired_ctxs_.clear();
-	vgpu_destroy_context(vgctx); vgctx = 0;
-	vgpu_destroy_device(vgdev); vgdev = 0;
+	if (!approved) destroy_contexts();
 	if (device) {
 		SDL_DestroyGPUDevice(device);
 		device = nullptr;

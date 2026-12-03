@@ -106,6 +106,10 @@ vgui_render_target* vgui_render_target_create(vgui_context* owner,
 // Any widget that still displays the texture will draw nothing afterwards;
 // clear those bindings first (or destroy the widgets) for a clean shutdown.
 void vgui_render_target_destroy(vgui_render_target* target);
+// Managed callers retain the target and its borrowed CPU owner on false.
+// idle_confirmed is only for an immediately preceding successful device
+// idle proof, with no intervening work or open encoder on that device.
+bool vgui_render_target_try_destroy(vgui_render_target* target, bool idle_confirmed = false);
 
 // Recreates the FBO and updates the existing vgui_texture in place.  The
 // vgui_texture pointer and its image id stay stable.  Does NOT wait for GPU
@@ -144,10 +148,14 @@ int vgui_render_target_bytes_per_pixel(vgui_render_target* target);
 // buffer; waits for GPU idle).  `out` must hold width * height *
 // vgui_render_target_bytes_per_pixel(target) bytes; the layout is the
 // texture's native format, rows tightly packed top-to-bottom.  Returns the
-// number of bytes written, 0 on failure (and sets the target's error string).
+// number of bytes written, 0 on failure without modifying `out` (and sets the
+// target's error string).
 // Submit the passes you want to read back before calling this.
 size_t vgui_render_target_download(vgui_render_target* target, void* out,
 	size_t cap);
+
+// Owner-only: after confirming device idle, reclaim this device's resize flights.
+void vgui_render_target_retire_device(SDL_GPUDevice* device);
 
 // Rebinds a target to a different vgpu context (e.g. after
 // app_mgr::set_msaa_samples recreated the shared context).  Releases the

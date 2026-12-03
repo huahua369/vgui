@@ -30,6 +30,7 @@ struct vgui_render_target
 	vgpu_ctx_t* gpu_ctx = nullptr;
 
 	vgui_texture* texture = nullptr;
+	SDL_GPUTransferBuffer* held_download = nullptr;
 	ovg_ctx_cb* cb = nullptr;
 	rvg_t* vg = nullptr;
 
@@ -71,9 +72,8 @@ std::vector<vgui_render_target*>& live_targets()
 }
 
 // Async resize retirement: FBOs whose GPU work may still be in flight wait
-// on the fence captured from the last frame submission.  Entries are drained
-// at the start of every record (one per frame), at resize and at download
-// (which idles, so it drains fully).  Mirrors ovg's tex_free_fence pattern.
+// on the fence captured from the last frame submission. Polling and drainage
+// only touch the calling target's device.
 struct retired_fbo
 {
 	vg_fbo_t fbo;
@@ -87,24 +87,17 @@ std::vector<retired_fbo>& retired_fbos()
 	return list;
 }
 
-void drain_retired_fbos(bool wait_all)
+void drain_retired_fbos(SDL_GPUDevice* device, bool idle = false)
 {
 	auto& list = retired_fbos();
 	for (auto it = list.begin(); it != list.end();)
 	{
-		if (it->fence &&
-			!SDL_QueryGPUFence(it->device, it->fence))
+		if (it->device != device || (!idle && !SDL_QueryGPUFence(device, it->fence)))
 		{
-			if (!wait_all)
-			{
-				++it;
-				continue;
-			}
-			SDL_GPUFence* fences[1] = { it->fence };
-			SDL_WaitForGPUFences(it->device, true, fences, 1);
+			++it;
+			continue;
 		}
-		if (it->fence)
-			SDL_ReleaseGPUFence(it->device, it->fence);
+		SDL_ReleaseGPUFence(it->device, it->fence);
 		vgpu_destroy_fbo(&it->fbo);
 		it = list.erase(it);
 	}
@@ -200,6 +193,11 @@ int record_internal(vgui_render_target* target,
 		*out_data = {};
 	if (!target)
 		return 0;
+	if (!vgpu_context_accepts_work(target->gpu_ctx))
+	{
+		target->error = "GPU does not accept render target work";
+		return 0;
+	}
 	if (!out_data)
 	{
 		target->error = "out_data is NULL";
@@ -223,7 +221,7 @@ int record_internal(vgui_render_target* target,
 
 	// One drain per frame: release retired FBOs whose fence has signalled
 	// (async resize garbage collection).
-	drain_retired_fbos(false);
+	drain_retired_fbos(vgpu_context_device(target->gpu_ctx));
 
 	target->vg->width = target->width;
 	target->vg->height = target->height;
@@ -264,6 +262,11 @@ vgui_render_target* vgui_render_target_create(vgui_context* owner,
 	if (!gpu_ctx)
 	{
 		set_create_error("gpu context is NULL");
+		return nullptr;
+	}
+	if (!vgpu_context_accepts_work(gpu_ctx))
+	{
+		set_create_error("GPU does not accept render target work");
 		return nullptr;
 	}
 	if (!cb)
@@ -405,8 +408,25 @@ vgui_render_target* vgui_render_target_create(vgui_context* owner,
 
 void vgui_render_target_destroy(vgui_render_target* target)
 {
+	(void)vgui_render_target_try_destroy(target);
+}
+
+bool vgui_render_target_try_destroy(vgui_render_target* target, bool idle_confirmed)
+{
 	if (!target)
-		return;
+		return true;
+	if (!vgpu_context_cleanup_allowed(target->gpu_ctx))
+		return false;
+	if (vgpu_context_managed(target->gpu_ctx) && vgpu_current_command_buffer(target->gpu_ctx)) {
+		SDL_SetError("cannot destroy a render target during a GPU frame");
+		vgpu_seal_context(target->gpu_ctx, vgpu_fault::ambiguous, "GPU target destruction rejected");
+		return false;
+	}
+	// No submitted GPU work may still reference the FBO or native entry.
+	if (idle_confirmed || vgpu_wait_idle_checked(target->gpu_ctx))
+		drain_retired_fbos(vgpu_context_device(target->gpu_ctx), true);
+	else if (vgpu_seal_context(target->gpu_ctx, vgpu_fault::wait_failed, "GPU target destruction wait failed"))
+		return false;
 
 	{
 		auto& live = live_targets();
@@ -420,9 +440,8 @@ void vgui_render_target_destroy(vgui_render_target* target)
 		}
 	}
 
-	// No submitted GPU work may still reference the FBO or the native entry.
-	if (target->gpu_ctx)
-		vgpu_wait_idle(target->gpu_ctx);
+	if (target->held_download)
+		SDL_ReleaseGPUTransferBuffer(vgpu_context_device(target->gpu_ctx), target->held_download);
 
 	if (target->texture)
 	{
@@ -446,6 +465,7 @@ void vgui_render_target_destroy(vgui_render_target* target)
 
 	vgpu_destroy_fbo(&target->fbo);
 	delete target;
+	return true;
 }
 
 int vgui_render_target_resize(vgui_render_target* target, int width, int height)
@@ -459,9 +479,19 @@ int vgui_render_target_resize(vgui_render_target* target, int width, int height)
 	}
 	if (width == target->width && height == target->height)
 		return 1;
-	if (!target->gpu_ctx)
+	if (!vgpu_context_accepts_work(target->gpu_ctx))
 	{
-		target->error = "gpu context is NULL";
+		target->error = "GPU does not accept render target work";
+		return 0;
+	}
+
+	const bool retire_async = vgpu_has_frame_fence(target->gpu_ctx);
+	if (retire_async)
+		retired_fbos().reserve(retired_fbos().size() + 1);
+	else if (!vgpu_wait_idle_checked(target->gpu_ctx))
+	{
+		vgpu_seal_context(target->gpu_ctx, vgpu_fault::wait_failed, "GPU resize wait failed");
+		target->error = "failed to wait for previous render target work";
 		return 0;
 	}
 
@@ -491,7 +521,7 @@ int vgui_render_target_resize(vgui_render_target* target, int width, int height)
 		return 0;
 	}
 
-	drain_retired_fbos(false);
+	drain_retired_fbos(vgpu_context_device(target->gpu_ctx));
 	if (!vgui_sdl3_texture_update_native(target->texture, target->gpu_ctx,
 		vgpu_fbo_color_texture(&next), width, height, target->format))
 	{
@@ -506,17 +536,13 @@ int vgui_render_target_resize(vgui_render_target* target, int width, int height)
 	// fence there is either no prior submission at all (nothing can reference
 	// the old FBO) or an earlier retire consumed it -- fall back to an idle
 	// and destroy immediately in that case.
-	SDL_GPUFence* fence = vgpu_take_frame_fence(target->gpu_ctx);
-	if (fence)
+	if (retire_async)
 	{
-		retired_fbos().push_back({ target->fbo, fence,
+		retired_fbos().push_back({ target->fbo, vgpu_take_frame_fence(target->gpu_ctx),
 			vgpu_context_device(target->gpu_ctx) });
 	}
 	else
-	{
-		vgpu_wait_idle(target->gpu_ctx);
 		vgpu_destroy_fbo(&target->fbo);
-	}
 	target->fbo = next;
 	target->width = width;
 	target->height = height;
@@ -586,6 +612,11 @@ size_t vgui_render_target_download(vgui_render_target* target, void* out,
 {
 	if (!target)
 		return 0;
+	if (!vgpu_context_accepts_work(target->gpu_ctx))
+	{
+		target->error = "GPU does not accept download work";
+		return 0;
+	}
 	const int bpp = vgui_render_target_bytes_per_pixel(target);
 	const size_t want = (size_t)target->width * (size_t)target->height *
 		(size_t)(bpp > 0 ? bpp : 0);
@@ -598,6 +629,13 @@ size_t vgui_render_target_download(vgui_render_target* target, void* out,
 	if (!device || !vgpu_fbo_color_texture(&target->fbo))
 	{
 		target->error = "download requires a gpu context and color texture";
+		return 0;
+	}
+	if (vgpu_context_managed(target->gpu_ctx) && vgpu_current_command_buffer(target->gpu_ctx))
+	{
+		target->error = "cannot download during a GPU frame";
+		SDL_SetError("cannot download during a GPU frame");
+		vgpu_seal_context(target->gpu_ctx, vgpu_fault::ambiguous, "GPU download rejected");
 		return 0;
 	}
 
@@ -620,6 +658,16 @@ size_t vgui_render_target_download(vgui_render_target* target, void* out,
 		return 0;
 	}
 	SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
+	if (!copy)
+	{
+		const bool cancelled = SDL_CancelGPUCommandBuffer(cmd);
+		if (!cancelled && vgpu_seal_context(target->gpu_ctx, vgpu_fault::ambiguous, "GPU download cancellation failed"))
+			target->held_download = transfer;
+		else
+			SDL_ReleaseGPUTransferBuffer(device, transfer);
+		target->error = "failed to begin the GPU download copy";
+		return 0;
+	}
 	SDL_GPUTextureRegion src = {};
 	src.texture = vgpu_fbo_color_texture(&target->fbo);
 	src.w = (Uint32)target->width;
@@ -632,8 +680,24 @@ size_t vgui_render_target_download(vgui_render_target* target, void* out,
 	dst.rows_per_layer = 0;
 	SDL_DownloadFromGPUTexture(copy, &src, &dst);
 	SDL_EndGPUCopyPass(copy);
-	SDL_SubmitGPUCommandBuffer(cmd);
-	vgpu_wait_idle(target->gpu_ctx);
+	if (!SDL_SubmitGPUCommandBuffer(cmd))
+	{
+		if (vgpu_seal_context(target->gpu_ctx, vgpu_fault::ambiguous, "GPU download submission failed"))
+			target->held_download = transfer;
+		else
+			SDL_ReleaseGPUTransferBuffer(device, transfer);
+		target->error = "failed to submit GPU download";
+		return 0;
+	}
+	if (!vgpu_wait_idle_checked(target->gpu_ctx))
+	{
+		if (vgpu_seal_context(target->gpu_ctx, vgpu_fault::wait_failed, "GPU download wait failed"))
+			target->held_download = transfer;
+		else
+			SDL_ReleaseGPUTransferBuffer(device, transfer);
+		target->error = "failed to wait for GPU download";
+		return 0;
+	}
 
 	void* mapped = SDL_MapGPUTransferBuffer(device, transfer, false);
 	if (!mapped)
@@ -645,28 +709,40 @@ size_t vgui_render_target_download(vgui_render_target* target, void* out,
 	std::memcpy(out, mapped, want);
 	SDL_UnmapGPUTransferBuffer(device, transfer);
 	SDL_ReleaseGPUTransferBuffer(device, transfer);
-	// The idle wait above signalled every fence: full retirement drain.
-	drain_retired_fbos(true);
+	drain_retired_fbos(device, true);
 	target->error.clear();
 	return want;
+}
+
+void vgui_render_target_retire_device(SDL_GPUDevice* device)
+{
+	drain_retired_fbos(device, true);
 }
 
 int vgui_render_target_rebuild(vgui_render_target* target,
 	vgpu_ctx_t* new_ctx)
 {
-	if (!target || !new_ctx)
+	if (!target || !vgpu_context_accepts_work(new_ctx) ||
+		!vgpu_context_accepts_work(target->gpu_ctx))
 		return 0;
 	if (target->gpu_ctx == new_ctx)
 		return 1;	// already bound: nothing to do
 
 	vgpu_ctx_t* old_ctx = target->gpu_ctx;
+	if (vgpu_context_managed(old_ctx) && vgpu_current_command_buffer(old_ctx)) {
+		SDL_SetError("cannot rebuild a render target during a GPU frame");
+		vgpu_seal_context(old_ctx, vgpu_fault::ambiguous, "GPU target rebuild rejected");
+		return 0;
+	}
+	if (vgpu_wait_idle_checked(old_ctx))
+		drain_retired_fbos(vgpu_context_device(old_ctx), true);
+	else if (vgpu_seal_context(old_ctx, vgpu_fault::wait_failed, "GPU target rebuild wait failed"))
+		return 0;
 	// Release the native bridge while the old context is still alive; the
 	// follow-up update_native then takes the fresh-registration branch
 	// (update_native refuses to rebind across contexts).
 	if (target->texture && target->texture->release_native)
 		target->texture->release_native(target->texture);
-	if (old_ctx)
-		vgpu_wait_idle(old_ctx);	// idle here too for standalone callers
 
 	// Build the replacement first.  On failure the target still moves to
 	// new_ctx (the old context may be dying) and is marked unusable.

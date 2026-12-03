@@ -79,6 +79,18 @@ struct vg_fbo_t {
 vgpu_device_t* vgpu_create_device(SDL_GPUDevice* gpu_device);
 void vgpu_destroy_device(vgpu_device_t* device);
 
+// Opt-in for a single-threaded host that owns the SDL device and its contexts.
+// A managed bootstrap failure can return a sealed wrapper: the owner must
+// query it before admitting work and retain it until safe retirement or exit.
+// An ambiguous submission/cancellation must never enter ordinary teardown.
+vgpu_device_t* vgpu_create_device(SDL_GPUDevice* gpu_device, bool managed);
+enum class vgpu_fault { none, wait_failed, ambiguous };
+vgpu_fault vgpu_device_fault(const vgpu_device_t* device);
+bool vgpu_device_accepts_work(const vgpu_device_t* device);
+bool vgpu_device_cleanup_allowed(const vgpu_device_t* device);
+bool vgpu_device_retirement_approved(const vgpu_device_t* device);
+bool vgpu_prepare_device_retirement(vgpu_device_t* device);
+
 // Context: owns pipelines, the texture table, GPU buffers and the current
 // command buffer.  depth_format is kept for call-site compatibility; the UI
 // pass itself never uses depth.  Offscreen FBOs may carry a depth attachment
@@ -158,12 +170,18 @@ SDL_GPUTextureFormat vgpu_color_format(vgpu_ctx_t* ctx);
 // The SDL_GPUDevice the context renders on.  Backend helpers that need raw
 // device operations (e.g. texture readback transfer buffers) use it.
 SDL_GPUDevice* vgpu_context_device(vgpu_ctx_t* ctx);
+bool vgpu_context_accepts_work(const vgpu_ctx_t* ctx);
+bool vgpu_context_cleanup_allowed(const vgpu_ctx_t* ctx);
+bool vgpu_context_managed(const vgpu_ctx_t* ctx);
+// Returns true when the managed owner takes over resources on failure.
+bool vgpu_seal_context(vgpu_ctx_t* ctx, vgpu_fault fault, const char* operation);
 
 // Takes ownership of the most recent frame-submission fence (nullptr when
 // none is pending).  Since submissions on one queue complete in order, the
 // fence being signalled guarantees every earlier submission finished --
 // retire queues use it to defer resource destruction without idling.
 // The caller releases the fence with SDL_ReleaseGPUFence(device, fence).
+bool vgpu_has_frame_fence(const vgpu_ctx_t* ctx);
 SDL_GPUFence* vgpu_take_frame_fence(vgpu_ctx_t* ctx);
 
 // MSAA sample count the context was actually created with: the requested value
@@ -207,4 +225,9 @@ void vgpu_blit_texture(vgpu_ctx_t* ctx, SDL_GPUTexture* dst, int dst_w,
 // blit -> LOAD); offscreen FBOs rewritten every frame should set
 // vg_fbo_t::cycle_target.
 void vgpu_render_frame(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_t count);
+// On an idle encoder, submit one offscreen pass and wait for its own flight.
+// This acknowledges the pass submission, not the completeness of each draw.
+bool vgpu_render_offscreen_wait(vgpu_ctx_t* ctx, ovg_draw_data_t* data);
+// Waits and collects retired color tiles. True only after confirmed GPU idle.
+bool vgpu_wait_idle_checked(vgpu_ctx_t* ctx);
 void vgpu_wait_idle(vgpu_ctx_t* ctx);

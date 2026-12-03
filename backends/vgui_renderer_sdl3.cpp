@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <new>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -247,6 +248,7 @@ struct vg_pipeline_set {
 };
 
 struct gpu_buffer_t {
+	enum class allocation { ready, failed, wait_failed };
 	SDL_GPUBuffer* buffer = nullptr;
 	size_t capacity = 0;
 
@@ -258,16 +260,17 @@ struct gpu_buffer_t {
 		capacity = 0;
 	}
 
-	bool ensure(SDL_GPUDevice* device, size_t size, SDL_GPUBufferUsageFlags usage)
+	allocation ensure(SDL_GPUDevice* device, size_t size, SDL_GPUBufferUsageFlags usage, bool managed)
 	{
 		if (size == 0)
-			return true;
+			return allocation::ready;
 		if (buffer && capacity >= size)
-			return true;
+			return allocation::ready;
 
 		if (buffer) {
 			// 仅在新旧缓冲尺寸跨越一帧时重建；等待 GPU 完成后释放旧句柄。
-			SDL_WaitForGPUIdle(device);
+			if (!SDL_WaitForGPUIdle(device) && managed)
+				return allocation::wait_failed;
 			SDL_ReleaseGPUBuffer(device, buffer);
 			buffer = nullptr;
 			capacity = 0;
@@ -279,10 +282,10 @@ struct gpu_buffer_t {
 		buffer = SDL_CreateGPUBuffer(device, &info);
 		if (!buffer) {
 			SDL_LogError(SDL_LOG_CATEGORY_GPU, "vgui: failed to create GPU buffer: %s", SDL_GetError());
-			return false;
+			return allocation::failed;
 		}
 		capacity = info.size;
-		return true;
+		return allocation::ready;
 	}
 };
 
@@ -315,19 +318,26 @@ struct fx_result_t {
 	SDL_GPUGraphicsPipeline* pipeline = nullptr; // borrowed from the context cache
 };
 
+enum class gpu_stop { none, wait_failed, ambiguous, scoped_atlas };
+
 struct vgpu_device_t {
 	SDL_GPUDevice* gpu_device = nullptr;
-	std::atomic_bool scoped_atlas_device_failed{false};
+	std::atomic<gpu_stop> stopped{gpu_stop::none};
+	bool managed = false;
+	bool retirement_approved = false;
+	vgpu_ctx_t* managed_contexts = nullptr;
 	SDL_GPUShader* vg_vert = nullptr;
 	SDL_GPUShader* vg_frag = nullptr;
 	SDL_GPUShader* geom_vert = nullptr;
 	SDL_GPUShader* geom_frag = nullptr;
 	vgpu_texture_t* empty_texture = nullptr;
+	SDL_GPUTransferBuffer* bootstrap_transfer = nullptr;
 	ovg_sdl3_color_tiles::retirement* retired_color_tiles = nullptr;
 };
 
 struct vgpu_ctx_t {
 	vgpu_device_t* device = nullptr;
+	vgpu_ctx_t* next_managed = nullptr;
 	SDL_GPUTextureFormat color_format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 	SDL_GPUSampleCount samples = SDL_GPU_SAMPLECOUNT_1;
 
@@ -397,6 +407,26 @@ struct vgpu_ctx_t {
 };
 
 namespace {
+
+void stop_gpu(vgpu_device_t* device, gpu_stop reason, const char* operation)
+{
+	auto previous = device->stopped.load();
+	while (previous == gpu_stop::none ||
+		(previous == gpu_stop::wait_failed && reason != gpu_stop::wait_failed)) {
+		if (device->stopped.compare_exchange_weak(previous, reason)) {
+			if (previous == gpu_stop::none && operation)
+				SDL_LogError(SDL_LOG_CATEGORY_GPU, "%s: %s", operation, SDL_GetError());
+			return;
+		}
+	}
+}
+
+bool reject_render(vgpu_device_t* device)
+{
+	if (device->stopped == gpu_stop::scoped_atlas)
+		ovg_atlas_rebuild_error();
+	return device->stopped != gpu_stop::none || device->retirement_approved;
+}
 
 // ---------------------------------------------------------------------------
 // 帧提交栅栏与暂存槽位
@@ -489,12 +519,15 @@ void quarantine_atlas_staging(vgpu_ctx_t* ctx)
 	const auto detached = std::exchange(ctx->staging_frame, {});
 	ctx->scoped_atlases.quarantine_staging(std::count_if(detached.begin(), detached.end(),
 		[ctx](uint32_t index) { return ctx->staging[index].busy; }));
-	ctx->device->scoped_atlas_device_failed = true;
+	stop_gpu(ctx->device, gpu_stop::scoped_atlas, nullptr);
 }
 
 bool submit_with_fence(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, bool atlas_frame = false)
 {
 	staging_collect(ctx);
+	// A live managed fence must not be lost to vector growth after submission.
+	if (ctx->device->managed)
+		ctx->staging_flights.reserve(ctx->staging_flights.size() + 1);
 	SDL_GPUFence* fence =
 		SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
 	if (atlas_frame) ctx->scoped_atlases.note_submit(fence != nullptr);
@@ -505,6 +538,10 @@ bool submit_with_fence(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, bool atlas_fr
 			quarantine_atlas_staging(ctx);
 			return ovg_atlas_rebuild_error();
 		}
+		if (ctx->device->managed) {
+			stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU frame submission failed");
+			return false;
+		}
 		staging_release_frame(ctx);
 		return false;
 	}
@@ -514,6 +551,14 @@ bool submit_with_fence(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, bool atlas_fr
 	ctx->staging_frame.clear();
 	ctx->last_frame_fence = fence;
 	return true;
+}
+
+void cancel_frame(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd)
+{
+	if (!SDL_CancelGPUCommandBuffer(cmd) && ctx->device->managed)
+		stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU frame cancellation failed");
+	else
+		staging_release_frame(ctx);
 }
 
 // ---------------------------------------------------------------------------
@@ -615,40 +660,54 @@ vgpu_texture_t* create_empty_texture(vgpu_device_t* device)
 	auto* texture = create_texture(device, 1, 1,
 		SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
 		SDL_GPU_TEXTUREUSAGE_SAMPLER);
-	if (!texture)
+	if (!texture) {
+		// SDL's Vulkan CreateTexture can fail on its internal transition
+		// submit. The public null result does not identify that case.
+		if (device->managed)
+			stop_gpu(device, gpu_stop::ambiguous, "GPU bootstrap texture creation failed");
 		return nullptr;
+	}
+
+	const auto abandon_upload = [device, texture](SDL_GPUTransferBuffer* transfer) -> vgpu_texture_t* {
+		// The SDL texture was already created, which may have submitted its
+		// Vulkan layout transition even when our own upload never started.
+		if (device->managed && !SDL_WaitForGPUIdle(device->gpu_device)) {
+			device->bootstrap_transfer = transfer;
+			stop_gpu(device, gpu_stop::wait_failed, "GPU bootstrap cleanup wait failed");
+			return texture;
+		}
+		if (transfer) SDL_ReleaseGPUTransferBuffer(device->gpu_device, transfer);
+		destroy_texture(texture);
+		return nullptr;
+	};
 
 	const uint32_t white = 0xFFFFFFFFu;
 	SDL_GPUTransferBufferCreateInfo transfer_info = {};
 	transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
 	transfer_info.size = sizeof(white);
 	SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device->gpu_device, &transfer_info);
-	if (!transfer) {
-		destroy_texture(texture);
-		return nullptr;
-	}
+	if (!transfer) return abandon_upload(nullptr);
 
 	void* mapped = SDL_MapGPUTransferBuffer(device->gpu_device, transfer, false);
-	if (!mapped) {
-		SDL_ReleaseGPUTransferBuffer(device->gpu_device, transfer);
-		destroy_texture(texture);
-		return nullptr;
-	}
+	if (!mapped) return abandon_upload(transfer);
 	std::memcpy(mapped, &white, sizeof(white));
 	SDL_UnmapGPUTransferBuffer(device->gpu_device, transfer);
 
 	SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device->gpu_device);
 	if (!cmd) {
-		SDL_ReleaseGPUTransferBuffer(device->gpu_device, transfer);
-		destroy_texture(texture);
-		return nullptr;
+		if (!device->managed) return abandon_upload(transfer);
+		device->bootstrap_transfer = transfer;
+		stop_gpu(device, gpu_stop::ambiguous, "GPU bootstrap command acquisition failed");
+		return texture;
 	}
 	SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
 	if (!copy) {
-		SDL_CancelGPUCommandBuffer(cmd);
-		SDL_ReleaseGPUTransferBuffer(device->gpu_device, transfer);
-		destroy_texture(texture);
-		return nullptr;
+		if (!SDL_CancelGPUCommandBuffer(cmd) && device->managed) {
+			device->bootstrap_transfer = transfer;
+			stop_gpu(device, gpu_stop::ambiguous, "GPU bootstrap cancellation failed");
+			return texture; // Owned by the sealed wrapper, not available for rendering.
+		}
+		return abandon_upload(transfer);
 	}
 	SDL_GPUTextureTransferInfo src = {};
 	src.transfer_buffer = transfer;
@@ -662,8 +721,16 @@ vgpu_texture_t* create_empty_texture(vgpu_device_t* device)
 	dst.d = 1;
 	SDL_UploadToGPUTexture(copy, &src, &dst, false);
 	SDL_EndGPUCopyPass(copy);
-	SDL_SubmitGPUCommandBuffer(cmd);
-	SDL_WaitForGPUIdle(device->gpu_device);
+	if (!SDL_SubmitGPUCommandBuffer(cmd) && device->managed) {
+		device->bootstrap_transfer = transfer;
+		stop_gpu(device, gpu_stop::ambiguous, "GPU bootstrap submission failed");
+		return texture;
+	}
+	if (!SDL_WaitForGPUIdle(device->gpu_device) && device->managed) {
+		device->bootstrap_transfer = transfer;
+		stop_gpu(device, gpu_stop::wait_failed, "GPU bootstrap wait failed");
+		return texture;
+	}
 	SDL_ReleaseGPUTransferBuffer(device->gpu_device, transfer);
 	return texture;
 }
@@ -1112,9 +1179,15 @@ void upload_buffers(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 		ibo_bytes = align_up(ibo_bytes, 4);
 	}
 
-	if (!ctx->vbo.ensure(ctx->device->gpu_device, vbo_bytes, SDL_GPU_BUFFERUSAGE_VERTEX))
+	const auto ensure = [ctx](gpu_buffer_t& buffer, size_t bytes, SDL_GPUBufferUsageFlags usage) {
+		const auto result = buffer.ensure(ctx->device->gpu_device, bytes, usage, ctx->device->managed);
+		if (result == gpu_buffer_t::allocation::wait_failed)
+			stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU buffer growth wait failed with an open command");
+		return result == gpu_buffer_t::allocation::ready;
+	};
+	if (!ensure(ctx->vbo, vbo_bytes, SDL_GPU_BUFFERUSAGE_VERTEX))
 		return;
-	if (!ctx->ibo.ensure(ctx->device->gpu_device, ibo_bytes, SDL_GPU_BUFFERUSAGE_INDEX))
+	if (!ensure(ctx->ibo, ibo_bytes, SDL_GPU_BUFFERUSAGE_INDEX))
 		return;
 	if (vbo_bytes == 0 && ibo_bytes == 0)
 		return;
@@ -2147,11 +2220,23 @@ bool ensure_swapchain(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, vg_fbo_t* fbo,
 	const bool ok = wait
 		? SDL_WaitAndAcquireGPUSwapchainTexture(cmd, fbo->window, &swapchain, &width, &height)
 		: SDL_AcquireGPUSwapchainTexture(cmd, fbo->window, &swapchain, &width, &height);
-	if (!ok || !swapchain || width == 0 || height == 0)
+	if (!ok || !swapchain)
 		return false;
+	if (width == 0 || height == 0) {
+		if (ctx->device->managed) {
+			ctx->swapchain_acquired = true;
+			SDL_SetError("acquired a swapchain texture without a drawable size");
+			stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU swapchain unusable");
+		}
+		return false;
+	}
 
 	if (width != fbo->width || height != fbo->height) {
-		SDL_WaitForGPUSwapchain(ctx->device->gpu_device, fbo->window);
+		if (!SDL_WaitForGPUSwapchain(ctx->device->gpu_device, fbo->window) && ctx->device->managed) {
+			ctx->swapchain_acquired = true;
+			stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU swapchain resize wait failed");
+			return false;
+		}
 		vgpu_reset_fbo(fbo, static_cast<int>(width), static_cast<int>(height));
 	}
 	fbo->swapchain = swapchain;
@@ -2168,11 +2253,17 @@ bool ensure_swapchain(vgpu_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, vg_fbo_t* fbo,
 
 vgpu_device_t* vgpu_create_device(SDL_GPUDevice* gpu_device)
 {
+	return vgpu_create_device(gpu_device, false);
+}
+
+vgpu_device_t* vgpu_create_device(SDL_GPUDevice* gpu_device, bool managed)
+{
 	if (!gpu_device)
 		return nullptr;
 
 	auto* device = new vgpu_device_t();
 	device->gpu_device = gpu_device;
+	device->managed = managed;
 	device->retired_color_tiles = ovg_sdl3_color_tiles::retirement::attach(gpu_device);
 
 	device->vg_vert = compile_shader(gpu_device, SDL_GPU_SHADERSTAGE_VERTEX,
@@ -2185,12 +2276,18 @@ vgpu_device_t* vgpu_create_device(SDL_GPUDevice* gpu_device)
 		a_base3d_frag, sizeof(a_base3d_frag), 1, 0, 0, 0);
 
 	if (!device->vg_vert || !device->vg_frag || !device->geom_vert || !device->geom_frag) {
+		// Only CPU-side shader handles were created; no command is in flight.
+		device->retirement_approved = managed;
 		vgpu_destroy_device(device);
 		return nullptr;
 	}
 
 	device->empty_texture = create_empty_texture(device);
 	if (!device->empty_texture) {
+		if (device->managed && vgpu_device_fault(device) != vgpu_fault::none)
+			return device;
+		// A managed pre-submit failure returned null only after proving idle.
+		device->retirement_approved = managed;
 		vgpu_destroy_device(device);
 		return nullptr;
 	}
@@ -2199,12 +2296,16 @@ vgpu_device_t* vgpu_create_device(SDL_GPUDevice* gpu_device)
 
 void vgpu_destroy_device(vgpu_device_t* device)
 {
-	if (!device)
+	if (!device || !vgpu_device_cleanup_allowed(device))
 		return;
 	if (device->gpu_device) {
-		if (device->retired_color_tiles) device->retired_color_tiles->detach(device->gpu_device);
+		if (device->retirement_approved) {
+			if (device->retired_color_tiles) device->retired_color_tiles->reclaim_idle(device->gpu_device);
+		} else if (device->retired_color_tiles) device->retired_color_tiles->detach(device->gpu_device);
 		else SDL_WaitForGPUIdle(device->gpu_device);
 	}
+	if (device->bootstrap_transfer)
+		SDL_ReleaseGPUTransferBuffer(device->gpu_device, device->bootstrap_transfer);
 	if (device->empty_texture) {
 		destroy_texture(device->empty_texture);
 		device->empty_texture = nullptr;
@@ -2222,13 +2323,70 @@ void vgpu_destroy_device(vgpu_device_t* device)
 	delete device;
 }
 
+bool vgpu_device_retirement_approved(const vgpu_device_t* device)
+{
+	return device && device->retirement_approved;
+}
+
+vgpu_fault vgpu_device_fault(const vgpu_device_t* device)
+{
+	if (!device || device->stopped == gpu_stop::none)
+		return vgpu_fault::none;
+	return device->stopped == gpu_stop::wait_failed
+		? vgpu_fault::wait_failed : vgpu_fault::ambiguous;
+}
+
+bool vgpu_device_accepts_work(const vgpu_device_t* device)
+{
+	return device && device->gpu_device && !device->retirement_approved &&
+		(!device->managed || vgpu_device_fault(device) == vgpu_fault::none);
+}
+
+bool vgpu_device_cleanup_allowed(const vgpu_device_t* device)
+{
+	if (!device || !device->managed)
+		return true;
+	const auto fault = vgpu_device_fault(device);
+	return fault == vgpu_fault::none ||
+		(fault == vgpu_fault::wait_failed && device->retirement_approved);
+}
+
+bool vgpu_prepare_device_retirement(vgpu_device_t* device)
+{
+	if (!device || !device->managed || vgpu_device_fault(device) == vgpu_fault::ambiguous)
+		return false;
+	if (device->retirement_approved)
+		return true;
+	for (auto* ctx = device->managed_contexts; ctx; ctx = ctx->next_managed) {
+		if (ctx->current_cmd || ctx->pass || ctx->swapchain_acquired) {
+			stop_gpu(device, gpu_stop::ambiguous, nullptr);
+			return false;
+		}
+	}
+	if (!SDL_WaitForGPUIdle(device->gpu_device)) {
+		stop_gpu(device, gpu_stop::wait_failed, "GPU retirement wait failed");
+		return false;
+	}
+	device->retirement_approved = true;
+	// Return all of the contexts' borrowed submission fences before the
+	// owner destroys retained targets and the resources referenced by them.
+	for (auto* ctx = device->managed_contexts; ctx; ctx = ctx->next_managed) {
+		for (auto& flight : ctx->staging_flights) {
+			if (flight.fence) SDL_ReleaseGPUFence(device->gpu_device, flight.fence);
+			flight.fence = nullptr;
+		}
+		ctx->last_frame_fence = nullptr;
+	}
+	return true;
+}
+
 vgpu_ctx_t* vgpu_create_context(vgpu_device_t* device,
 	SDL_GPUTextureFormat color_format,
 	SDL_GPUTextureFormat depth_format,
 	SDL_GPUSampleCount samples)
 {
 	(void)depth_format;
-	if (!device || !device->gpu_device)
+	if (!vgpu_device_accepts_work(device))
 		return nullptr;
 
 	if (color_format == SDL_GPU_TEXTUREFORMAT_INVALID)
@@ -2264,15 +2422,26 @@ vgpu_ctx_t* vgpu_create_context(vgpu_device_t* device,
 	// 特效管线是可选增强：探测失败就保持关闭，不让整个上下文建不起来。
 	create_fx_resources(ctx);
 	ctx->textures[0] = device->empty_texture;
+	if (device->managed) {
+		ctx->next_managed = device->managed_contexts;
+		device->managed_contexts = ctx;
+	}
 	return ctx;
 }
 
 void vgpu_destroy_context(vgpu_ctx_t* ctx)
 {
-	if (!ctx)
+	if (!ctx || !vgpu_context_cleanup_allowed(ctx))
 		return;
 
 	SDL_GPUDevice* device = ctx->device ? ctx->device->gpu_device : nullptr;
+	if (ctx->device && ctx->device->managed) {
+		auto** link = &ctx->device->managed_contexts;
+		while (*link && *link != ctx)
+			link = &(*link)->next_managed;
+		if (*link)
+			*link = ctx->next_managed;
+	}
 
 	if (ctx->pass) {
 		SDL_EndGPURenderPass(ctx->pass);
@@ -2286,7 +2455,8 @@ void vgpu_destroy_context(vgpu_ctx_t* ctx)
 		ctx->current_cmd = nullptr;
 	}
 	ctx->swapchain_acquired = false;
-	if (device) ctx->color_tiles.close(device, ctx->device->retired_color_tiles);
+	if (device) ctx->color_tiles.close(device, ctx->device->retired_color_tiles, true,
+		ctx->device->retirement_approved);
 	ctx->scoped_atlases.clear(destroy_texture);
 
 	for (SDL_GPUGraphicsPipeline* pipeline : ctx->vg_pipelines) {
@@ -2364,6 +2534,8 @@ vg_fbo_t vgpu_create_fbo(vgpu_ctx_t* ctx, int width, int height,
 	SDL_Window* window, int depth, SDL_GPUTextureFormat color_format,
 	int sample_count)
 {
+	if (!vgpu_context_accepts_work(ctx))
+		return {};
 	vg_fbo_t fbo = {};
 	fbo.ctx = ctx;
 	fbo.window = window;
@@ -2488,7 +2660,7 @@ bool vgpu_colr_target_eligible(vg_fbo_t* fbo, bool srgb_byte_blend)
 
 static bool vgpu_render_frame_impl(vgpu_ctx_t*, ovg_draw_data_t*, size_t,
 	bool scoped, bool fail_upload, rvg_t* atlas_canvas = nullptr, ovg_text_gradient_frame_metrics* metrics = nullptr,
-	ovg_text_atlas_draw_counts* masks = nullptr);
+	ovg_text_atlas_draw_counts* masks = nullptr, bool require_pass = false);
 
 static bool submit_offscreen_frame(ovg_draw_data_t& data, bool fail_upload, rvg_t* atlas_canvas = nullptr,
 	ovg_text_gradient_frame_metrics* metrics = nullptr, ovg_text_atlas_draw_counts* masks = nullptr,
@@ -2507,6 +2679,8 @@ void vgpu_colr_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
 	void (*draw)(void*, rvg_t*), void* user, const ovg_colr_sdl3_observer* observer)
 {
 	if (!rvg || !draw)
+		return;
+	if (fbo && fbo->ctx && !vgpu_context_accepts_work(fbo->ctx))
 		return;
 
 	retained_offscreen_fbo retained(fbo);
@@ -2537,8 +2711,8 @@ static bool render_text_gradient(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend
 	ovg_text_atlas_draw_counts* masks = nullptr, const ovg_text_atlas_test_options* atlas_options = nullptr)
 {
 	if (!rvg || !draw) return false;
-	if (fbo && fbo->ctx && fbo->ctx->device && fbo->ctx->device->scoped_atlas_device_failed)
-		return ovg_atlas_rebuild_error();
+	if (fbo && fbo->ctx && fbo->ctx->device && reject_render(fbo->ctx->device))
+		return false;
 
 	retained_offscreen_fbo retained(fbo);
 	auto* target = retained.get();
@@ -2623,7 +2797,7 @@ SDL_GPUSampleCount vgpu_fbo_samples(vg_fbo_t* fbo)
 int vgpu_supports_color_format(vgpu_ctx_t* ctx, SDL_GPUTextureFormat format,
 	SDL_GPUSampleCount samples)
 {
-	if (!ctx || !ctx->device || !ctx->device->gpu_device ||
+	if (!vgpu_context_accepts_work(ctx) ||
 		format == SDL_GPU_TEXTUREFORMAT_INVALID)
 		return 0;
 	if (!SDL_GPUTextureSupportsFormat(ctx->device->gpu_device, format,
@@ -2644,10 +2818,8 @@ int vgpu_effects_supported(vgpu_ctx_t* ctx)
 
 SDL_GPUCommandBuffer* vgpu_current_command_buffer(vgpu_ctx_t* ctx)
 {
-	if (ctx && ctx->device && ctx->device->scoped_atlas_device_failed) {
-		ovg_atlas_rebuild_error();
+	if (ctx && ctx->device && reject_render(ctx->device))
 		return nullptr;
-	}
 	return ctx ? ctx->current_cmd : nullptr;
 }
 
@@ -2661,9 +2833,39 @@ SDL_GPUDevice* vgpu_context_device(vgpu_ctx_t* ctx)
 	return (ctx && ctx->device) ? ctx->device->gpu_device : nullptr;
 }
 
+bool vgpu_context_accepts_work(const vgpu_ctx_t* ctx)
+{
+	return ctx && vgpu_device_accepts_work(ctx->device);
+}
+
+bool vgpu_context_cleanup_allowed(const vgpu_ctx_t* ctx)
+{
+	return !ctx || vgpu_device_cleanup_allowed(ctx->device);
+}
+
+bool vgpu_context_managed(const vgpu_ctx_t* ctx)
+{
+	return ctx && ctx->device->managed;
+}
+
+bool vgpu_seal_context(vgpu_ctx_t* ctx, vgpu_fault fault, const char* operation)
+{
+	if (!ctx || !ctx->device->managed || fault == vgpu_fault::none)
+		return false;
+	stop_gpu(ctx->device, fault == vgpu_fault::wait_failed &&
+		!ctx->current_cmd && !ctx->pass && !ctx->swapchain_acquired
+		? gpu_stop::wait_failed : gpu_stop::ambiguous, operation);
+	return true;
+}
+
+bool vgpu_has_frame_fence(const vgpu_ctx_t* ctx)
+{
+	return vgpu_context_accepts_work(ctx) && ctx->last_frame_fence != nullptr;
+}
+
 SDL_GPUFence* vgpu_take_frame_fence(vgpu_ctx_t* ctx)
 {
-	if (!ctx || !ctx->last_frame_fence)
+	if (!vgpu_has_frame_fence(ctx))
 		return nullptr;
 	SDL_GPUFence* fence = ctx->last_frame_fence;
 	// 所有权转交给调用方（resize 退休队列）：对应 flight 保留槽位，之后由
@@ -2707,7 +2909,7 @@ void vgpu_destroy_fbo(vg_fbo_t* fbo)
 bool vgpu_texture_init_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
 	SDL_GPUTexture* texture, int width, int height, SDL_GPUTextureFormat format)
 {
-	if (!ctx || !ctx->device || !tex || !texture || width <= 0 || height <= 0 ||
+	if (!vgpu_context_accepts_work(ctx) || !tex || !texture || width <= 0 || height <= 0 ||
 		format == SDL_GPU_TEXTUREFORMAT_INVALID)
 		return false;
 	if (tex->image.id != 0)
@@ -2743,7 +2945,7 @@ bool vgpu_texture_init_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
 bool vgpu_texture_update_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
 	SDL_GPUTexture* texture, int width, int height, SDL_GPUTextureFormat format)
 {
-	if (!ctx || !tex || tex->image.id == 0 || !texture || width <= 0 || height <= 0 ||
+	if (!vgpu_context_accepts_work(ctx) || !tex || tex->image.id == 0 || !texture || width <= 0 || height <= 0 ||
 		format == SDL_GPU_TEXTUREFORMAT_INVALID)
 		return false;
 	auto it = ctx->textures.find(tex->image.id);
@@ -2762,15 +2964,13 @@ bool vgpu_texture_update_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
 }
 
 void vgpu_blit_texture(vgpu_ctx_t* ctx, SDL_GPUTexture* dst, int dst_w,
-	int dst_h, SDL_GPUTexture* src, int src_w, int src_h)
+	int dst_h, SDL_GPUTexture* src, int src_w, int src_h) try
 {
 	if (!ctx || !ctx->device || !ctx->device->gpu_device ||
 		!dst || !src || dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0)
 		return;
-	if (ctx->device->scoped_atlas_device_failed) {
-		ovg_atlas_rebuild_error();
+	if (reject_render(ctx->device))
 		return;
-	}
 
 	SDL_GPUBlitInfo blit = {};
 	blit.source.texture = src;
@@ -2788,6 +2988,12 @@ void vgpu_blit_texture(vgpu_ctx_t* ctx, SDL_GPUTexture* dst, int dst_w,
 	SDL_BlitGPUTexture(cmd, &blit);
 	// BlitGPUTexture 只编码：此处提交。fence 供后续 retire 队列使用。
 	submit_with_fence(ctx, cmd);
+}
+catch (const std::bad_alloc&)
+{
+	if (!ctx->device->managed) throw;
+	SDL_SetError("out of memory while encoding or submitting a GPU blit");
+	stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU blit interrupted");
 }
 
 void vgpu_texture_fini_native(vgpu_ctx_t* ctx, ovg_texture_t* tex)
@@ -2809,7 +3015,7 @@ void vgpu_texture_fini_native(vgpu_ctx_t* ctx, ovg_texture_t* tex)
 
 void vgpu_reset_fbo(vg_fbo_t* fbo, int width, int height)
 {
-	if (!fbo || !fbo->ctx)
+	if (!fbo || !vgpu_context_accepts_work(fbo->ctx))
 		return;
 
 	vgpu_ctx_t* ctx = fbo->ctx;
@@ -2853,23 +3059,23 @@ void vgpu_reset_fbo(vg_fbo_t* fbo, int width, int height)
 	}
 }
 
-int vgpu_acquire_swapchain(vgpu_ctx_t* ctx, vg_fbo_t* fbo, int count, bool wait)
+int vgpu_acquire_swapchain(vgpu_ctx_t* ctx, vg_fbo_t* fbo, int count, bool wait) try
 {
 	if (!ctx || !ctx->device || !ctx->device->gpu_device || !fbo || count < 1)
 		return 0;
-	if (ctx->device->scoped_atlas_device_failed)
-		return ovg_atlas_rebuild_error();
+	if (reject_render(ctx->device))
+		return 0;
 
 	SDL_GPUDevice* device = ctx->device->gpu_device;
 	if (ctx->current_cmd) {
 		if (ctx->swapchain_acquired)
 			submit_with_fence(ctx, ctx->current_cmd);
-		else {
-			staging_release_frame(ctx);
-			SDL_CancelGPUCommandBuffer(ctx->current_cmd);
-		}
+		else
+			cancel_frame(ctx, ctx->current_cmd);
 		ctx->current_cmd = nullptr;
 		ctx->swapchain_acquired = false;
+		if (reject_render(ctx->device))
+			return 0;
 	}
 
 	SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
@@ -2887,41 +3093,52 @@ int vgpu_acquire_swapchain(vgpu_ctx_t* ctx, vg_fbo_t* fbo, int count, bool wait)
 		current->swapchain = nullptr;
 		if (!ensure_swapchain(ctx, cmd, current, wait)) {
 			current->swapchain = nullptr;
+			if (reject_render(ctx->device)) {
+				ctx->current_cmd = cmd;
+				return 0;
+			}
 			continue;
 		}
 		++acquired;
 	}
 
 	if (acquired == 0) {
-		staging_release_frame(ctx);
-		SDL_CancelGPUCommandBuffer(cmd);
+		cancel_frame(ctx, cmd);
 		ctx->swapchain_acquired = false;
 		return 0;
 	}
 	ctx->current_cmd = cmd;
 	return acquired;
 }
+catch (const std::bad_alloc&)
+{
+	if (!ctx->device->managed) throw;
+	SDL_SetError("out of memory while acquiring a GPU frame");
+	stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU frame interrupted");
+	return 0;
+}
 
 static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_t count,
 	bool scoped, bool fail_upload, rvg_t* atlas_canvas, ovg_text_gradient_frame_metrics* metrics,
-	ovg_text_atlas_draw_counts* masks)
+	ovg_text_atlas_draw_counts* masks, bool require_pass)
 {
 	if (!ctx || !ctx->device || !ctx->device->gpu_device)
 		return false;
-	if (ctx->device->scoped_atlas_device_failed)
-		return ovg_atlas_rebuild_error();
+	if (reject_render(ctx->device))
+		return false;
 
+	const auto tiles = ctx->color_tiles.collect_result(ctx->device->gpu_device, ctx->device->retired_color_tiles);
+	if (tiles == ovg_sdl3_color_tiles::collection::failed &&
+		vgpu_seal_context(ctx, vgpu_fault::wait_failed, "GPU color tile retirement wait failed"))
+		return false;
 	staging_collect(ctx);
-	ctx->color_tiles.collect(ctx->device->gpu_device, ctx->device->retired_color_tiles);
 
 	if (count == 0 || !data) {
 		if (ctx->current_cmd) {
 			if (ctx->swapchain_acquired)
 				submit_with_fence(ctx, ctx->current_cmd);
-			else {
-				staging_release_frame(ctx);
-				SDL_CancelGPUCommandBuffer(ctx->current_cmd);
-			}
+			else
+				cancel_frame(ctx, ctx->current_cmd);
 			ctx->current_cmd = nullptr;
 			ctx->swapchain_acquired = false;
 		}
@@ -2947,8 +3164,11 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 		if (!item->fbo)
 			continue;
 		if (item->fbo->window && !item->fbo->swapchain) {
-			if (!ensure_swapchain(ctx, ctx->current_cmd, item->fbo, true))
+			if (!ensure_swapchain(ctx, ctx->current_cmd, item->fbo, true)) {
+				if (reject_render(ctx->device))
+					return false;
 				continue;
+			}
 		}
 		if (!item->fbo->window && !item->fbo->color_tex)
 			continue;
@@ -2958,10 +3178,8 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 	if (items.empty()) {
 		if (ctx->swapchain_acquired)
 			submit_with_fence(ctx, ctx->current_cmd);
-		else {
-			staging_release_frame(ctx);
-			SDL_CancelGPUCommandBuffer(ctx->current_cmd);
-		}
+		else
+			cancel_frame(ctx, ctx->current_cmd);
 		ctx->current_cmd = nullptr;
 		ctx->swapchain_acquired = false;
 		for (size_t i = 0; i < count; ++i) {
@@ -2995,6 +3213,8 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 	}
 	process_image_descs(ctx, ctx->current_cmd, items, scoped, fail_upload, atlas_canvas, metrics, false);
 	upload_buffers(ctx, ctx->current_cmd, items, metrics);
+	if (reject_render(ctx->device))
+		return false;
 
 	// 特效必须在主 pass 之前算完：每条带 vg_effect_t 的 fill/stroke 先渲染
 	// mask、跑两趟 compute 模糊，结果按命令的 ref 槽位存好，绘制时查表合成。
@@ -3102,25 +3322,73 @@ static bool vgpu_render_frame_impl(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_
 			data[i].fbo->swapchain = nullptr;
 	}
 
+	if (reject_render(ctx->device))
+		return false;
 	if (!ctx->pending_destroy.empty()) {
-		SDL_WaitForGPUIdle(ctx->device->gpu_device);
+		if (!SDL_WaitForGPUIdle(ctx->device->gpu_device) && ctx->device->managed) {
+			stop_gpu(ctx->device, gpu_stop::wait_failed, "GPU texture retirement wait failed");
+			return false;
+		}
 		for (vgpu_texture_t* texture : ctx->pending_destroy) {
 			if (texture && texture != ctx->device->empty_texture)
 				destroy_texture(texture);
 		}
 		ctx->pending_destroy.clear();
 	}
-	return submitted && (!atlas_canvas || pass_started);
+	return submitted && ((!atlas_canvas && !require_pass) || pass_started);
 }
 
-void vgpu_render_frame(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_t count)
+void vgpu_render_frame(vgpu_ctx_t* ctx, ovg_draw_data_t* data, size_t count) try
 {
 	vgpu_render_frame_impl(ctx, data, count, false, false);
+}
+catch (const std::bad_alloc&)
+{
+	if (!ctx->device->managed) throw;
+	SDL_SetError("out of memory while recording or submitting a GPU frame");
+	stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU frame interrupted");
+}
+
+bool vgpu_render_offscreen_wait(vgpu_ctx_t* ctx, ovg_draw_data_t* data) try
+{
+	if (!vgpu_context_accepts_work(ctx) || !data || !data->fbo ||
+		data->fbo->ctx != ctx || data->fbo->window)
+		return false;
+	if (ctx->current_cmd || ctx->pass || ctx->swapchain_acquired) {
+		SDL_SetError("offscreen rendering requires an idle encoder");
+		vgpu_seal_context(ctx, vgpu_fault::ambiguous, "GPU offscreen frame rejected");
+		return false;
+	}
+	if (!vgpu_render_frame_impl(ctx, data, 1, false, false, nullptr, nullptr, nullptr, true))
+		return false;
+
+	// A successful submission above set this to its own fence. The flight
+	// still owns it, including when the wait returns false.
+	SDL_GPUFence* fence = ctx->last_frame_fence;
+	if (!SDL_WaitForGPUFences(ctx->device->gpu_device, true, &fence, 1)) {
+		vgpu_seal_context(ctx, vgpu_fault::wait_failed, "GPU offscreen frame wait failed");
+		return false;
+	}
+	return true;
+}
+catch (const std::bad_alloc&)
+{
+	if (!ctx->device->managed) throw;
+	SDL_SetError("out of memory while recording or submitting an offscreen frame");
+	stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU offscreen frame interrupted");
+	return false;
+}
+
+bool vgpu_wait_idle_checked(vgpu_ctx_t* ctx)
+{
+	if (!ctx || !ctx->device || !ctx->device->gpu_device)
+		return false;
+	if (!vgpu_context_accepts_work(ctx))
+		return ctx->device->retirement_approved;
+	return ctx->color_tiles.collect(ctx->device->gpu_device, ctx->device->retired_color_tiles, true);
 }
 
 void vgpu_wait_idle(vgpu_ctx_t* ctx)
 {
-	if (!ctx || !ctx->device || !ctx->device->gpu_device)
-		return;
-	ctx->color_tiles.collect(ctx->device->gpu_device, ctx->device->retired_color_tiles, true);
+	(void)vgpu_wait_idle_checked(ctx);
 }
