@@ -201,9 +201,10 @@ bool vgpu_texture_init_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
 // the caller releases the old texture after vgpu_wait_idle.
 bool vgpu_texture_update_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
 	SDL_GPUTexture* texture, int width, int height, SDL_GPUTextureFormat format);
-// Removes the backend entry and defers sampler release; the borrowed
-// SDL_GPUTexture is not released.
-void vgpu_texture_fini_native(vgpu_ctx_t* ctx, ovg_texture_t* tex);
+// Removes the CPU binding after the caller disposes of any pending CPU draw
+// data. SDL defers destruction of the sampler; the borrowed texture is not released.
+// If managed cleanup is sealed, only the caller handle is invalidated until teardown.
+void vgpu_texture_fini_native(vgpu_ctx_t* ctx, ovg_texture_t* tex) noexcept;
 
 // 独立命令缓冲的 GPU 线性缩小拷贝（src 全图 → dst 全图，双线性滤波）。
 // 静态烘焙用：先离屏渲一个超采样 pass，再把结果缩小到最终纹理。

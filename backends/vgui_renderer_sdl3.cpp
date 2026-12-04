@@ -38,6 +38,7 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <unordered_map>
 #include <utility>
@@ -3248,7 +3249,7 @@ void vgpu_destroy_fbo(vg_fbo_t* fbo)
 }
 
 bool vgpu_texture_init_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
-	SDL_GPUTexture* texture, int width, int height, SDL_GPUTextureFormat format)
+	SDL_GPUTexture* texture, int width, int height, SDL_GPUTextureFormat format) try
 {
 	if (!vgpu_context_accepts_work(ctx) || !tex || !texture || width <= 0 || height <= 0 ||
 		format == SDL_GPU_TEXTUREFORMAT_INVALID)
@@ -3256,24 +3257,26 @@ bool vgpu_texture_init_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
 	if (tex->image.id != 0)
 		return false;
 
-	auto* native = new vgpu_texture_t();
+	auto native = std::make_unique<vgpu_texture_t>();
 	native->texture = texture;
 	native->device = ctx->device->gpu_device;
 	native->format = format;
 	native->width = width;
 	native->height = height;
 	native->owns_texture = false;
-	native->sampler = create_sampler_linear(ctx->device->gpu_device);
-	if (!native->sampler) {
-		delete native;
-		return false;
-	}
-
 	uint32_t id = ctx->next_image_id++;
 	if (id == 0)
 		id = ctx->next_image_id++;
 	native->id = id;
-	ctx->textures[id] = native;
+	const auto [entry, inserted] = ctx->textures.try_emplace(id, nullptr);
+	if (!inserted)
+		return false;
+	native->sampler = create_sampler_linear(ctx->device->gpu_device);
+	if (!native->sampler) {
+		ctx->textures.erase(entry);
+		return false;
+	}
+	entry->second = native.release();
 
 	tex->image.id = id;
 	tex->image.width = width;
@@ -3281,6 +3284,10 @@ bool vgpu_texture_init_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
 	tex->image.valid = false;
 	tex->image.copy_status = false;
 	return true;
+}
+catch (const std::bad_alloc&)
+{
+	return false;
 }
 
 bool vgpu_texture_update_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
@@ -3337,17 +3344,21 @@ catch (const std::bad_alloc&)
 	stop_gpu(ctx->device, gpu_stop::ambiguous, "GPU blit interrupted");
 }
 
-void vgpu_texture_fini_native(vgpu_ctx_t* ctx, ovg_texture_t* tex)
+void vgpu_texture_fini_native(vgpu_ctx_t* ctx, ovg_texture_t* tex) noexcept
 {
 	if (!ctx || !tex || tex->image.id == 0)
 		return;
 	auto it = ctx->textures.find(tex->image.id);
-	if (it != ctx->textures.end() && it->second && !it->second->owns_texture)
+	if (it != ctx->textures.end() && it->second && !it->second->owns_texture &&
+		vgpu_context_cleanup_allowed(ctx))
 	{
 		vgpu_texture_t* native = it->second;
 		ctx->textures.erase(it);
-		ctx->pending_destroy.push_back(native);
+		// CPU bindings are gone. SDL tracks encoded sampler references and
+		// defers freeing the sampler itself until those references retire.
+		destroy_texture(native);
 	}
+	// A stopped device retains its wrapper in the map until authorized teardown.
 	tex->image.id = 0;
 	tex->image.width = 0;
 	tex->image.height = 0;
