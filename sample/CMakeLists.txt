@@ -512,6 +512,11 @@ target_link_libraries(vgui_render_target_test PRIVATE vgui_sample_common vgui::v
 add_test(NAME vgui_render_target COMMAND vgui_render_target_test)
 set_tests_properties(vgui_render_target PROPERTIES SKIP_RETURN_CODE 77)
 
+add_executable(vgui_checked_upload_test vgui_checked_upload_test.cpp)
+target_link_libraries(vgui_checked_upload_test PRIVATE vgui_sample_common vgui::vgui libovg SDL3::SDL3 glm::glm-header-only)
+add_test(NAME vgui_checked_upload COMMAND vgui_checked_upload_test)
+set_tests_properties(vgui_checked_upload PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+
 add_executable(vgui_fx_test ${SRC_FX_TEST})
 target_link_libraries(vgui_fx_test PRIVATE vgui_sample_common vgui::vgui libovg SDL3::SDL3 glm::glm-header-only)
 target_compile_definitions(vgui_fx_test PRIVATE

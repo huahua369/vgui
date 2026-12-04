@@ -17,6 +17,7 @@
  */
 
 #include <vgui/backend/vgui_renderer_sdl3.h>
+#include <vgui/backend/vgui_checked_upload_sdl3.h>
 #include "ovg_colr_gradient.h"
 #include "ovg_color_glyph_sdl3.h"
 
@@ -32,6 +33,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
@@ -325,6 +327,12 @@ struct fx_result_t {
 
 enum class gpu_stop { none, wait_failed, ambiguous, scoped_atlas };
 
+struct vgpu_uploaded_texture_state {
+	vgpu_device_t* owner = nullptr;
+	SDL_GPUTexture* texture = nullptr;
+	SDL_GPUFence* fence = nullptr;
+};
+
 struct vgpu_device_t {
 	SDL_GPUDevice* gpu_device = nullptr;
 	std::atomic<gpu_stop> stopped{gpu_stop::none};
@@ -338,6 +346,12 @@ struct vgpu_device_t {
 	vgpu_texture_t* empty_texture = nullptr;
 	SDL_GPUTransferBuffer* bootstrap_transfer = nullptr;
 	ovg_sdl3_color_tiles::retirement* retired_color_tiles = nullptr;
+	// Register before SDL can accept work. Failed uploads remain here without
+	// a public token. Device teardown invalidates any surviving ready tokens.
+	std::unordered_map<vgpu_uploaded_texture_state*, std::shared_ptr<vgpu_uploaded_texture_state>> uploads;
+	SDL_GPUTransferBuffer* image_transfer = nullptr;
+	Uint32 image_transfer_capacity = 0;
+	bool image_transfer_growth_failed = false;
 };
 
 struct vgpu_ctx_t {
@@ -432,6 +446,20 @@ bool reject_render(vgpu_device_t* device)
 	if (device->stopped == gpu_stop::scoped_atlas)
 		ovg_atlas_rebuild_error();
 	return device->stopped != gpu_stop::none || device->retirement_approved;
+}
+
+void release_upload_fence(vgpu_uploaded_texture_state& state)
+{
+	if (state.fence)
+		SDL_ReleaseGPUFence(state.owner->gpu_device, std::exchange(state.fence, nullptr));
+}
+
+void release_upload(vgpu_uploaded_texture_state& state)
+{
+	release_upload_fence(state);
+	if (state.texture)
+		SDL_ReleaseGPUTexture(state.owner->gpu_device, std::exchange(state.texture, nullptr));
+	state.owner = nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -2454,6 +2482,10 @@ void vgpu_destroy_device(vgpu_device_t* device)
 	}
 	if (device->bootstrap_transfer)
 		SDL_ReleaseGPUTransferBuffer(device->gpu_device, device->bootstrap_transfer);
+	for (auto& entry : device->uploads)
+		release_upload(*entry.second);
+	if (device->image_transfer)
+		SDL_ReleaseGPUTransferBuffer(device->gpu_device, device->image_transfer);
 	if (device->empty_texture) {
 		destroy_texture(device->empty_texture);
 		device->empty_texture = nullptr;
@@ -2526,6 +2558,163 @@ bool vgpu_prepare_device_retirement(vgpu_device_t* device)
 		ctx->last_frame_fence = nullptr;
 	}
 	return true;
+}
+
+vgpu_uploaded_texture::vgpu_uploaded_texture(std::shared_ptr<vgpu_uploaded_texture_state> state) noexcept
+	: state_(std::move(state))
+{
+}
+
+vgpu_uploaded_texture& vgpu_uploaded_texture::operator=(vgpu_uploaded_texture&& other) noexcept
+{
+	if (this != &other) {
+		reset();
+		state_ = std::move(other.state_);
+	}
+	return *this;
+}
+
+vgpu_uploaded_texture::~vgpu_uploaded_texture()
+{
+	reset();
+}
+
+SDL_GPUTexture* vgpu_uploaded_texture::get(vgpu_ctx_t* ctx) const noexcept
+{
+	if (!state_ || !state_->owner || !ctx || ctx->device != state_->owner ||
+		!vgpu_device_accepts_work(state_->owner))
+		return nullptr;
+	return state_->texture;
+}
+
+void vgpu_uploaded_texture::reset() noexcept
+{
+	auto state = std::move(state_);
+	if (!state || !state->owner || !vgpu_device_cleanup_allowed(state->owner))
+		return;
+	auto* owner = state->owner;
+	release_upload(*state);
+	owner->uploads.erase(state.get());
+}
+
+std::expected<vgpu_uploaded_texture, vgpu_upload_error> vgpu_upload_rgba8(
+	vgpu_ctx_t* ctx, uint32_t width, uint32_t height, std::span<const uint8_t> rgba)
+{
+	using error = vgpu_upload_error;
+	if (!vgpu_context_managed(ctx))
+		return std::unexpected(error::unsupported);
+	auto* owner = ctx->device;
+	if (!vgpu_device_accepts_work(owner))
+		return std::unexpected(error::stopped);
+	if (width == 0 || height == 0 || width > vgpu_upload_max_dimension ||
+		height > vgpu_upload_max_dimension || rgba.size() != size_t{width} * height * 4)
+		return std::unexpected(error::invalid);
+	for (auto* current = owner->managed_contexts; current; current = current->next_managed) {
+		if (current->current_cmd || current->pass || current->swapchain_acquired)
+			return std::unexpected(error::busy);
+	}
+	const bool grow_staging = rgba.size() > owner->image_transfer_capacity;
+	if (grow_staging && owner->image_transfer_growth_failed)
+		return std::unexpected(error::staging_unavailable);
+	auto* gpu = owner->gpu_device;
+	const char* driver = SDL_GetGPUDeviceDriver(gpu);
+	constexpr auto format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+	if (!driver || std::strcmp(driver, "vulkan") != 0 ||
+		!SDL_GPUTextureSupportsFormat(gpu, format, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER))
+		return std::unexpected(error::unsupported);
+
+	std::shared_ptr<vgpu_uploaded_texture_state> state;
+	try {
+		state = std::make_shared<vgpu_uploaded_texture_state>();
+		state->owner = owner;
+		owner->uploads.emplace(state.get(), state);
+	} catch (const std::bad_alloc&) {
+		SDL_OutOfMemory();
+		return std::unexpected(error::retryable);
+	}
+	// This local token is never exposed on error. Its destructor releases
+	// retryable failures but leaves sealed resources with the device.
+	vgpu_uploaded_texture texture(state);
+
+	if (grow_staging) {
+		// Vulkan allocates dedicated backing per transfer buffer and may not
+		// reclaim empty blocks until a present. Grow geometrically, and only
+		// reuse this private slot when the preceding upload did not seal us.
+		SDL_GPUTransferBufferCreateInfo transfer_info = {};
+		transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+		transfer_info.size = std::bit_ceil((std::max)(Uint32{4096}, static_cast<Uint32>(rgba.size())));
+		auto* next = SDL_CreateGPUTransferBuffer(gpu, &transfer_info);
+		if (!next) {
+			// On both approved test SDKs Vulkan may retain a backing block
+			// when its internal persistent map fails. Bound failed growth
+			// as well as successful growth, without sealing normal rendering.
+			owner->image_transfer_growth_failed = true;
+			return std::unexpected(error::staging_unavailable);
+		}
+		auto* old = std::exchange(owner->image_transfer, next);
+		owner->image_transfer_capacity = transfer_info.size;
+		if (old)
+			SDL_ReleaseGPUTransferBuffer(gpu, old);
+	}
+	auto* transfer = owner->image_transfer;
+	auto* pixels = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(gpu, transfer, false));
+	if (!pixels)
+		return std::unexpected(error::retryable);
+	for (size_t i = 0; i < rgba.size(); i += 4) {
+		const unsigned alpha = rgba[i + 3];
+		pixels[i] = static_cast<uint8_t>((rgba[i] * alpha + 127) / 255);
+		pixels[i + 1] = static_cast<uint8_t>((rgba[i + 1] * alpha + 127) / 255);
+		pixels[i + 2] = static_cast<uint8_t>((rgba[i + 2] * alpha + 127) / 255);
+		pixels[i + 3] = rgba[i + 3];
+	}
+	SDL_UnmapGPUTransferBuffer(gpu, transfer);
+
+	const auto ambiguous = [owner](const char* operation) {
+		stop_gpu(owner, gpu_stop::ambiguous, operation);
+		return std::unexpected(error::stopped);
+	};
+	SDL_GPUTextureCreateInfo info = {};
+	info.type = SDL_GPU_TEXTURETYPE_2D;
+	info.format = format;
+	info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+	info.width = width;
+	info.height = height;
+	info.layer_count_or_depth = 1;
+	info.num_levels = 1;
+	info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+	state->texture = SDL_CreateGPUTexture(gpu, &info);
+	if (!state->texture)
+		return ambiguous("GPU image texture creation could not be confirmed");
+	auto* cmd = SDL_AcquireGPUCommandBuffer(gpu);
+	if (!cmd)
+		return ambiguous("GPU image upload command acquisition failed");
+	auto* copy = SDL_BeginGPUCopyPass(cmd);
+	if (!copy) {
+		if (!SDL_CancelGPUCommandBuffer(cmd))
+			return ambiguous("GPU image upload cancellation failed");
+		return std::unexpected(error::retryable);
+	}
+	SDL_GPUTextureTransferInfo src = {};
+	src.transfer_buffer = transfer;
+	src.pixels_per_row = width;
+	src.rows_per_layer = height;
+	SDL_GPUTextureRegion dst = {};
+	dst.texture = state->texture;
+	dst.w = width;
+	dst.h = height;
+	dst.d = 1;
+	SDL_UploadToGPUTexture(copy, &src, &dst, false);
+	SDL_EndGPUCopyPass(copy);
+
+	state->fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+	if (!state->fence)
+		return ambiguous("GPU image upload submission failed");
+	if (!SDL_WaitForGPUFences(gpu, true, &state->fence, 1)) {
+		stop_gpu(owner, gpu_stop::wait_failed, "GPU image upload wait failed");
+		return std::unexpected(error::stopped);
+	}
+	release_upload_fence(*state);
+	return texture;
 }
 
 vgpu_ctx_t* vgpu_create_context(vgpu_device_t* device,
