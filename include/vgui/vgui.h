@@ -1569,6 +1569,14 @@ extern "C" {
 	VGUI_API vgui_widget* vgui_tab_get_page(vgui_widget* tabs, vgui_item_id item);
 	VGUI_API const char* vgui_tab_get_title(vgui_widget* tabs, vgui_item_id item);
 	VGUI_API void vgui_tab_set_title(vgui_widget* tabs, vgui_item_id item, const char* title);
+	/* Inline secondary text, including any separator. NULL or empty removes
+	 * it; color 0 uses the primary color. get_title() still returns only the title. */
+	VGUI_API const char* vgui_tab_get_title_suffix(vgui_widget* tabs, vgui_item_id item);
+	VGUI_API void vgui_tab_set_title_suffix(vgui_widget* tabs, vgui_item_id item, const char* suffix, vgui_color color);
+	/* Optional multiline body tooltip, excluding the close glyph. With the
+	 * widget anchor mode it is anchored to this tab rather than the strip.
+	 * Changing a visible item tooltip refreshes it; clearing cancels the hover. */
+	VGUI_API void vgui_tab_set_tooltip(vgui_widget* tabs, vgui_item_id item, const char* text);
 	VGUI_API int vgui_tab_get_enabled(vgui_widget* tabs, vgui_item_id item);
 	VGUI_API void vgui_tab_set_enabled(vgui_widget* tabs, vgui_item_id item, int enabled);
 	VGUI_API int vgui_tab_get_closeable(vgui_widget* tabs, vgui_item_id item);

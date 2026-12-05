@@ -549,6 +549,9 @@ struct vgui_tab_item
 {
 	vgui_item_id id = 0;
 	std::string title;
+	std::string title_suffix;
+	std::string tooltip;
+	vgui_color suffix_color = 0;
 	vgui_widget* page = nullptr;
 	int enabled = 1;
 	int closeable = 1;
@@ -1395,6 +1398,7 @@ static void vgui_tooltip_hide(vgui_context* ctx)
 {
 	if (!ctx) return;
 	vgui_tooltip_state& t = ctx->tooltip;
+	if (t.visible) ++ctx->paint_revision;
 	t.visible = 0;
 	t.owner = nullptr;
 	t.owner_item = 0;
@@ -2481,6 +2485,7 @@ static float vgui_tab_item_width(vgui_widget* w, const vgui_tab_item& tab)
 	vgui_tab_state* st = vgui_tabs_of(w);
 	if (!st) return 0.0f;
 	float width = vgui_text_width(w, tab.title) + st->tab_padding * 2.0f;
+	if (!tab.title_suffix.empty()) width += vgui_text_width(w, tab.title_suffix);
 	if (tab.unsaved) width += 10.0f;
 	if (tab.closeable) width += st->close_size + 8.0f;
 	return std::max(64.0f, width);
@@ -7562,6 +7567,19 @@ static vgui_item_id vgui_dock_tooltip_item_at(vgui_widget* w, float x, float y)
 	return 0;
 }
 
+static vgui_item_id vgui_tab_tooltip_item_at(vgui_widget* w, float x, float y)
+{
+	for (auto* parent = w->parent; parent; parent = parent->parent)
+		if (parent->clip_children && vgui_is_scroll_panel(parent))
+		{
+			const auto view = vgui_scroll_content_rect(parent);
+			if (x < view.x || x >= view.x + view.w || y < view.y || y >= view.y + view.h) return 0;
+		}
+	bool over_close = false;
+	const int index = vgui_tab_index_at(w, x, y, &over_close);
+	return index < 0 || over_close ? 0 : vgui_tabs_of(w)->tabs[(size_t)index].id;
+}
+
 static std::string vgui_tooltip_item_text(vgui_widget* w, vgui_item_id item)
 {
 	if (!w || !item || !w->tooltip_enabled) return {};
@@ -7574,6 +7592,10 @@ static std::string vgui_tooltip_item_text(vgui_widget* w, vgui_item_id item)
 	{
 		vgui_tree_node* node = vgui_tree_node_find(w, item);
 		if (node) return node->tooltip;
+	}
+	else if (w->kind == VGUI_TABVIEW)
+	{
+		if (const auto* tab = vgui_tab_find(w, item)) return tab->tooltip;
 	}
 	else if (w->kind == VGUI_DOCK)
 	{
@@ -7670,6 +7692,12 @@ static vgui_widget* vgui_tooltip_resolve_at(vgui_context* ctx, vgui_widget* hit,
 		else if (node == hit && node->kind == VGUI_DOCK)
 		{
 			const auto id = vgui_dock_tooltip_item_at(node, x, y);
+			text = vgui_tooltip_item_text(node, id);
+			if (!text.empty()) item = id;
+		}
+		else if (node == hit && node->kind == VGUI_TABVIEW)
+		{
+			const auto id = vgui_tab_tooltip_item_at(node, x, y);
 			text = vgui_tooltip_item_text(node, id);
 			if (!text.empty()) item = id;
 		}
@@ -7804,6 +7832,8 @@ static bool vgui_tooltip_item_rect(vgui_widget* w, vgui_item_id item,
 	}
 	if (w->kind == VGUI_DOCK && w->dock)
 		return vgui_dock_get_tab_rect(w, item, x, y, width, height) != 0;
+	if (w->kind == VGUI_TABVIEW)
+		return vgui_tab_rect(w, vgui_tab_find_index(w, item), x, y, width, height);
 	return false;
 }
 
@@ -7932,6 +7962,23 @@ static void vgui_tooltip_on_mouse_move(vgui_context* ctx, float x, float y)
 	}
 }
 
+static bool vgui_tab_tooltip_still_hit(vgui_context* ctx, vgui_widget* owner, vgui_item_id item)
+{
+	return !item || owner->kind != VGUI_TABVIEW ||
+		(vgui_tooltip_hit_rec(vgui_active_root(ctx), ctx->mouse_x, ctx->mouse_y) == owner &&
+		 vgui_tab_tooltip_item_at(owner, ctx->mouse_x, ctx->mouse_y) == item);
+}
+
+static bool vgui_tab_tooltip_validate_visible(vgui_context* ctx)
+{
+	auto& t = ctx->tooltip;
+	if (!t.owner_item || t.owner->kind != VGUI_TABVIEW) return true;
+	vgui_ensure_layout(ctx);
+	if (vgui_tab_tooltip_still_hit(ctx, t.owner, t.owner_item)) return true;
+	vgui_tooltip_clear_candidate(ctx);
+	return false;
+}
+
 static void vgui_tooltip_update(vgui_context* ctx, float dt)
 {
 	if (!ctx) return;
@@ -7969,6 +8016,11 @@ static void vgui_tooltip_update(vgui_context* ctx, float dt)
 
 	// Layout, scrolling or a programmatic close can change which tab is under
 	// a stationary pointer. Don't retain the previous document's path.
+	if (!vgui_tab_tooltip_still_hit(ctx, t.candidate, t.candidate_item))
+	{
+		vgui_tooltip_clear_candidate(ctx);
+		return;
+	}
 	if (t.candidate_item && t.candidate->kind == VGUI_DOCK &&
 		(vgui_tooltip_hit_rec(vgui_active_root(ctx), ctx->mouse_x, ctx->mouse_y) != t.candidate ||
 		vgui_dock_tooltip_item_at(t.candidate, ctx->mouse_x, ctx->mouse_y) != t.candidate_item))
@@ -15574,6 +15626,7 @@ static void vgui_draw_drag(vgui_context* ctx, ovg_ctx_cb* cb, rvg_t* vg)
 static void vgui_draw_tooltip(vgui_context* ctx, ovg_ctx_cb* cb, rvg_t* vg)
 {
 	if (!vgui_tooltip_is_visible(ctx)) return;
+	if (!vgui_tab_tooltip_validate_visible(ctx)) return;
 	vgui_tooltip_measure(ctx);
 	if (!vgui_tooltip_is_visible(ctx) || ctx->tooltip.w <= 0.0f)
 		return;
@@ -15890,8 +15943,28 @@ static void vgui_draw_tabview(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_cl
 		}
 		uint32_t text_color = disabled ? ctx->theme.disabled
 			: (active ? ctx->theme.text : (ctx->theme.row_text ? ctx->theme.row_text : ctx->theme.text));
-		vgui_draw_text_clipped(ctx, cb, vg, w, tab.title, text_x, ty,
-			text_w, th, vgui_widget_color(w, text_color), 0.0f, 0.5f, clips);
+		if (tab.title_suffix.empty())
+			vgui_draw_text_clipped(ctx, cb, vg, w, tab.title, text_x, ty,
+				text_w, th, vgui_widget_color(w, text_color), 0.0f, 0.5f, clips);
+		else if (text_w > 0)
+		{
+			const float title_w = std::min(text_w, vgui_text_width(w, tab.title));
+			const float suffix_w = text_w - title_w;
+			const auto suffix_color = !disabled && tab.suffix_color ? tab.suffix_color : text_color;
+			// Clip to the tab, not the split: ink may extend past a run's advance.
+			cb->save(vg);
+			vgui_clip_push(clips, cb, vg, text_x, ty, text_w, th);
+			if (vgui_clip_visible(clips))
+			{
+				vgui_draw_text(ctx, cb, vg, w, tab.title, rtl ? text_x + suffix_w : text_x, ty,
+					title_w, th, vgui_widget_color(w, text_color));
+				if (suffix_w > 0)
+					vgui_draw_text(ctx, cb, vg, w, tab.title_suffix, rtl ? text_x : text_x + title_w, ty,
+						suffix_w, th, vgui_widget_color(w, suffix_color));
+			}
+			vgui_clip_pop(clips, cb, vg);
+			cb->restore(vg);
+		}
 
 		float cx = 0, cy = 0, cw = 0, ch = 0;
 		if (vgui_tab_close_rect(w, i, &cx, &cy, &cw, &ch))
@@ -18332,9 +18405,7 @@ extern "C" {
 
 	int vgui_context_tooltip_visible(vgui_context* ctx)
 	{
-		if (!ctx || !ctx->tooltip.visible || !ctx->tooltip.owner) return 0;
-		if (!vgui_tooltip_visible_chain(ctx->tooltip.owner)) return 0;
-		return 1;
+		return vgui_tooltip_is_visible(ctx) && vgui_tab_tooltip_validate_visible(ctx);
 	}
 
 	const char* vgui_context_tooltip_text(vgui_context* ctx)
@@ -19666,6 +19737,9 @@ extern "C" {
 		vgui_widget* page = st->tabs[(size_t)index].page;
 		bool was_active = (st->active == item);
 		vgui_item_id old_active = st->active;
+		auto* ctx = tabs->ctx;
+		if (ctx->tooltip.candidate == tabs && ctx->tooltip.candidate_item == item)
+			vgui_tooltip_clear_candidate(ctx);
 		st->tabs.erase(st->tabs.begin() + index);
 		st->index.clear();
 		for (size_t i = 0; i < st->tabs.size(); ++i)
@@ -19699,6 +19773,9 @@ extern "C" {
 		std::vector<vgui_widget*> pages;
 		for (const vgui_tab_item& tab : st->tabs)
 			if (tab.page) pages.push_back(tab.page);
+		auto* ctx = tabs->ctx;
+		if (ctx->tooltip.candidate == tabs && ctx->tooltip.candidate_item)
+			vgui_tooltip_clear_candidate(ctx);
 		st->tabs.clear();
 		st->index.clear();
 		st->active = 0;
@@ -19758,6 +19835,41 @@ extern "C" {
 		if (!tab) return;
 		tab->title = title ? title : "";
 		vgui_mark_dirty(tabs);
+	}
+
+	const char* vgui_tab_get_title_suffix(vgui_widget* tabs, vgui_item_id item)
+	{
+		const auto* tab = vgui_tab_find(tabs, item);
+		return tab ? tab->title_suffix.c_str() : "";
+	}
+
+	void vgui_tab_set_title_suffix(vgui_widget* tabs, vgui_item_id item, const char* suffix, vgui_color color)
+	{
+		auto* tab = vgui_tab_find(tabs, item);
+		if (!tab) return;
+		const char* text = suffix ? suffix : "";
+		if (tab->title_suffix == text && tab->suffix_color == color) return;
+		tab->title_suffix = text;
+		tab->suffix_color = color;
+		vgui_mark_dirty(tabs);
+	}
+
+	void vgui_tab_set_tooltip(vgui_widget* tabs, vgui_item_id item, const char* text)
+	{
+		auto* tab = vgui_tab_find(tabs, item);
+		if (!tab) return;
+		const char* next = text ? text : "";
+		if (tab->tooltip == next) return;
+		tab->tooltip = next;
+		auto* ctx = tabs->ctx;
+		if (tab->tooltip.empty() && ctx->tooltip.candidate == tabs && ctx->tooltip.candidate_item == item)
+			vgui_tooltip_clear_candidate(ctx);
+		else
+		{
+			if (ctx->tooltip.visible && ctx->tooltip.owner == tabs && ctx->tooltip.owner_item == item)
+				++ctx->paint_revision;
+			vgui_tooltip_refresh(ctx, tabs, item);
+		}
 	}
 
 	int vgui_tab_get_enabled(vgui_widget* tabs, vgui_item_id item)
@@ -22665,7 +22777,12 @@ extern "C" {
 			else if (w->kind == VGUI_TREE) text = vgui_tree_get_item_text(w, item);
 			else if (w->kind == VGUI_MENU) text = vgui_menu_get_item_text(w, item);
 			else if (w->kind == VGUI_MENUBAR) text = vgui_menubar_get_item_text(w, item);
-			else text = vgui_tab_get_title(w, item);
+			else if (const auto* tab = vgui_tab_find(w, item))
+			{
+				w->a11y_value = tab->title;
+				w->a11y_value += tab->title_suffix;
+				break;
+			}
 			if (text) w->a11y_value = text;
 			break;
 		}
