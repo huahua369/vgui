@@ -1276,6 +1276,7 @@ struct vgui_context
 
 	bool layout_dirty = true;
 	bool in_input = false;
+	bool pointer_input = false;
 
 	// data binding (reactive / declarative) ---------------------------------
 	std::vector<vgui_binding*> bindings;
@@ -9303,16 +9304,18 @@ bool vgui_navigation_step(vgui_context* ctx, vgui_nav_direction dir, vgui_naviga
 // input
 //----------------------------------------------------------------------------
 
-static void vgui_begin_input(vgui_context* ctx)
+static void vgui_begin_input(vgui_context* ctx, bool pointer = false)
 {
 	vgui_flush_pending(ctx);
 	vgui_ensure_layout(ctx);
 	ctx->in_input = true;
+	ctx->pointer_input = pointer;
 }
 
 static void vgui_end_input(vgui_context* ctx)
 {
 	ctx->in_input = false;
+	ctx->pointer_input = false;
 	vgui_flush_pending(ctx);
 }
 
@@ -10304,7 +10307,7 @@ static vgui_item_id vgui_menu_first_selectable(vgui_widget* menu, bool reverse)
 	return 0;
 }
 
-static void vgui_menu_open_submenu(vgui_widget* parent, vgui_item_id item_id)
+static void vgui_menu_open_submenu(vgui_widget* parent, vgui_item_id item_id, bool focus_first)
 {
 	vgui_menu_state* ps = vgui_menu_of(parent);
 	if (!ps || !parent->ctx) return;
@@ -10339,12 +10342,14 @@ static void vgui_menu_open_submenu(vgui_widget* parent, vgui_item_id item_id)
 	ss->open_x = 0;
 	ss->open_y = 0;
 	sub->scroll_y = 0;
-	ss->cursor = vgui_menu_first_selectable(sub, false);
+	ss->cursor = 0;
 	ss->hover = 0;
 	ss->pressed = 0;
 	sub->visible = 1;
 	if (ss->open_fn) ss->open_fn(sub, ss->open_user);
 	if (!ctx->alive.count(sub)) return;
+	if (focus_first && ss->open && !ss->cursor)
+		ss->cursor = vgui_menu_first_selectable(sub, false);
 	ctx->layout_dirty = true;
 	if (ctx->open_menu && ctx->alive.count(parent))
 		vgui_menu_update_layout(ctx->open_menu, ctx);
@@ -10367,6 +10372,7 @@ static void vgui_menu_show(vgui_widget* menu, float x, float y)
 	vgui_menu_state* st = vgui_menu_of(menu);
 	if (!st || !menu->ctx || menu->destroy_pending) return;
 	vgui_context* ctx = menu->ctx;
+	const bool focus_first = !ctx->pointer_input;
 	vgui_tooltip_clear_candidate(ctx);
 	if (ctx->open_menu && ctx->open_menu != menu)
 		vgui_menu_close_all(ctx);
@@ -10391,7 +10397,7 @@ static void vgui_menu_show(vgui_widget* menu, float x, float y)
 	st->open_x = x;
 	st->open_y = y;
 	menu->scroll_y = 0;
-	st->cursor = vgui_menu_first_selectable(menu, false);
+	st->cursor = 0;
 	st->hover = 0;
 	st->pressed = 0;
 	st->pending_submenu_item = 0;
@@ -10400,6 +10406,9 @@ static void vgui_menu_show(vgui_widget* menu, float x, float y)
 	ctx->open_menu = menu;
 	if (st->open_fn) st->open_fn(menu, st->open_user);
 	if (!ctx->alive.count(menu)) return;
+	// Use the enabled items after on_open, without overriding an explicit cursor.
+	if (focus_first && st->open && !st->cursor)
+		st->cursor = vgui_menu_first_selectable(menu, false);
 	ctx->layout_dirty = true;
 	vgui_ensure_layout(ctx);
 }
@@ -10628,7 +10637,7 @@ static void vgui_menu_mouse_down(vgui_context* ctx, int button, float x, float y
 	st->hover = id;
 	if (item.type == VGUI_MENU_ITEM_SUBMENU)
 	{
-		vgui_menu_open_submenu(hit, id);
+		vgui_menu_open_submenu(hit, id, false);
 		return;
 	}
 	st->pressed = id;
@@ -10647,7 +10656,7 @@ static void vgui_menu_activate_item(vgui_widget* menu, vgui_item_id id)
 	if (!item.enabled || item.type == VGUI_MENU_ITEM_SEPARATOR) return;
 	if (item.type == VGUI_MENU_ITEM_SUBMENU)
 	{
-		vgui_menu_open_submenu(menu, id);
+		vgui_menu_open_submenu(menu, id, !menu->ctx->pointer_input);
 		return;
 	}
 	if (item.checkable) item.checked = !item.checked;
@@ -10692,7 +10701,7 @@ static bool vgui_menu_move_cursor(vgui_widget* menu, int delta)
 	vgui_menu_state* st = vgui_menu_of(menu);
 	if (!st || st->items.empty()) return false;
 	int n = (int)st->items.size();
-	int cur = -1;
+	int cur = delta > 0 ? -1 : 0;
 	auto p = st->index.find(st->cursor);
 	if (p != st->index.end()) cur = (int)p->second;
 	for (int step = 0; step < n; ++step)
@@ -10724,12 +10733,6 @@ static bool vgui_menu_key(vgui_context* ctx, int key, int down)
 	vgui_menu_item* cur = nullptr;
 	auto p = st->index.find(st->cursor);
 	if (p != st->index.end() && p->second < st->items.size()) cur = &st->items[p->second];
-	if (!cur)
-	{
-		st->cursor = vgui_menu_first_selectable(menu, key == VGUI_KEY_UP || key == VGUI_KEY_END);
-		p = st->index.find(st->cursor);
-		if (p != st->index.end() && p->second < st->items.size()) cur = &st->items[p->second];
-	}
 
 	switch (key)
 	{
@@ -10740,30 +10743,15 @@ static bool vgui_menu_key(vgui_context* ctx, int key, int down)
 		vgui_menu_move_cursor(menu, 1);
 		return true;
 	case VGUI_KEY_HOME:
-	{
-		for (const vgui_menu_item& it : st->items)
-			if (it.enabled && it.type != VGUI_MENU_ITEM_SEPARATOR)
-			{
-				st->cursor = it.id;
-				st->hover = it.id;
-				break;
-			}
-		return true;
-	}
 	case VGUI_KEY_END:
 	{
-		for (int i = (int)st->items.size() - 1; i >= 0; --i)
-			if (st->items[(size_t)i].enabled && st->items[(size_t)i].type != VGUI_MENU_ITEM_SEPARATOR)
-			{
-				st->cursor = st->items[(size_t)i].id;
-				st->hover = st->cursor;
-				break;
-			}
+		if (const vgui_item_id id = vgui_menu_first_selectable(menu, key == VGUI_KEY_END))
+			st->cursor = st->hover = id;
 		return true;
 	}
 	case VGUI_KEY_RIGHT:
 		if (cur && cur->type == VGUI_MENU_ITEM_SUBMENU)
-			vgui_menu_open_submenu(menu, cur->id);
+			vgui_menu_open_submenu(menu, cur->id, true);
 		return true;
 	case VGUI_KEY_LEFT:
 		if (st->submenu_open)
@@ -11128,7 +11116,7 @@ static void vgui_modal_drag_to(vgui_context* ctx, float x, float y)
 static int vgui_mouse_move_impl(vgui_context* ctx, float x, float y)
 {
 	if (!ctx) return 0;
-	vgui_begin_input(ctx);
+	vgui_begin_input(ctx, true);
 	ctx->mouse_x = x;
 	ctx->mouse_y = y;
 
@@ -11561,7 +11549,7 @@ static bool vgui_dock_raise_pressed_child(vgui_widget* hit, float x, float y)
 static int vgui_mouse_down_impl(vgui_context* ctx, int button, float x, float y, int clicks)
 {
 	if (!ctx) return 0;
-	vgui_begin_input(ctx);
+	vgui_begin_input(ctx, true);
 	ctx->mouse_x = x;
 	ctx->mouse_y = y;
 	if (button >= 0 && button < 8) ctx->mouse_down[button] = 1;
@@ -12138,7 +12126,7 @@ static vgui_event_type vgui_click_event_type(const vgui_widget* w, int clicks)
 static int vgui_mouse_up_impl(vgui_context* ctx, int button, float x, float y, int clicks)
 {
 	if (!ctx) return 0;
-	vgui_begin_input(ctx);
+	vgui_begin_input(ctx, true);
 	ctx->mouse_x = x;
 	ctx->mouse_y = y;
 	if (button >= 0 && button < 8) ctx->mouse_down[button] = 0;
@@ -12622,7 +12610,7 @@ static bool vgui_edit_wheel(vgui_context* ctx, vgui_widget* e, float wx, float w
 static int vgui_mouse_wheel_impl(vgui_context* ctx, float wx, float wy)
 {
 	if (!ctx) return 0;
-	vgui_begin_input(ctx);
+	vgui_begin_input(ctx, true);
 	vgui_tooltip_suppress(ctx);
 	if (ctx->modal.drag != vgui_modal_state::DRAG_NONE)
 	{
@@ -16674,7 +16662,7 @@ static void vgui_menu_tick(vgui_widget* menu, vgui_context* ctx)
 	{
 		vgui_item_id item = st->pending_submenu_item;
 		st->pending_submenu_item = 0;
-		vgui_menu_open_submenu(menu, item);
+		vgui_menu_open_submenu(menu, item, false);
 		if (!ctx->alive.count(menu)) return;
 		st = vgui_menu_of(menu);
 		if (!st) return;
