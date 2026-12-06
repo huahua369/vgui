@@ -197,6 +197,10 @@ SDL_GPUSampleCount vgpu_context_samples(vgpu_ctx_t* ctx);
 // linear + clamp.  The texture must have SDL_GPU_TEXTUREUSAGE_SAMPLER.
 bool vgpu_texture_init_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
 	SDL_GPUTexture* texture, int width, int height, SDL_GPUTextureFormat format);
+// Same borrow/retirement contract, with nearest + clamp sampling. A texture
+// may be registered with both functions; each binding needs its own fini.
+bool vgpu_texture_init_native_nearest(vgpu_ctx_t* ctx, ovg_texture_t* tex,
+	SDL_GPUTexture* texture, int width, int height, SDL_GPUTextureFormat format);
 // Replaces the texture pointer/size in place while keeping image.id stable;
 // the caller releases the old texture after vgpu_wait_idle.
 bool vgpu_texture_update_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,

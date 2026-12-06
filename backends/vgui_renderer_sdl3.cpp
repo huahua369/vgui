@@ -76,6 +76,7 @@ struct vgpu_texture_t {
 	// External textures are borrowed from the application; the renderer must
 	// never release them.
 	bool owns_texture = true;
+	bool owns_sampler = true; // Nearest native aliases borrow the device's clamp sampler.
 	// Legacy sampled images are not ready until an upload in this or an
 	// earlier acknowledged submission. Native bindings have their own owner.
 	bool image_ready = false;
@@ -689,7 +690,7 @@ void destroy_texture(vgpu_texture_t* texture)
 {
 	if (!texture || --texture->references != 0)
 		return;
-	if (texture->sampler)
+	if (texture->sampler && texture->owns_sampler)
 		SDL_ReleaseGPUSampler(texture->device, texture->sampler);
 	if (texture->texture && texture->owns_texture)
 		SDL_ReleaseGPUTexture(texture->device, texture->texture);
@@ -3248,8 +3249,8 @@ void vgpu_destroy_fbo(vg_fbo_t* fbo)
 	fbo->cmd = nullptr;
 }
 
-bool vgpu_texture_init_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
-	SDL_GPUTexture* texture, int width, int height, SDL_GPUTextureFormat format) try
+static bool texture_init_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
+	SDL_GPUTexture* texture, int width, int height, SDL_GPUTextureFormat format, bool nearest) try
 {
 	if (!vgpu_context_accepts_work(ctx) || !tex || !texture || width <= 0 || height <= 0 ||
 		format == SDL_GPU_TEXTUREFORMAT_INVALID)
@@ -3271,7 +3272,13 @@ bool vgpu_texture_init_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
 	const auto [entry, inserted] = ctx->textures.try_emplace(id, nullptr);
 	if (!inserted)
 		return false;
-	native->sampler = create_sampler_linear(ctx->device->gpu_device);
+	if (nearest) {
+		// The context (and all of its bindings) is destroyed before the
+		// device's empty texture, whose sampler is already nearest + clamp.
+		native->sampler = ctx->device->empty_texture->sampler;
+		native->owns_sampler = false;
+	}
+	else native->sampler = create_sampler_linear(ctx->device->gpu_device);
 	if (!native->sampler) {
 		ctx->textures.erase(entry);
 		return false;
@@ -3288,6 +3295,18 @@ bool vgpu_texture_init_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
 catch (const std::bad_alloc&)
 {
 	return false;
+}
+
+bool vgpu_texture_init_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
+	SDL_GPUTexture* texture, int width, int height, SDL_GPUTextureFormat format)
+{
+	return texture_init_native(ctx, tex, texture, width, height, format, false);
+}
+
+bool vgpu_texture_init_native_nearest(vgpu_ctx_t* ctx, ovg_texture_t* tex,
+	SDL_GPUTexture* texture, int width, int height, SDL_GPUTextureFormat format)
+{
+	return texture_init_native(ctx, tex, texture, width, height, format, true);
 }
 
 bool vgpu_texture_update_native(vgpu_ctx_t* ctx, ovg_texture_t* tex,
