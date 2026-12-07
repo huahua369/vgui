@@ -15428,8 +15428,7 @@ static void vgui_draw_menu(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 		vgui_fill_rect(cb, vg, w->abs_x, w->abs_y, w->abs_w, w->abs_h, w->rounding, vgui_widget_color(w, tone));
 		cb->set_effect(vg, nullptr);
 	}
-	vgui_fill_rect(cb, vg, w->abs_x, w->abs_y, w->abs_w, w->abs_h, w->rounding,
-		vgui_widget_color(w, bg));
+	vgui_fill_rect(cb, vg, w->abs_x, w->abs_y, w->abs_w, w->abs_h, w->rounding, vgui_widget_color(w, bg));
 
 	cb->save(vg);
 	vgui_clip_push(clips, cb, vg, w->abs_x + frame, w->abs_y + frame,
