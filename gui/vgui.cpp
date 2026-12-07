@@ -300,7 +300,7 @@ static void vgui_file_dialog_drain(void)
 		struct restore_filter {
 			int previous;
 			~restore_filter() { vgui_file_dialog_callback_filter = previous; }
-		} restore{vgui_file_dialog_callback_filter};
+		} restore{ vgui_file_dialog_callback_filter };
 		vgui_file_dialog_callback_filter = r.filter_index;
 		r.fn(r.user, r.kind, paths, (int)r.paths.size(),
 			r.error.empty() ? nullptr : r.error.c_str());
@@ -962,7 +962,7 @@ struct vgui_widget
 	// image ----------------------------------------------------------------
 	std::unique_ptr<vgui_image_state> image;
 	vgui_texture* choice_atlas = nullptr; // VGUI_CHECKBOX and VGUI_RADIO indicator.
-	glm::ivec4 choice_atlas_region{0}; // Texture pixels; zero tracks the whole texture.
+	glm::ivec4 choice_atlas_region{ 0 }; // Texture pixels; zero tracks the whole texture.
 	float choice_size = 0.0f, choice_gap = 0.0f; // Logical units; zero inherits.
 
 	// button icon (VGUI_BUTTON) --------------------------------------------
@@ -970,7 +970,7 @@ struct vgui_widget
 	vgui_texture* icon_tex = nullptr;
 	int icon_w = 0;
 	int icon_h = 0;
-	glm::ivec4 icon_source{0}; // Texture pixels, not affected by UI scale.
+	glm::ivec4 icon_source{ 0 }; // Texture pixels, not affected by UI scale.
 	vgui_button_icon_pos icon_pos = VGUI_BUTTON_ICON_LEFT;
 	float icon_gap = -1.0f;   // <0 表示使用 style.button.icon_gap
 	uint32_t icon_tint = 0;    // 0 表示不染色（用纹理原色）
@@ -2048,12 +2048,12 @@ static void vgui_binding_read_model(const vgui_binding* b, float* f, int* i, std
 		switch (b->kind)
 		{
 		case VGUI_BIND_VALUE:
-		case VGUI_BIND_PROGRESS:    { float v = 0; if (b->get_fn) b->get_fn(b->cb_user, b->kind, &v); *f = v; } break;
+		case VGUI_BIND_PROGRESS: { float v = 0; if (b->get_fn) b->get_fn(b->cb_user, b->kind, &v); *f = v; } break;
 		case VGUI_BIND_CHECKED:
 		case VGUI_BIND_VISIBLE:
 		case VGUI_BIND_ENABLED:
-		case VGUI_BIND_SELECTION:   { int v = 0; if (b->get_fn) b->get_fn(b->cb_user, b->kind, &v); *i = v; } break;
-		case VGUI_BIND_TEXT:        { const char* v = nullptr; if (b->get_fn) b->get_fn(b->cb_user, b->kind, &v); *t = v ? v : ""; } break;
+		case VGUI_BIND_SELECTION: { int v = 0; if (b->get_fn) b->get_fn(b->cb_user, b->kind, &v); *i = v; } break;
+		case VGUI_BIND_TEXT: { const char* v = nullptr; if (b->get_fn) b->get_fn(b->cb_user, b->kind, &v); *t = v ? v : ""; } break;
 		default: break;
 		}
 	}
@@ -2110,22 +2110,22 @@ static int vgui_binding_apply(vgui_binding* b)
 	{
 	case VGUI_BIND_VALUE:
 	case VGUI_BIND_PROGRESS:
+	{
+		/* SLIDER/PROGRESS keep w->value normalised to [0,1]; the model
+		 * side speaks the widget's range (see vgui_widget_set_value).
+		 * Without this mapping a model value such as 12.5 on a [0,50]
+		 * slider is written verbatim into w->value, clamps to 1.0 at
+		 * paint time and parks the knob against the right edge (half of
+		 * it clipped). */
+		float nv = f;
+		if (w->kind == VGUI_SLIDER || w->kind == VGUI_PROGRESS)
 		{
-			/* SLIDER/PROGRESS keep w->value normalised to [0,1]; the model
-			 * side speaks the widget's range (see vgui_widget_set_value).
-			 * Without this mapping a model value such as 12.5 on a [0,50]
-			 * slider is written verbatim into w->value, clamps to 1.0 at
-			 * paint time and parks the knob against the right edge (half of
-			 * it clipped). */
-			float nv = f;
-			if (w->kind == VGUI_SLIDER || w->kind == VGUI_PROGRESS)
-			{
-				float span = w->range_max - w->range_min;
-				nv = span > 0 ? vgui_clampf((f - w->range_min) / span, 0.0f, 1.0f) : 0.0f;
-			}
-			if (std::fabs(w->value - nv) > 1e-6f) { w->value = nv; return 1; }
-			return 0;
+			float span = w->range_max - w->range_min;
+			nv = span > 0 ? vgui_clampf((f - w->range_min) / span, 0.0f, 1.0f) : 0.0f;
 		}
+		if (std::fabs(w->value - nv) > 1e-6f) { w->value = nv; return 1; }
+		return 0;
+	}
 	case VGUI_BIND_CHECKED:
 		if (w->checked != (i != 0)) { w->checked = (i != 0); return 1; }
 		return 0;
@@ -2525,7 +2525,7 @@ static vgui_content_rect vgui_scroll_content_rect(const vgui_widget* w)
 	const bool scroll_view = w->kind == VGUI_TREE || w->kind == VGUI_LIST || w->kind == VGUI_TABVIEW || vgui_is_scroll_panel(w);
 	const auto inset = [&](int side) { return scroll_view ? std::max(frame, w->padding[side]) : w->padding[side]; };
 	const float l = inset(0), t = inset(1), r = inset(2), b = inset(3);
-	return {w->abs_x + l, w->abs_y + t, std::max(0.0f, w->abs_w - l - r), std::max(0.0f, w->abs_h - t - b)};
+	return { w->abs_x + l, w->abs_y + t, std::max(0.0f, w->abs_w - l - r), std::max(0.0f, w->abs_h - t - b) };
 }
 
 static bool vgui_tab_bar_hit(vgui_widget* w, float x, float y)
@@ -5209,16 +5209,16 @@ static glm::ivec4 vgui_button_icon_source_rect(const vgui_widget* w)
 	const int x = std::clamp(region.x, 0, tex->width - 1);
 	const int y = std::clamp(region.y, 0, tex->height - 1);
 	const int width = tex->width - x, height = tex->height - y;
-	return {x, y, region.z > 0 ? std::min(region.z, width) : width,
-		region.w > 0 ? std::min(region.w, height) : height};
+	return { x, y, region.z > 0 ? std::min(region.z, width) : width,
+		region.w > 0 ? std::min(region.w, height) : height };
 }
 
 static glm::ivec2 vgui_button_icon_display_size(const vgui_widget* w, glm::ivec4 src)
 {
 	if (src.z <= 0 || src.w <= 0) return glm::ivec2(0);
 	const auto scale = w->ctx->ui_scale;
-	return {w->icon_w > 0 ? w->icon_w : std::max(1, (int)std::lround(src.z * scale)),
-		w->icon_h > 0 ? w->icon_h : std::max(1, (int)std::lround(src.w * scale))};
+	return { w->icon_w > 0 ? w->icon_w : std::max(1, (int)std::lround(src.z * scale)),
+		w->icon_h > 0 ? w->icon_h : std::max(1, (int)std::lround(src.w * scale)) };
 }
 
 static void vgui_image_source_size(vgui_widget* w, int* out_w, int* out_h)
@@ -5537,7 +5537,7 @@ static vgui_tree_viewport vgui_tree_view(vgui_widget* w)
 	const auto* tree = w->tree.get();
 	const auto content = vgui_scroll_content_rect(w);
 	const float iw = content.w, ih = content.h;
-	vgui_tree_viewport view{content.x, content.y, iw, ih};
+	vgui_tree_viewport view{ content.x, content.y, iw, ih };
 	float vw = 0.0f, vi = 0.0f, hh = 0.0f, hi = 0.0f;
 	vgui_panel_scrollbar_metrics(w, 1, &vw, &vi);
 	vgui_panel_scrollbar_metrics(w, 2, &hh, &hi);
@@ -5638,10 +5638,10 @@ static void vgui_measure_label_column(vgui_widget* w, float row_height)
 	const int32_t size = (int32_t)w->text.size();
 	const auto append = [&](int32_t start, int32_t end) {
 		const int32_t length = text[start] == '\r' || text[start] == '\n' ? 0 : end - start;
-		column.cells.push_back({start, length});
+		column.cells.push_back({ start, length });
 		if (length)
 			column.width = std::max(column.width, vgui_measure_text_range(font, fs, text + start, length));
-	};
+		};
 
 	// UText keeps the break offsets in UTF-8 bytes. Save them with the measured
 	// column so drawing uses exactly the same rows without segmenting again.
@@ -5844,12 +5844,12 @@ static void vgui_measure_widget(vgui_widget* w, vgui_context* ctx)
 		if (const auto* caption = w->switch_caption.get())
 		{
 			label = 0;
-			for (const auto* text : {&caption->left, &caption->right})
+			for (const auto* text : { &caption->left, &caption->right })
 				if (!text->empty()) label += vgui_text_width(w, *text) + st.switch_.gap;
 		}
 		w->intrinsic_w = track_w + label + pl + pr;
-		w->intrinsic_h = std::max({st.switch_.min_control_height, lh,
-			w->switch_track_height > 0.0f ? track_h : 0.0f}) + pt + pb;
+		w->intrinsic_h = std::max({ st.switch_.min_control_height, lh,
+			w->switch_track_height > 0.0f ? track_h : 0.0f }) + pt + pb;
 	}
 	break;
 	case VGUI_SLIDER:
@@ -6562,7 +6562,7 @@ static void vgui_layout_dock_rail(vgui_widget* w, int zone, float button_h)
 		if (available < 2.0f * pad + line_h) break;
 		const float height = 2.0f * pad + line_h * std::max(1, vgui_u8_count(panel->title));
 		if (height > available) break; // Leave out the non-fitting suffix; never scroll the rail.
-		st->rail_tabs[zone].push_back({id, x, y, width, height});
+		st->rail_tabs[zone].push_back({ id, x, y, width, height });
 		y += height + gap;
 	}
 }
@@ -7967,7 +7967,7 @@ static bool vgui_tab_tooltip_still_hit(vgui_context* ctx, vgui_widget* owner, vg
 {
 	return !item || owner->kind != VGUI_TABVIEW ||
 		(vgui_tooltip_hit_rec(vgui_active_root(ctx), ctx->mouse_x, ctx->mouse_y) == owner &&
-		 vgui_tab_tooltip_item_at(owner, ctx->mouse_x, ctx->mouse_y) == item);
+			vgui_tab_tooltip_item_at(owner, ctx->mouse_x, ctx->mouse_y) == item);
 }
 
 static bool vgui_tab_tooltip_validate_visible(vgui_context* ctx)
@@ -8024,7 +8024,7 @@ static void vgui_tooltip_update(vgui_context* ctx, float dt)
 	}
 	if (t.candidate_item && t.candidate->kind == VGUI_DOCK &&
 		(vgui_tooltip_hit_rec(vgui_active_root(ctx), ctx->mouse_x, ctx->mouse_y) != t.candidate ||
-		vgui_dock_tooltip_item_at(t.candidate, ctx->mouse_x, ctx->mouse_y) != t.candidate_item))
+			vgui_dock_tooltip_item_at(t.candidate, ctx->mouse_x, ctx->mouse_y) != t.candidate_item))
 	{
 		vgui_tooltip_clear_candidate(ctx);
 		return;
@@ -9060,11 +9060,11 @@ static vgui_content_rect vgui_navigation_child_clip(vgui_widget* parent, vgui_wi
 			}
 			const int zone = panel.zone;
 			const float tab_h = std::min(parent->ctx->style.dock.tab_height, dock->zone_h[zone]);
-			return {dock->zone_x[zone], dock->zone_y[zone] + tab_h, dock->zone_w[zone], dock->zone_h[zone] - tab_h};
+			return { dock->zone_x[zone], dock->zone_y[zone] + tab_h, dock->zone_w[zone], dock->zone_h[zone] - tab_h };
 		}
-		return {child->abs_x, child->abs_y, child->abs_w, child->abs_h};
+		return { child->abs_x, child->abs_y, child->abs_w, child->abs_h };
 	}
-	return {parent->abs_x, parent->abs_y, parent->abs_w, parent->abs_h};
+	return { parent->abs_x, parent->abs_y, parent->abs_w, parent->abs_h };
 }
 
 static vgui_navigation_rejection vgui_navigation_reject(vgui_context* ctx, vgui_widget* target, vgui_widget* root)
@@ -9201,14 +9201,14 @@ static vgui_widget* vgui_focus_resolve_target(vgui_context* ctx, vgui_nav_direct
 	std::function<void(vgui_widget*)> collect = [&](vgui_widget* w)
 		{
 			if (!w || !w->visible || !w->enabled) return;
-		if (!from && !start && w->navigation)
-		{
-			if (auto* target = vgui_navigation_start_target(ctx, w, root))
+			if (!from && !start && w->navigation)
 			{
-				if (vgui_navigation_eligible(ctx, target, root)) start = target;
-				else rejected_starts.push_back(target);
+				if (auto* target = vgui_navigation_start_target(ctx, w, root))
+				{
+					if (vgui_navigation_eligible(ctx, target, root)) start = target;
+					else rejected_starts.push_back(target);
+				}
 			}
-		}
 			if (w->focusable) list.push_back(w);
 			for (vgui_widget* c : w->children) collect(c);
 		};
@@ -9224,9 +9224,9 @@ static vgui_widget* vgui_focus_resolve_target(vgui_context* ctx, vgui_nav_direct
 			// Keep the legacy order, but do not land on a rejected authored
 			// target through the fallback (e.g. it was fully clipped).
 			auto first = std::find_if(list.begin(), list.end(), [&](vgui_widget* w)
-			{
-				return std::find(rejected_starts.begin(), rejected_starts.end(), w) == rejected_starts.end();
-			});
+				{
+					return std::find(rejected_starts.begin(), rejected_starts.end(), w) == rejected_starts.end();
+				});
 			if (first != list.end()) start = *first;
 		}
 		if (!start || start == ctx->focus) return nullptr;
@@ -9296,7 +9296,7 @@ bool vgui_navigation_step(vgui_context* ctx, vgui_nav_direction dir, vgui_naviga
 	vgui_navigation_probe probe;
 	auto* target = vgui_focus_resolve_target(ctx, dir, result ? &probe.authored : nullptr, result ? &probe : nullptr);
 	if (result)
-		*result = {probe.rejected ? probe.rejected->id : std::string{}, probe.reason, probe.authored != 0};
+		*result = { probe.rejected ? probe.rejected->id : std::string{}, probe.reason, probe.authored != 0 };
 	return vgui_navigation_move(ctx, target);
 }
 
@@ -11515,8 +11515,8 @@ static int vgui_mouse_move_impl(vgui_context* ctx, float x, float y)
 			ctx->cursor = VGUI_CURSOR_HAND;
 		else if (h->kind == VGUI_DOCK)
 			ctx->cursor = h->dock && h->dock->sash_hover >= 0 ? VGUI_CURSOR_SIZE_H
-				: (h->dock && (h->dock->hover || h->dock->close_hover))
-				? VGUI_CURSOR_HAND : VGUI_CURSOR_ARROW;
+			: (h->dock && (h->dock->hover || h->dock->close_hover))
+			? VGUI_CURSOR_HAND : VGUI_CURSOR_ARROW;
 		else if (h->kind == VGUI_MENUBAR)
 			ctx->cursor = vgui_menubar_item_at_point(h, x, y)
 			? VGUI_CURSOR_HAND : VGUI_CURSOR_ARROW;
@@ -13426,7 +13426,7 @@ static void vgui_text_submit(vgui_context* ctx, ovg_ctx_cb* cb, rvg_t* vg, vgui_
 		if (vgui_custom_clip_begin(cb, vg, x - pad, y - pad, cw + 2 * pad, ch + 2 * pad, &saved, &has_saved))
 			cb->add_text(vg, &run.text, &run.style, &run.box);
 		vgui_custom_clip_end(cb, vg, saved, has_saved);
-	};
+		};
 	const auto submit_glow = [&] {
 		if (!glow || !vgui_text_set_glow(ctx, w, *glow, run.style)) return;
 		run.style.color = 0;
@@ -13436,7 +13436,7 @@ static void vgui_text_submit(vgui_context* ctx, ovg_ctx_cb* cb, rvg_t* vg, vgui_
 		else
 			submit(true, run.text.size.x, (float)run.box.rc.w, pad);
 		run.style.color_glow = 0;
-	};
+		};
 	if (!inner && (passes & VGUI_TEXT_PASS_GLOW)) submit_glow();
 	if ((passes & VGUI_TEXT_PASS_TEXT) && color && ((color >> 24) || !glow || !(glow->color >> 24)))
 	{
@@ -13472,7 +13472,7 @@ void vgui_text_ink_intervals(vgui_widget* widget, const char* text, float x, flo
 	st.family = font;
 	st.fontsize = fs;
 	st.min_subpixel = ctx->style.text_min_subpixel;
-	struct scan { float top, bottom; std::vector<std::pair<float, float>>& out; } bounds{top, bottom, out};
+	struct scan { float top, bottom; std::vector<std::pair<float, float>>& out; } bounds{ top, bottom, out };
 	vg_visit_text_ink(&t, &st, std::trunc(x), std::trunc(y) + std::trunc(metrics.ascent),
 		[](void* user, float x, float y, float w, float h) {
 			auto& scan = *static_cast<struct scan*>(user);
@@ -13606,7 +13606,7 @@ static void vgui_draw_button_gradient(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg,
 			color = vgui_mix_color(color, disabled, ctx->style.button.disabled_mix);
 		}
 		return color;
-	};
+		};
 	const bool pushed = w->pressed;
 	const float fill_opacity = w->opacity * (pushed ? 0.8f : 1.0f);
 	const auto gradTop = vgui_alpha_color(tint(colors[state_idx * 2]), fill_opacity);
@@ -13621,9 +13621,9 @@ static void vgui_draw_button_gradient(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg,
 	// 要么探出填充轮廓、要么留出半像素宽的缝（rounding 越小越明显）。
 	const float r_outer = vgui_outer_radius(rounding, ww, hh);
 	auto ink_radius = [r_outer](float inset, float box_h)
-	{
-		return std::max(0.0f, std::min(std::floor(r_outer - inset), std::floor(box_h * 0.5f)));
-	};
+		{
+			return std::max(0.0f, std::min(std::floor(r_outer - inset), std::floor(box_h * 0.5f)));
+		};
 
 	// 按下态视觉凹陷：背景整体下移 press_offset，与 text/icon 的按下偏移量对齐
 	float translate_y = pushed ? ctx->style.button.press_offset : 0.0f;
@@ -13685,7 +13685,7 @@ static bool vgui_draw_atlas_frame(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg,
 		!(texture->cpu && texture->upload_frame == w->ctx->frame_index)) return false;
 
 	const int sw = region.z / 2, sh = region.w / 2;
-	const glm::ivec4 src{region.x + (frame % 2) * sw, region.y + (frame / 2) * sh, sw, sh};
+	const glm::ivec4 src{ region.x + (frame % 2) * sw, region.y + (frame / 2) * sh, sw, sh };
 	const uint32_t tint = vgui_ovg_color(vgui_widget_color(w, 0xFFFFFFFF));
 	if (native && cb->add_texture)
 	{
@@ -13714,9 +13714,9 @@ static bool vgui_draw_button_atlas(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg)
 	if (!vgui_atlas_2x2_valid(w->button_atlas)) return false;
 	const int frame = !vgui_effective_enabled(w) ? 3 : w->pressed ? 2 : w->hovered ? 1 : 0;
 	return vgui_draw_atlas_frame(w, cb, vg, w->button_atlas,
-		{0, 0, w->button_atlas->width, w->button_atlas->height}, frame,
-		{(int)std::lround(w->abs_x), (int)std::lround(w->abs_y),
-		 (int)std::lround(w->abs_w), (int)std::lround(w->abs_h)});
+		{ 0, 0, w->button_atlas->width, w->button_atlas->height }, frame,
+		{ (int)std::lround(w->abs_x), (int)std::lround(w->abs_y),
+		 (int)std::lround(w->abs_w), (int)std::lround(w->abs_h) });
 }
 
 static bool vgui_draw_choice_atlas(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, float x, float y, float box)
@@ -13724,14 +13724,14 @@ static bool vgui_draw_choice_atlas(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, fl
 	auto* texture = w->choice_atlas;
 	if (!texture || box < 1) return false;
 	const glm::ivec4 region = w->choice_atlas_region.z > 0 ? w->choice_atlas_region
-		: glm::ivec4{0, 0, texture->width, texture->height};
+		: glm::ivec4{ 0, 0, texture->width, texture->height };
 	if (!vgui_atlas_2x2_region_valid(texture, region)) return false;
 	const float scale = box / (float)std::max(region.z, region.w);
 	const float width = region.z * scale, height = region.w * scale;
 	const int frame = (vgui_effective_enabled(w) ? 0 : 2) + (w->checked ? 1 : 0);
 	return vgui_draw_atlas_frame(w, cb, vg, texture, region, frame,
-		{(int)std::lround(x + (box - width) * 0.5f), (int)std::lround(y + (box - height) * 0.5f),
-		 std::max(1, (int)std::lround(width)), std::max(1, (int)std::lround(height))});
+		{ (int)std::lround(x + (box - width) * 0.5f), (int)std::lround(y + (box - height) * 0.5f),
+		 std::max(1, (int)std::lround(width)), std::max(1, (int)std::lround(height)) });
 }
 
 static void vgui_draw_button(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg)
@@ -13885,8 +13885,8 @@ static void vgui_draw_button(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg)
 			}
 			tint = vgui_ovg_color(tint ? tint : 0xFFFFFFFF);
 
-			const glm::ivec4 dst{(int)std::lround(ix), (int)std::lround(iy),
-				(int)std::lround(iw), (int)std::lround(ih)};
+			const glm::ivec4 dst{ (int)std::lround(ix), (int)std::lround(iy),
+				(int)std::lround(iw), (int)std::lround(ih) };
 			if (!tex->cpu && tex->native.image.id != 0 && cb->add_texture)
 			{
 				ovg_texture_r r = {};
@@ -13971,7 +13971,7 @@ static float vgui_choice_draw_size(vgui_widget* w)
 {
 	const float size = vgui_choice_box_size(w, vgui_line_height(w->ctx, w));
 	if (w->choice_size == 0.0f) return size; // Preserve legacy geometry.
-	return std::max(0.0f, std::min({size, w->abs_h, w->abs_w - w->padding[0] - w->padding[2]}));
+	return std::max(0.0f, std::min({ size, w->abs_h, w->abs_w - w->padding[0] - w->padding[2] }));
 }
 
 static void vgui_draw_choice_label(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, float x, float size, bool rtl)
@@ -14150,12 +14150,12 @@ static void vgui_draw_switch(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg)
 
 	const float shared_alignment = rtl ? 1.0f - w->text_align_x : w->text_align_x;
 	const auto draw_clipped = [&](const std::string& text, float tx, float width, float align)
-	{
-		if (width > 0.0f && !text.empty())
-			vgui_text_submit(ctx, cb, vg, w, text, tx, w->abs_y, width, w->abs_h,
-				vgui_text_color(w), align < 0.0f ? shared_alignment : align, w->text_align_y,
-				vgui_font_size(ctx, w), 0, 0, nullptr, VGUI_TEXT_PASS_ALL | VGUI_TEXT_PASS_CLIP_TEXT);
-	};
+		{
+			if (width > 0.0f && !text.empty())
+				vgui_text_submit(ctx, cb, vg, w, text, tx, w->abs_y, width, w->abs_h,
+					vgui_text_color(w), align < 0.0f ? shared_alignment : align, w->text_align_y,
+					vgui_font_size(ctx, w), 0, 0, nullptr, VGUI_TEXT_PASS_ALL | VGUI_TEXT_PASS_CLIP_TEXT);
+		};
 	if (caption)
 	{
 		draw_clipped(caption->left, left, left_width, w->switch_left_align);
@@ -15412,6 +15412,35 @@ static void vgui_draw_menu(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 	uint32_t disabled = ctx->theme.menu_disabled_text ? ctx->theme.menu_disabled_text : ctx->theme.disabled;
 	uint32_t hover = ctx->theme.menu_hover ? ctx->theme.menu_hover : ctx->theme.button_hover;
 
+	// One shadow rect carrying OVG's blur effect. The effect sticks to every
+	// primitive it is set for, so only the shadow rect gets it; spread fills over
+	// the same area take visibly more GPU time for a similar result. Devices
+	// without the effect pipeline still draw the rect as a hard offset shadow.
+	if (cb->set_effect)
+	{
+		// The rect matches the frame exactly, so no inflated edge can read as a
+		// stroke; the blur alone spreads it outwards. A dark surface needs a grey
+		// halo to show at all, a light one needs a deep one to register.
+		const uint32_t surface = ctx->theme.menu_bg ? ctx->theme.menu_bg : ctx->theme.panel_bg;
+		const bool dark_surface = (((surface >> 16) & 0xFF) * 299 + ((surface >> 8) & 0xFF) * 587 +
+			(surface & 0xFF) * 114) / 1000 < 128;
+		const float scale = ctx->ui_scale;
+		const uint32_t tone = 0x86000000u;
+		vg_effect_t shadow = {};
+		shadow.type = VG_EFFECT_SHADOW;
+		shadow.blend = VG_EFFECT_BLEND_OVER;
+		shadow.color = vgui_ovg_color(vgui_widget_color(w, tone));
+		shadow.sigma = 2.8f * scale;
+		shadow.spread = 0.9f;
+		// Shift the (isotropic) blur right/down so the halo reads 4px left/top and
+		// 6px right/bottom instead of an even ring.
+		shadow.offset = { 2.0f * scale, 2.0f * scale };
+		shadow.opacity = 0.5f;
+		cb->set_effect(vg, &shadow);
+		vgui_fill_rect(cb, vg, w->abs_x, w->abs_y, w->abs_w, w->abs_h, w->rounding,
+			vgui_widget_color(w, tone));
+		cb->set_effect(vg, nullptr);
+	}
 	vgui_fill_rect(cb, vg, w->abs_x, w->abs_y, w->abs_w, w->abs_h, w->rounding,
 		vgui_widget_color(w, bg));
 
@@ -15992,7 +16021,7 @@ static void vgui_draw_dock_title(vgui_context* ctx, ovg_ctx_cb* cb, rvg_t* vg, v
 
 	const std::string dots = "\xE2\x80\xA6"; // U+2026
 	if (vgui_text_width(dock, dots) > width) return;
-	std::vector<int> ends{0};
+	std::vector<int> ends{ 0 };
 	for (int end = 0; end < (int)title.size(); )
 	{
 		end = vgui_u8_next(title, end);
@@ -16502,8 +16531,8 @@ static void vgui_draw_gradient(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg)
 			const float det = a[0] * a[3] - a[1] * a[2];
 			const float ellipse = d.kind == VGUI_GRADIENT_RADIAL && d.ellipse ? 2.0f : 1.0f;
 			const auto q10 = [](double v) { return static_cast<int>(std::round(std::clamp(v * 1024, -2147483647.0, 2147483647.0))); };
-			g.m = {q10(a[3] / (det * ellipse)), q10(-double(a[2]) * width / (height * det * ellipse)),
-				q10(-double(a[1]) * height / (width * det)), q10(a[0] / det)};
+			g.m = { q10(a[3] / (det * ellipse)), q10(-double(a[2]) * width / (height * det * ellipse)),
+				q10(-double(a[1]) * height / (width * det)), q10(a[0] / det) };
 			// Ellipse scaling is centred at the outer circle before the affine.
 			const float center_x = (ellipse == 1.0f ? g.cp[0].x : ex + (g.cp[0].x - ex) * ellipse) / width;
 			const float center_y = g.cp[0].y / height;
@@ -16570,16 +16599,16 @@ static void vgui_draw_widget_inner(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg,
 			vgui_fill_rect(cb, vg, w->abs_x, w->abs_y, w->abs_w, w->abs_h, w->rounding, vgui_widget_color(w, w->bg));
 		const bool scrolling = vgui_is_scroll_panel(w);
 		const auto draw_border = [&]
-		{
-			vgui_stroke_frame(cb, vg, w->abs_x, w->abs_y, w->abs_w, w->abs_h,
-				w->rounding, vgui_widget_color(w, w->border), w->border_width);
-		};
+			{
+				vgui_stroke_frame(cb, vg, w->abs_x, w->abs_y, w->abs_w, w->abs_h,
+					w->rounding, vgui_widget_color(w, w->border), w->border_width);
+			};
 		if (!scrolling) draw_border();
 
 		// Scroll only the content box. Padding, tracks and the frame are
 		// stationary chrome; keep their pixels out of the children's clip.
 		const auto view = scrolling ? vgui_scroll_content_rect(w)
-			: vgui_content_rect{w->abs_x, w->abs_y, w->abs_w, w->abs_h};
+			: vgui_content_rect{ w->abs_x, w->abs_y, w->abs_w, w->abs_h };
 		if (!w->clip_children || (view.w > 0.0f && view.h > 0.0f))
 		{
 			cb->save(vg);
@@ -17943,7 +17972,7 @@ extern "C" {
 
 	void vgui_widget_set_text_glow(vgui_widget* widget, vgui_color color, float sigma, float spread)
 	{
-		const vgui_text_glow glow{color, sigma, spread};
+		const vgui_text_glow glow{ color, sigma, spread };
 		vgui_widget_set_text_glow_style(widget, &glow);
 	}
 
@@ -18117,8 +18146,8 @@ extern "C" {
 
 	void vgui_gradient_desc_default(vgui_gradient_desc* desc)
 	{
-		if (desc) *desc = {VGUI_GRADIENT_LINEAR, VGUI_GRADIENT_PAD, 0.5f, 0, 0.5f, 1,
-			0, 0.5f, 0, 0, 360, {1, 0, 0, 1, 0, 0}};
+		if (desc) *desc = { VGUI_GRADIENT_LINEAR, VGUI_GRADIENT_PAD, 0.5f, 0, 0.5f, 1,
+			0, 0.5f, 0, 0, 360,{ 1, 0, 0, 1, 0, 0 } };
 	}
 
 	int vgui_gradient_set(vgui_widget* widget, const vgui_gradient_desc* desc,
@@ -18146,7 +18175,7 @@ extern "C" {
 		{
 			const auto key = [](const vgui_gradient_desc& v) {
 				return std::tie(v.kind, v.extend, v.x0, v.y0, v.x1, v.y1, v.radius0, v.radius1, v.ellipse, v.start_degrees, v.end_degrees);
-			};
+				};
 			if (key(current->desc) == key(d) && std::equal(std::begin(a), std::end(a), current->desc.affine) &&
 				std::equal(current->stops.begin(), current->stops.end(), stops, stops + count,
 					[](const auto& lhs, const auto& rhs) { return lhs.offset == rhs.offset && lhs.color == rhs.color; })) return 1;
@@ -19081,13 +19110,13 @@ extern "C" {
 	int vgui_choice_set_indicator_atlas(vgui_widget* widget, vgui_texture* texture)
 	{
 		if (texture && !vgui_atlas_2x2_valid(texture)) return 0;
-		return vgui_choice_bind_indicator_atlas(widget, texture, glm::ivec4{0});
+		return vgui_choice_bind_indicator_atlas(widget, texture, glm::ivec4{ 0 });
 	}
 
 	int vgui_choice_set_indicator_atlas_region(vgui_widget* widget, vgui_texture* texture,
 		int x, int y, int width, int height)
 	{
-		const glm::ivec4 region = texture ? glm::ivec4{x, y, width, height} : glm::ivec4{0};
+		const glm::ivec4 region = texture ? glm::ivec4{ x, y, width, height } : glm::ivec4{ 0 };
 		if (texture && !vgui_atlas_2x2_region_valid(texture, region)) return 0;
 		return vgui_choice_bind_indicator_atlas(widget, texture, region);
 	}
@@ -19128,7 +19157,7 @@ extern "C" {
 	void vgui_button_set_icon_source(vgui_widget* widget, int x, int y, int width, int height)
 	{
 		if (!widget || widget->kind != VGUI_BUTTON) return;
-		const glm::ivec4 region{std::max(0, x), std::max(0, y), std::max(0, width), std::max(0, height)};
+		const glm::ivec4 region{ std::max(0, x), std::max(0, y), std::max(0, width), std::max(0, height) };
 		if (widget->icon_source == region) return;
 		widget->icon_source = region;
 		vgui_mark_dirty(widget);
@@ -19172,8 +19201,8 @@ extern "C" {
 		vgui_color border_light, vgui_color border_dark)
 	{
 		if (!widget || widget->kind != VGUI_BUTTON) return;
-		widget->button_gradient = {grad_top_default, grad_bot_default, grad_top_hover, grad_bot_hover,
-			grad_top_active, grad_bot_active, border_light, border_dark};
+		widget->button_gradient = { grad_top_default, grad_bot_default, grad_top_hover, grad_bot_hover,
+			grad_top_active, grad_bot_active, border_light, border_dark };
 		vgui_mark_dirty(widget);
 	}
 
@@ -23432,27 +23461,27 @@ extern "C" {
 		}
 		if (!provider) return 0;
 
-	// The provider is called without the lock: a synchronous provider posts
-	// its result (which takes the lock) before returning.
-	vgui_file_dialog_desc defaults{};
-	vgui_file_dialog_desc effective = desc ? *desc : defaults;
+		// The provider is called without the lock: a synchronous provider posts
+		// its result (which takes the lock) before returning.
+		vgui_file_dialog_desc defaults{};
+		vgui_file_dialog_desc effective = desc ? *desc : defaults;
 
-	// Convenience: when the host supplied no starting location and the MRU is
-	// enabled, start from the most recently used folder.  An explicit
-	// default_location always wins, so this never changes a host's intent.
-	if (vgui_recent_dirs_enabled() &&
-		(!effective.default_location || !*effective.default_location))
-	{
-		const char* top = vgui_recent_dirs_at(0);
-		if (top)
+		// Convenience: when the host supplied no starting location and the MRU is
+		// enabled, start from the most recently used folder.  An explicit
+		// default_location always wins, so this never changes a host's intent.
+		if (vgui_recent_dirs_enabled() &&
+			(!effective.default_location || !*effective.default_location))
 		{
-			effective.default_location = top;
-			// `top` is borrowed from the MRU list; it stays valid for the whole
-			// provider call (provider copies what it keeps).  The user callback
-			// runs later from drain(), by which time we no longer reference it.
+			const char* top = vgui_recent_dirs_at(0);
+			if (top)
+			{
+				effective.default_location = top;
+				// `top` is borrowed from the MRU list; it stays valid for the whole
+				// provider call (provider copies what it keeps).  The user callback
+				// runs later from drain(), by which time we no longer reference it.
+			}
 		}
-	}
-	return provider(provider_user, kind, &effective, fn, user) ? 1 : 0;
+		return provider(provider_user, kind, &effective, fn, user) ? 1 : 0;
 	}
 
 	int vgui_file_dialog_open(const vgui_file_dialog_desc* desc,
@@ -23633,8 +23662,8 @@ extern "C" {
 		auto* ctx = widget ? widget->ctx : nullptr;
 		const float fs = vgui_font_size_for(ctx, widget, font_size);
 		const auto m = vg_get_font_metrics(vgui_font_for(ctx, widget, weight, slant), fs);
-		*out = {m.ascent, m.line_height, m.underline_offset, m.underline_thickness,
-			m.strikeout_offset, m.strikeout_thickness, m.x_height, m.cap_height};
+		*out = { m.ascent, m.line_height, m.underline_offset, m.underline_thickness,
+			m.strikeout_offset, m.strikeout_thickness, m.x_height, m.cap_height };
 	}
 
 	float vgui_widget_get_line_height_styled(vgui_widget* widget, float font_size,
