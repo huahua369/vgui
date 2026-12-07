@@ -4,6 +4,7 @@ find_package(zlib CONFIG REQUIRED)
 
 # With validation enabled, matching pixels must not hide invalid SPIR-V.
 set(VGUI_SPIRV_VALIDATION_ERROR "Validation Error: .*VUID-VkShaderModuleCreateInfo-pCode-087(37|40)")
+option(VGUI_TEST_OVG_FENCE_VALIDATION "Register OVG fence checks that require the Vulkan validation layer" OFF)
 
 # vgui C API 控件演示（独立目标，不影响原示例）
 set(SRC_DEMO
@@ -486,6 +487,16 @@ if(NOT VGUI_CORE_ONLY AND OVG_ENABLE_SDL3_GPURenderer)
         add_test(NAME ${backend}_text_gradient_gpu COMMAND ${backend}_text_gradient_gpu_test)
         set_property(TEST ${backend}_colr_sdl3_scope_test ${backend}_colr_vector_gpu ${backend}_text_gradient_gpu
             PROPERTY FAIL_REGULAR_EXPRESSION "${VGUI_SPIRV_VALIDATION_ERROR}")
+        if(backend STREQUAL "ovg")
+            set_property(TEST ovg_colr_sdl3_scope_test ovg_text_gradient_gpu APPEND PROPERTY
+                FAIL_REGULAR_EXPRESSION "Validation Error: .*VUID-vkResetFences-pFences-01123")
+            if(VGUI_TEST_OVG_FENCE_VALIDATION)
+                foreach(target IN ITEMS ovg_colr_sdl3_scope_test ovg_text_gradient_gpu_test)
+                    add_test(NAME ${target}_vulkan_validation COMMAND "${CMAKE_COMMAND}"
+                        "-Dtest_exe=$<TARGET_FILE:${target}>" -P "${CMAKE_CURRENT_SOURCE_DIR}/run_vulkan_validation.cmake")
+                endforeach()
+            endif()
+        endif()
 
         # Native production-atlas benchmark; not run by CTest.
         add_executable(${backend}_gradient_card_atlas_bench gradient_card_atlas_bench.cpp)

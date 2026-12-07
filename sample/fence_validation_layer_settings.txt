@@ -1,0 +1,4 @@
+khronos_validation.validate_core = true
+khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG
+khronos_validation.report_flags = error
+khronos_validation.log_filename = stdout
