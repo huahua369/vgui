@@ -535,7 +535,10 @@ add_test(NAME vgui_screenshots
     COMMAND vgui_screenshot_test
         --baseline-dir "${VGUI_SOURCE_DIR}/sample/screenshots"
         --out-dir "${CMAKE_BINARY_DIR}/screenshots")
-set_tests_properties(vgui_screenshots PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(vgui_screenshots PROPERTIES
+    SKIP_RETURN_CODE 77
+    # With validation enabled, matching pixels must not hide invalid SPIR-V.
+    FAIL_REGULAR_EXPRESSION "Validation Error: .*VUID-VkShaderModuleCreateInfo-pCode-087(37|40)")
 endif()
 
 add_executable(vgui_c_api_test ${SRC_C_API_TEST})

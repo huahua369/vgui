@@ -5,7 +5,7 @@
 //
 // 流程与 vgui_texture_test 相同：SDL3 + SDL_GPU(Vulkan) 创建离屏 FBO，OVG 录制
 // vgui_draw 的绘制列表，提交后读回像素。测试不创建窗口，可在无交互环境（CI）
-// 中运行；没有 Vulkan 设备时返回 77，由 CTest 标记为 SKIP。
+// 中运行；没有满足着色器要求的 Vulkan 设备时返回 77，由 CTest 标记为 SKIP。
 //
 // 用法：
 //   vgui_screenshot_test                          # 对比当前渲染与基线
@@ -22,6 +22,7 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
+#include <vulkan/vulkan.h>
 
 #include <glm/glm.hpp>
 
@@ -1529,10 +1530,33 @@ namespace {
 			std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
 			return false;
 		}
-		r.device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, true, "vulkan");
+		// Match the Vulkan features used by the windowed renderer's SPIR-V.
+		VkPhysicalDeviceVulkan12Features features12 = {};
+		features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+		features12.scalarBlockLayout = VK_TRUE;
+		VkPhysicalDeviceVulkan11Features features11 = {};
+		features11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+		features11.pNext = &features12;
+		features11.shaderDrawParameters = VK_TRUE;
+
+		SDL_GPUVulkanOptions vulkan = {};
+		vulkan.vulkan_api_version = VK_API_VERSION_1_2;
+		vulkan.feature_list = &features11;
+		const SDL_PropertiesID props = SDL_CreateProperties();
+		if (props)
+		{
+			if (SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "vulkan") &&
+				SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, true) &&
+				SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true) &&
+				SDL_SetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTIONS_POINTER, &vulkan))
+			{
+				r.device = SDL_CreateGPUDeviceWithProperties(props);
+			}
+			SDL_DestroyProperties(props);
+		}
 		if (!r.device)
 		{
-			std::fprintf(stderr, "SKIP: SDL_CreateGPUDevice(Vulkan) failed: %s\n",
+			std::fprintf(stderr, "SKIP: Vulkan 1.2 GPU device with scalarBlockLayout and shaderDrawParameters unavailable: %s\n",
 				SDL_GetError());
 			return false;
 		}
