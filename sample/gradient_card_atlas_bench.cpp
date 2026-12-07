@@ -2,6 +2,7 @@
 #include <glm/glm.hpp>
 #include "gradient_card_workload.h"
 #include "ovg_fonts.h"
+#include "vulkan_test_device.h"
 #include <hb.h>
 #ifdef TEST_VGUI_SDL3
 #include <vgui/vgui.h>
@@ -27,7 +28,7 @@ constexpr char font_name[] = "Atlas Bench DejaVu";
 constexpr char backend[] = "vgui";
 using device_t = vgpu_device_t;
 using renderer_t = vgpu_ctx_t;
-constexpr auto make_device = vgpu_create_device;
+constexpr auto make_device = [](SDL_GPUDevice* gpu) { return vgpu_create_device(gpu); };
 constexpr auto free_device = vgpu_destroy_device;
 constexpr auto make_renderer = vgpu_create_context;
 constexpr auto free_renderer = vgpu_destroy_context;
@@ -78,7 +79,7 @@ struct device {
     SDL_GPUTextureFormat depth = SDL_GPU_TEXTUREFORMAT_INVALID;
     bool open() {
         if (!SDL_Init(SDL_INIT_VIDEO)) return false;
-        gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV,false,"vulkan");
+        gpu = create_offscreen_vulkan_device(false);
         const char* driver = gpu ? SDL_GetGPUDeviceDriver(gpu) : nullptr;
         if (!gpu) return false;
         if (!driver || std::string_view(driver)!="vulkan") return SDL_SetError("A Vulkan device is required");

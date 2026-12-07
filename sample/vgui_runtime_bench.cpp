@@ -23,6 +23,7 @@
 
 #include "pch.h"
 #include "ovg_main.h"
+#include "vulkan_test_device.h"
 #include <SDL3/SDL.h>
 #include <vgui/backend/vgui_sdl3.h>
 #include <vgui/vgui.h>
@@ -251,8 +252,7 @@ int main()
 		std::fprintf(stderr, "bench: SDL_Init failed\n");
 		return 2;
 	}
-	SDL_GPUDevice* device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV,
-		true, "vulkan");
+	SDL_GPUDevice* device = create_offscreen_vulkan_device(true);
 	if (!device)
 	{
 		std::fprintf(stderr, "bench: SDL_CreateGPUDevice failed\n");
