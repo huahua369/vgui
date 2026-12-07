@@ -15397,6 +15397,31 @@ static void vgui_draw_menubar(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_cl
 	cb->restore(vg);
 }
 
+// Soft drop shadow shared by menus and tooltips: one rect carrying OVG's blur
+// effect. The effect sticks to every primitive it is set for, so callers set it
+// right before this fill and clear it afterwards. Without the effect pipeline
+// the rect still paints, degrading to a hard offset shadow.
+// Each side reads `narrow` px on the left/top and `narrow + 2` on the right/bottom.
+static void vgui_draw_soft_shadow(vgui_context* ctx, ovg_ctx_cb* cb, rvg_t* vg, const vgui_widget* w,
+	float x, float y, float width, float height, float rounding, uint32_t tone, float narrow)
+{
+	if (!cb->set_effect) return;
+	const float scale = ctx->ui_scale;
+	vg_effect_t shadow = {};
+	shadow.type = VG_EFFECT_SHADOW;
+	shadow.blend = VG_EFFECT_BLEND_OVER;
+	shadow.color = vgui_ovg_color(vgui_widget_color(const_cast<vgui_widget*>(w), tone));
+	shadow.sigma = 2.8f * scale;
+	shadow.spread = 0.9f;
+	// The blur is isotropic; shifting it right/down makes the left/top side
+	// narrower than the right/bottom one.
+	shadow.offset = { (narrow)*scale, (narrow)*scale };
+	shadow.opacity = 0.85f;
+	cb->set_effect(vg, &shadow);
+	vgui_fill_rect(cb, vg, x, y, width, height, rounding, vgui_widget_color(const_cast<vgui_widget*>(w), tone));
+	cb->set_effect(vg, nullptr);
+}
+
 static void vgui_draw_menu(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_state* clips)
 {
 	vgui_context* ctx = w->ctx;
@@ -15412,22 +15437,7 @@ static void vgui_draw_menu(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 	uint32_t disabled = ctx->theme.menu_disabled_text ? ctx->theme.menu_disabled_text : ctx->theme.disabled;
 	uint32_t hover = ctx->theme.menu_hover ? ctx->theme.menu_hover : ctx->theme.button_hover;
 
-	if (cb->set_effect)
-	{
-		const float scale = ctx->ui_scale;
-		const uint32_t tone = 0x86000000u;
-		vg_effect_t shadow = {};
-		shadow.type = VG_EFFECT_SHADOW;
-		shadow.blend = VG_EFFECT_BLEND_OVER;
-		shadow.color = vgui_ovg_color(vgui_widget_color(w, tone));
-		shadow.sigma = 2.8f * scale;
-		shadow.spread = 0.9f;
-		shadow.offset = { 2.0f * scale, 2.0f * scale };
-		shadow.opacity = 0.5f;
-		cb->set_effect(vg, &shadow);
-		vgui_fill_rect(cb, vg, w->abs_x, w->abs_y, w->abs_w, w->abs_h, w->rounding, vgui_widget_color(w, tone));
-		cb->set_effect(vg, nullptr);
-	}
+	if (cb->set_effect) vgui_draw_soft_shadow(ctx, cb, vg, w, w->abs_x, w->abs_y, w->abs_w, w->abs_h, w->rounding, 0x86000000u, 1.0f);
 	vgui_fill_rect(cb, vg, w->abs_x, w->abs_y, w->abs_w, w->abs_h, w->rounding, vgui_widget_color(w, bg));
 
 	cb->save(vg);
@@ -15646,17 +15656,11 @@ static void vgui_draw_tooltip(vgui_context* ctx, ovg_ctx_cb* cb, rvg_t* vg)
 	if (!text) text = 0xFFFFFFFF;
 
 	cb->save(vg);
-	// Two offset rounded fills give the frame a soft, cheap shadow without
-	// depending on the optional GPU effect pipeline.  Alpha stays with the
-	// theme colour so apps can tune both the tone and the strength.
+	std::fprintf(stderr, "TIP shadow=%08X set_effect=%d\n", (unsigned)ctx->theme.tooltip_shadow, cb->set_effect != nullptr);
+	// Same soft shadow as menus; the tooltip keeps its own theme colour for the
+	// tone, so a theme that disables the shadow by alpha still gets none.
 	if (vgui_color shadow = ctx->theme.tooltip_shadow)
-	{
-		float shadow_rounding = std::max(0.0f, ts.rounding - 1.0f);
-		vgui_fill_rect(cb, vg, t.x + 4.0f, t.y + 5.0f, t.w, t.h, shadow_rounding,
-			vgui_alpha_color(shadow, 0.45f));
-		vgui_fill_rect(cb, vg, t.x + 2.0f, t.y + 3.0f, t.w, t.h, shadow_rounding,
-			vgui_alpha_color(shadow, 0.75f));
-	}
+		vgui_draw_soft_shadow(ctx, cb, vg, t.owner, t.x, t.y, t.w, t.h, std::max(0.0f, ts.rounding - 1.0f), shadow, 1.0f);
 	vgui_fill_rect(cb, vg, t.x, t.y, t.w, t.h, ts.rounding, bg);
 	if (ts.border_width > 0.0f && border)
 	{
