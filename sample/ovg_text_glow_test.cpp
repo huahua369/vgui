@@ -7,6 +7,7 @@
 #ifndef VGUI_CORE_ONLY
 #include "ovg_renderer_sdl3.h"
 #include "gpu_test_util.h"
+#include "vulkan_test_device.h"
 #endif
 
 #include <algorithm>
@@ -286,7 +287,7 @@ int benchmark_glow(text_style_t style)
         return 77;
     }
     bench_renderer renderer;
-    renderer.gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, "vulkan");
+    renderer.gpu = create_offscreen_vulkan_device(false);
     if (!renderer.gpu) {
         std::printf("SKIP Vulkan device: %s\n", SDL_GetError());
         return 77;
@@ -329,7 +330,7 @@ int benchmark_glow(text_style_t style)
 int check_pixels(text_style_t style)
 {
     SDL_Init(SDL_INIT_VIDEO);
-    auto* gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, "vulkan");
+    auto* gpu = create_offscreen_vulkan_device(false);
     if (!gpu) {
         std::printf("SKIP Vulkan device: %s\n", SDL_GetError());
         SDL_Quit();

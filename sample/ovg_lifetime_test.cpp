@@ -3,6 +3,7 @@
 #include "ovg.h"
 #ifndef VGUI_CORE_ONLY
 #include "ovg_renderer_sdl3.h"
+#include "vulkan_test_device.h"
 #endif
 
 #include <cstdio>
@@ -69,7 +70,7 @@ static int check_gpu_lifetime()
         std::printf("SKIP SDL video: %s\n", SDL_GetError());
         return 77;
     }
-    auto* gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, "vulkan");
+    auto* gpu = create_offscreen_vulkan_device(false);
     if (!gpu) {
         std::printf("SKIP Vulkan device: %s\n", SDL_GetError());
         SDL_Quit();

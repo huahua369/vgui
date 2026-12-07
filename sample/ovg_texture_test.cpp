@@ -16,6 +16,7 @@
 #include "ovg.h"
 #include "ovg_renderer_sdl3.h"
 #include "gpu_test_util.h"
+#include "vulkan_test_device.h"
 
 #include <cmath>
 #include <cstdio>
@@ -122,7 +123,7 @@ int main(int argc, char** argv)
 		std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
 		return 2;
 	}
-	SDL_GPUDevice* device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, true, "vulkan");
+	SDL_GPUDevice* device = create_offscreen_vulkan_device(true);
 	if (!device)
 	{
 		std::fprintf(stderr, "SDL_CreateGPUDevice failed: %s\n", SDL_GetError());
