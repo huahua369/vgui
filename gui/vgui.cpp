@@ -15412,18 +15412,8 @@ static void vgui_draw_menu(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 	uint32_t disabled = ctx->theme.menu_disabled_text ? ctx->theme.menu_disabled_text : ctx->theme.disabled;
 	uint32_t hover = ctx->theme.menu_hover ? ctx->theme.menu_hover : ctx->theme.button_hover;
 
-	// One shadow rect carrying OVG's blur effect. The effect sticks to every
-	// primitive it is set for, so only the shadow rect gets it; spread fills over
-	// the same area take visibly more GPU time for a similar result. Devices
-	// without the effect pipeline still draw the rect as a hard offset shadow.
 	if (cb->set_effect)
 	{
-		// The rect matches the frame exactly, so no inflated edge can read as a
-		// stroke; the blur alone spreads it outwards. A dark surface needs a grey
-		// halo to show at all, a light one needs a deep one to register.
-		const uint32_t surface = ctx->theme.menu_bg ? ctx->theme.menu_bg : ctx->theme.panel_bg;
-		const bool dark_surface = (((surface >> 16) & 0xFF) * 299 + ((surface >> 8) & 0xFF) * 587 +
-			(surface & 0xFF) * 114) / 1000 < 128;
 		const float scale = ctx->ui_scale;
 		const uint32_t tone = 0x86000000u;
 		vg_effect_t shadow = {};
@@ -15432,8 +15422,6 @@ static void vgui_draw_menu(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 		shadow.color = vgui_ovg_color(vgui_widget_color(w, tone));
 		shadow.sigma = 2.8f * scale;
 		shadow.spread = 0.9f;
-		// Shift the (isotropic) blur right/down so the halo reads 4px left/top and
-		// 6px right/bottom instead of an even ring.
 		shadow.offset = { 2.0f * scale, 2.0f * scale };
 		shadow.opacity = 0.5f;
 		cb->set_effect(vg, &shadow);
