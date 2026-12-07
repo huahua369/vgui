@@ -21,6 +21,7 @@
 #include <vgui/backend/vgui_sdl3.h>
 #include <vgui/backend/vgui_renderer_sdl3.h>
 #include "gpu_test_util.h"
+#include "vulkan_test_device.h"
 
 #include <array>
 #include <cstdio>
@@ -547,10 +548,10 @@ int main()
 		std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
 		return 2;
 	}
-	SDL_GPUDevice* device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, true, "vulkan");
+	SDL_GPUDevice* device = create_offscreen_vulkan_device(true);
 	if (!device)
 	{
-		std::fprintf(stderr, "SDL_CreateGPUDevice failed: %s\n", SDL_GetError());
+		std::fprintf(stderr, "Required Vulkan GPU device unavailable: %s\n", SDL_GetError());
 		SDL_Quit();
 		return 2;
 	}

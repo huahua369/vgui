@@ -21,6 +21,7 @@
 #include <glm/glm.hpp>
 
 #include "gpu_test_util.h"
+#include "vulkan_test_device.h"
 #include "ovg.h"
 #include "ovg_fonts.h"
 #include "tools/tools.hpp"
@@ -165,11 +166,10 @@ namespace {
 			std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
 			return false;
 		}
-		t.device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, true, "vulkan");
+		t.device = create_offscreen_vulkan_device(true);
 		if (!t.device)
 		{
-			std::fprintf(stderr, "SKIP: SDL_CreateGPUDevice(Vulkan) failed: %s\n",
-				SDL_GetError());
+			std::fprintf(stderr, "SKIP: required Vulkan GPU device unavailable: %s\n", SDL_GetError());
 			return false;
 		}
 		t.vgpu_device = vgpu_create_device(t.device);

@@ -11,6 +11,7 @@
 #include "ovg_renderer_sdl3.h"
 #endif
 #include "gpu_test_util.h"
+#include "vulkan_test_device.h"
 
 #include <hb-ot.h>
 #include <algorithm>
@@ -147,7 +148,7 @@ struct probe {
 
     bool open() {
         if (!check(canvas && SDL_Init(SDL_INIT_VIDEO), "initialization", SDL_GetError())) return false;
-        gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, "vulkan");
+        gpu = create_offscreen_vulkan_device(false);
         if (!check(gpu && std::string(SDL_GetGPUDeviceDriver(gpu)) == "vulkan", "Vulkan device", SDL_GetError()))
             return false;
 #ifdef TEST_VGUI_SDL3

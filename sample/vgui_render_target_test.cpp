@@ -23,6 +23,7 @@
 #include <vgui/backend/vgui_render_target.h>
 
 #include "gpu_test_util.h"
+#include "vulkan_test_device.h"
 
 #if defined(_WIN32) && defined(_MSC_VER) && defined(_DEBUG)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -88,10 +89,10 @@ int init_gpu(gpu_state& gpu)
 		std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
 		return 2;
 	}
-	gpu.device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, true, "vulkan");
+	gpu.device = create_offscreen_vulkan_device(true);
 	if (!gpu.device)
 	{
-		std::fprintf(stderr, "SDL_CreateGPUDevice failed: %s\n", SDL_GetError());
+		std::fprintf(stderr, "Required Vulkan GPU device unavailable: %s\n", SDL_GetError());
 		SDL_Quit();
 		return kSkipReturnCode;
 	}

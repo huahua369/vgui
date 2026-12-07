@@ -10,6 +10,7 @@
 #include "ovg_colr_sdl3.h"
 #include "ovg_color_glyph.h"
 #include "ovg_fonts.h"
+#include "vulkan_test_device.h"
 
 #include <cstdio>
 #include <fstream>
@@ -67,7 +68,7 @@ struct gpu_targets {
     bool create()
     {
         if (!SDL_Init(SDL_INIT_VIDEO)) return false;
-        gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, "vulkan");
+        gpu = create_offscreen_vulkan_device(false);
         if (!gpu) return false;
 #ifdef TEST_VGUI_SDL3
         device = vgpu_create_device(gpu);

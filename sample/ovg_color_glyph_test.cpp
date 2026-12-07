@@ -10,6 +10,7 @@
 #include "ovg_renderer_sdl3.h"
 #endif
 #include "gpu_test_util.h"
+#include "vulkan_test_device.h"
 
 #include <hb-ot.h>
 #include <algorithm>
@@ -408,7 +409,7 @@ int check_pixels(font_cache_cx& cache, font_familys_t* family, font_familys_t* m
         std::printf("SKIP SDL video: %s\n", SDL_GetError());
         return 77;
     }
-    target.gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, "vulkan");
+    target.gpu = create_offscreen_vulkan_device(false);
     if (!target.gpu) {
         std::printf("SKIP Vulkan device: %s\n", SDL_GetError());
         return 77;

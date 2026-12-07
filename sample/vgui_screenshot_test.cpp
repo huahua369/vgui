@@ -22,7 +22,6 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
-#include <vulkan/vulkan.h>
 
 #include <glm/glm.hpp>
 
@@ -40,6 +39,7 @@
 #include <vector>
 
 #include "gpu_test_util.h"
+#include "vulkan_test_device.h"
 #include "ovg.h"
 #include "ovg_fonts.h"
 #include "tools/tools.hpp"
@@ -1530,30 +1530,7 @@ namespace {
 			std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
 			return false;
 		}
-		// Match the Vulkan features used by the windowed renderer's SPIR-V.
-		VkPhysicalDeviceVulkan12Features features12 = {};
-		features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-		features12.scalarBlockLayout = VK_TRUE;
-		VkPhysicalDeviceVulkan11Features features11 = {};
-		features11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-		features11.pNext = &features12;
-		features11.shaderDrawParameters = VK_TRUE;
-
-		SDL_GPUVulkanOptions vulkan = {};
-		vulkan.vulkan_api_version = VK_API_VERSION_1_2;
-		vulkan.feature_list = &features11;
-		const SDL_PropertiesID props = SDL_CreateProperties();
-		if (props)
-		{
-			if (SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "vulkan") &&
-				SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, true) &&
-				SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true) &&
-				SDL_SetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTIONS_POINTER, &vulkan))
-			{
-				r.device = SDL_CreateGPUDeviceWithProperties(props);
-			}
-			SDL_DestroyProperties(props);
-		}
+		r.device = create_offscreen_vulkan_device(true);
 		if (!r.device)
 		{
 			std::fprintf(stderr, "SKIP: Vulkan 1.2 GPU device with scalarBlockLayout and shaderDrawParameters unavailable: %s\n",

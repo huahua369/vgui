@@ -2,6 +2,9 @@ find_package(EnTT CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(zlib CONFIG REQUIRED)
 
+# With validation enabled, matching pixels must not hide invalid SPIR-V.
+set(VGUI_SPIRV_VALIDATION_ERROR "Validation Error: .*VUID-VkShaderModuleCreateInfo-pCode-087(37|40)")
+
 # vgui C API 控件演示（独立目标，不影响原示例）
 set(SRC_DEMO
     vgui_demo.cpp
@@ -427,7 +430,8 @@ if(NOT VGUI_CORE_ONLY AND OVG_ENABLE_SDL3_GPURenderer)
         target_link_libraries(${backend}_color_glyph_test PRIVATE vgui_sample_common libovg SDL3::SDL3)
         target_compile_definitions(${backend}_color_glyph_test PRIVATE VGUI_SOURCE_DIR="${VGUI_SOURCE_DIR}")
         add_test(NAME ${backend}_color_glyph_gpu COMMAND ${backend}_color_glyph_test)
-        set_tests_properties(${backend}_color_glyph_gpu PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(${backend}_color_glyph_gpu PROPERTIES
+            SKIP_RETURN_CODE 77 FAIL_REGULAR_EXPRESSION "${VGUI_SPIRV_VALIDATION_ERROR}")
         add_executable(${backend}_sdl3_effect_blend_test sdl3_effect_blend_test.cpp)
         target_link_libraries(${backend}_sdl3_effect_blend_test PRIVATE vgui_sample_common libovg SDL3::SDL3)
         if(backend STREQUAL "vgui")
@@ -447,6 +451,7 @@ if(NOT VGUI_CORE_ONLY AND OVG_ENABLE_SDL3_GPURenderer)
     target_compile_definitions(ovg_colr_vector_test PRIVATE
         OVG_COLR_FIXTURE_DIR="${VGUI_SOURCE_DIR}/third_party/ovg/sample/res/ovg-colr-fixture")
     add_test(NAME ovg_colr_vector_commands COMMAND ovg_colr_vector_test)
+    set_property(TEST ovg_colr_vector_commands PROPERTY FAIL_REGULAR_EXPRESSION "${VGUI_SPIRV_VALIDATION_ERROR}")
     foreach(backend IN ITEMS ovg vgui)
         add_executable(${backend}_colr_sdl3_scope_test ovg_colr_sdl3_scope_test.cpp)
         target_link_libraries(${backend}_colr_sdl3_scope_test PRIVATE
@@ -479,6 +484,8 @@ if(NOT VGUI_CORE_ONLY AND OVG_ENABLE_SDL3_GPURenderer)
             target_compile_definitions(${backend}_text_gradient_gpu_test PRIVATE TEST_VGUI_SDL3)
         endif()
         add_test(NAME ${backend}_text_gradient_gpu COMMAND ${backend}_text_gradient_gpu_test)
+        set_property(TEST ${backend}_colr_sdl3_scope_test ${backend}_colr_vector_gpu ${backend}_text_gradient_gpu
+            PROPERTY FAIL_REGULAR_EXPRESSION "${VGUI_SPIRV_VALIDATION_ERROR}")
 
         # Native production-atlas benchmark; not run by CTest.
         add_executable(${backend}_gradient_card_atlas_bench gradient_card_atlas_bench.cpp)
@@ -523,6 +530,7 @@ target_compile_definitions(vgui_fx_test PRIVATE
     VGUI_SOURCE_DIR="${VGUI_SOURCE_DIR}")
 add_test(NAME vgui_fx COMMAND vgui_fx_test)
 set_tests_properties(vgui_fx PROPERTIES SKIP_RETURN_CODE 77)
+set_property(TEST vgui_render_target vgui_fx PROPERTY FAIL_REGULAR_EXPRESSION "${VGUI_SPIRV_VALIDATION_ERROR}")
 endif()
 
 if(VGUI_BUILD_EDITOR_KIT AND NOT VGUI_CORE_ONLY)
@@ -536,9 +544,7 @@ add_test(NAME vgui_screenshots
         --baseline-dir "${VGUI_SOURCE_DIR}/sample/screenshots"
         --out-dir "${CMAKE_BINARY_DIR}/screenshots")
 set_tests_properties(vgui_screenshots PROPERTIES
-    SKIP_RETURN_CODE 77
-    # With validation enabled, matching pixels must not hide invalid SPIR-V.
-    FAIL_REGULAR_EXPRESSION "Validation Error: .*VUID-VkShaderModuleCreateInfo-pCode-087(37|40)")
+    SKIP_RETURN_CODE 77 FAIL_REGULAR_EXPRESSION "${VGUI_SPIRV_VALIDATION_ERROR}")
 endif()
 
 add_executable(vgui_c_api_test ${SRC_C_API_TEST})
@@ -559,7 +565,8 @@ if(VGUI_BUILD_CHART)
     target_compile_definitions(vgui_chart_render_test PRIVATE
         VGUI_SOURCE_DIR="${VGUI_SOURCE_DIR}")
     add_test(NAME vgui_chart_render COMMAND vgui_chart_render_test)
-    set_tests_properties(vgui_chart_render PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(vgui_chart_render PROPERTIES
+        SKIP_RETURN_CODE 77 FAIL_REGULAR_EXPRESSION "${VGUI_SPIRV_VALIDATION_ERROR}")
     endif()
 endif()
 
