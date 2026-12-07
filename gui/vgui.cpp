@@ -15425,8 +15425,7 @@ static void vgui_draw_menu(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 		shadow.offset = { 2.0f * scale, 2.0f * scale };
 		shadow.opacity = 0.5f;
 		cb->set_effect(vg, &shadow);
-		vgui_fill_rect(cb, vg, w->abs_x, w->abs_y, w->abs_w, w->abs_h, w->rounding,
-			vgui_widget_color(w, tone));
+		vgui_fill_rect(cb, vg, w->abs_x, w->abs_y, w->abs_w, w->abs_h, w->rounding, vgui_widget_color(w, tone));
 		cb->set_effect(vg, nullptr);
 	}
 	vgui_fill_rect(cb, vg, w->abs_x, w->abs_y, w->abs_w, w->abs_h, w->rounding,
