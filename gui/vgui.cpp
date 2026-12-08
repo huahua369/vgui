@@ -23459,16 +23459,17 @@ extern "C" {
 		// Convenience: when the host supplied no starting location and the MRU is
 		// enabled, start from the most recently used folder.  An explicit
 		// default_location always wins, so this never changes a host's intent.
-		if (vgui_recent_dirs_enabled() &&
-			(!effective.default_location || !*effective.default_location))
+		std::string recent_location;
+		if (!effective.default_location || !*effective.default_location)
 		{
-			const char* top = vgui_recent_dirs_at(0);
-			if (top)
+			auto& recent = vgui_recent_dirs_state_get();
+			std::lock_guard<std::mutex> lock(recent.mutex);
+			if (recent.enabled && !recent.dirs.empty())
 			{
-				effective.default_location = top;
-				// `top` is borrowed from the MRU list; it stays valid for the whole
-				// provider call (provider copies what it keeps).  The user callback
-				// runs later from drain(), by which time we no longer reference it.
+				// The MRU stores normalized folders. SDL needs the trailing
+				// separator to distinguish a folder from a file name.
+				recent_location = recent.dirs.front() + '/';
+				effective.default_location = recent_location.c_str();
 			}
 		}
 		return provider(provider_user, kind, &effective, fn, user) ? 1 : 0;

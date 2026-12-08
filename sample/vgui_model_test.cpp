@@ -6811,8 +6811,9 @@ static void test_recent_dirs(vgui_context* ctx)
 	vgui_recent_dirs_add("G:/seed/folder");
 	vgui_recent_dirs_set_enabled(1);
 	check(vgui_file_dialog_open(nullptr, on_file_dialog, &log) == 1 &&
-		probe.default_location == "G:/seed/folder",
-		"recent dirs: empty default_location is injected from MRU head");
+		probe.default_location == "G:/seed/folder/" &&
+		std::string_view(vgui_recent_dirs_at(0)) == "G:/seed/folder",
+		"recent dirs: inject a folder-only location without altering the stored MRU");
 
 	vgui_file_dialog_desc desc;
 	vgui_file_dialog_desc_init(&desc);
