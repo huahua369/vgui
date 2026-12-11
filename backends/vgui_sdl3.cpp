@@ -488,6 +488,10 @@ bool app_mgr::init_gpu(bool is_vulkan, bool managed)
 #ifdef _DEBUG
 	debugmode = true;
 #endif // _DEBUG 
+	// Opt-in debug/test switch: SDL picks the low-power adapter on multi-GPU
+	// machines. Default remains the high-performance adapter.
+	const char* low_power_hint = SDL_GetHint("SDL_RENDER_GPU_LOW_POWER");
+	const bool prefer_low_power = low_power_hint && *low_power_hint == '1';
 	if (is_vulkan)
 	{
 		SDL_PropertiesID props = SDL_CreateProperties();
@@ -515,7 +519,10 @@ bool app_mgr::init_gpu(bool is_vulkan, bool managed)
 		vk11Features.variablePointersStorageBuffer = VK_FALSE;
 		vk11Features.variablePointers = VK_FALSE;
 		vk11Features.protectedMemory = VK_FALSE;
-		vk11Features.samplerYcbcrConversion = VK_TRUE;
+		// The UI renderer does not use YCbCr conversion, and Intel UHD 630
+		// does not expose this optional Vulkan 1.1 feature. Requiring it would
+		// make the low-power (integrated GPU) device ineligible.
+		vk11Features.samplerYcbcrConversion = prefer_low_power ? VK_FALSE : VK_TRUE;
 		const char* devext[] = { VK_KHR_MAINTENANCE_4_EXTENSION_NAME, VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME };
 		const char* insext[] = { VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME };
 		// 2. 填充 SDL_GPUVulkanOptions
@@ -532,6 +539,8 @@ bool app_mgr::init_gpu(bool is_vulkan, bool managed)
 		SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "vulkan");
 		SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
 		SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debugmode);
+		if (prefer_low_power)
+			SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN, true);
 		device = SDL_CreateGPUDeviceWithProperties(props);
 		SDL_DestroyProperties(props);
 	}
@@ -541,6 +550,12 @@ bool app_mgr::init_gpu(bool is_vulkan, bool managed)
 	if (!device) {
 		SDL_Log("GPU device create failed: %s", SDL_GetError());
 		return false;
+	}
+	{
+		SDL_PropertiesID props = SDL_GetGPUDeviceProperties(device);
+		SDL_Log("vgui GPU device: %s (low_power=%s)",
+			SDL_GetStringProperty(props, SDL_PROP_GPU_DEVICE_NAME_STRING, "?"),
+			low_power_hint ? low_power_hint : "0");
 	}
 	assert(!vgdev);
 	vgdev = vgpu_create_device(device, managed);
