@@ -15,8 +15,7 @@
 #include <vector>
 
 #include <ovg_c.h>
-#include <unicode/ubrk.h>
-#include <unicode/utext.h>
+#include "mapView.h"
 #include "tools/tools.hpp"
 
 namespace
@@ -202,18 +201,9 @@ namespace
 			return;
 		}
 
-		UErrorCode status = U_ZERO_ERROR;
-		std::unique_ptr<UText, decltype(&utext_close)> input(
-			utext_openUTF8(nullptr, first, last - first, &status), utext_close);
-		auto breaker = [&](UBreakIteratorType kind) {
-			std::unique_ptr<UBreakIterator, decltype(&ubrk_close)> it(
-				ubrk_open(kind, "root", nullptr, 0, &status), ubrk_close);
-			if (U_SUCCESS(status)) ubrk_setUText(it.get(), input.get(), &status);
-			return it;
-		};
-		auto line_breaks = breaker(UBRK_LINE);
-		auto graphemes = breaker(UBRK_CHARACTER);
-		if (U_FAILURE(status))
+		// Resolve ICU break offsets through the dynamically-loaded system ICU.
+		const hz::text_breaks tb = hz::icu_analyze_breaks(first, static_cast<int32_t>(last - first));
+		if (!tb.ok)
 		{
 			emit_line(first, last); // Keep the explicit line if ICU cannot be initialized.
 			return;
@@ -224,18 +214,21 @@ namespace
 		std::vector<edge> edges{{first, 0}};
 		std::vector<cut> cuts;
 		size_t style = 0, trimmed = 0;
-		ubrk_first(line_breaks.get());
-		int32_t soft = ubrk_next(line_breaks.get());
-		ubrk_first(graphemes.get());
-		int32_t grapheme = ubrk_next(graphemes.get());
+		size_t soft_idx = 0, grapheme_idx = 0;
+		const auto soft_at = [&]() -> int32_t {
+			return soft_idx < tb.lines.size() ? tb.lines[soft_idx] : -1;
+		};
+		const auto grapheme_at = [&]() -> int32_t {
+			return grapheme_idx < tb.graphemes.size() ? tb.graphemes[grapheme_idx] : -1;
+		};
 		const auto next_box = [&](auto from) {
 			return std::find_if(from, ranges.end(), [](const auto& r) { return r.box != nullptr; });
 		};
 		auto object = next_box(ranges.begin());
-		while (grapheme != UBRK_DONE || object != ranges.end())
+		while (grapheme_at() >= 0 || object != ranges.end())
 		{
 			const char* a = edges.back().pos;
-			const char* b = grapheme != UBRK_DONE ? first + grapheme : last;
+			const char* b = grapheme_at() >= 0 ? first + grapheme_at() : last;
 			if (object != ranges.end())
 			{
 				// Split ICU clusters at object edges (e.g. U+FFFC followed by
@@ -244,7 +237,7 @@ namespace
 				else b = std::min(b, object->first);
 			}
 			const int32_t end = static_cast<int32_t>(b - first);
-			while (grapheme != UBRK_DONE && grapheme <= end) grapheme = ubrk_next(graphemes.get());
+			while (grapheme_at() >= 0 && grapheme_at() <= end) ++grapheme_idx;
 			if (object != ranges.end() && b == object->last) object = next_box(object + 1);
 			double pen = edges.back().width;
 			bool oversized = false;
@@ -267,8 +260,8 @@ namespace
 			const bool space = std::all_of(a, b, [](char c) { return c == ' ' || c == '\t'; });
 			edges.push_back({b, pen, space, oversized});
 			if (!space) trimmed = index;
-			while (soft != UBRK_DONE && soft < end) soft = ubrk_next(line_breaks.get());
-			if (soft == end) cuts.push_back({trimmed, index});
+			while (soft_at() >= 0 && soft_at() < end) ++soft_idx;
+			if (soft_at() == end) cuts.push_back({trimmed, index});
 		}
 		if (edges.back().pos != last)
 		{

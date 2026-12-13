@@ -26,9 +26,8 @@ gui实现
 
 #include <ovg_c.h>
 #include "ovg_color_glyph.h"
-#include <unicode/ubrk.h>
-#include <unicode/utext.h>
 #include <unicode/utf8.h>
+#include "mapView.h"
 #include "tools/tools.hpp"
 
 #include <clipper2/clipper.h>
@@ -5643,19 +5642,18 @@ static void vgui_measure_label_column(vgui_widget* w, float row_height)
 			column.width = std::max(column.width, vgui_measure_text_range(font, fs, text + start, length));
 		};
 
-	// UText keeps the break offsets in UTF-8 bytes. Save them with the measured
-	// column so drawing uses exactly the same rows without segmenting again.
-	UErrorCode status = U_ZERO_ERROR;
-	std::unique_ptr<UText, decltype(&utext_close)> input(
-		utext_openUTF8(nullptr, text, size, &status), utext_close);
-	std::unique_ptr<UBreakIterator, decltype(&ubrk_close)> breaks(
-		ubrk_open(UBRK_CHARACTER, "root", nullptr, 0, &status), ubrk_close);
-	if (U_SUCCESS(status)) ubrk_setUText(breaks.get(), input.get(), &status);
-	if (U_SUCCESS(status))
+	// ICU break offsets are UTF-8 byte offsets. Resolve them through the
+	// dynamically-loaded system ICU (no static ICU link). Save them with the
+	// measured column so drawing uses exactly the same rows without segmenting again.
+	const hz::text_breaks breaks = hz::icu_analyze_breaks(text, size);
+	if (breaks.ok)
 	{
-		for (int32_t start = ubrk_first(breaks.get()), end = ubrk_next(breaks.get());
-			end != UBRK_DONE; start = end, end = ubrk_next(breaks.get()))
+		int32_t start = 0;
+		for (int32_t end : breaks.graphemes)
+		{
 			append(start, end);
+			start = end;
+		}
 		return;
 	}
 

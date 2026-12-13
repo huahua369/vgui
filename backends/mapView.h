@@ -344,6 +344,19 @@ namespace hz
 	std::vector<const char*> get_convert_name();
 	std::string icu_convert(const char* instring, int32_t inlen, const char* dst_name, const char* src_name);
 
+	// ICU accessed through the dynamically-loaded system library (no static ICU link).
+	// Text is UTF-8; all offsets are byte offsets into the original buffer.
+	// Returns true when the first strong-direction code point is right-to-left.
+	bool icu_text_is_rtl(const char* text, size_t len);
+
+	struct text_breaks
+	{
+		std::vector<int32_t> graphemes; // end offset of each grapheme cluster
+		std::vector<int32_t> lines;     // offset of each soft line-break opportunity
+		bool ok = false;                // false when ICU could not be initialized
+	};
+	text_breaks icu_analyze_breaks(const char* text, int32_t len);
+
 	size_t load_rc(int id, const char* type, std::string* opt);
 	struct file_zt
 	{

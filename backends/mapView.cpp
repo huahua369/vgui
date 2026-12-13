@@ -73,7 +73,9 @@
 #include <unicode/unistr.h>
 #include <unicode/ustring.h>
 #include <unicode/ubidi.h> 
-#include <unicode/uscript.h>  
+#include <unicode/uscript.h>
+#include <unicode/ubrk.h>
+#include <unicode/utext.h>
 #endif
 
 #if __has_include(<zip.h>)
@@ -3046,6 +3048,19 @@ namespace hz
 		int32_t(*_ucnv_countAvailable)(void);
 		const char* (*_ucnv_getAvailableName)(int32_t n);
 
+		// Dynamic-loading wrappers for the ICU APIs used by the host player and
+		// by vgui's own text layout.  Resolved from the system ICU DLL just like
+		// the other entries above, so callers do not have to link ICU statically.
+		UCharDirection(*_u_charDirection)(UChar32 c);
+		UBreakIterator* (*_ubrk_open)(UBreakIteratorType type, const char* locale,
+			const UChar* text, int32_t textLength, UErrorCode* status);
+		void (*_ubrk_close)(UBreakIterator* bi);
+		void (*_ubrk_setUText)(UBreakIterator* bi, UText* text, UErrorCode* status);
+		int32_t(*_ubrk_first)(UBreakIterator* bi);
+		int32_t(*_ubrk_next)(UBreakIterator* bi);
+		UText* (*_utext_openUTF8)(UText* ut, const char* s, int64_t len, UErrorCode* status);
+		UText* (*_utext_close)(UText* ut);
+
 		void* _handle;
 	};
 
@@ -3053,6 +3068,8 @@ namespace hz
 	,"ucnv_convert" , "uscript_getScript","uscript_hasScript","uscript_getName","uscript_getShortName",
 	"ucsdet_open", "ucsdet_close", "ucsdet_setText", "ucsdet_setDeclaredEncoding", "ucsdet_detect", "ucsdet_getName",
 	"ucnv_countAvailable","ucnv_getAvailableName",
+	"u_charDirection", "ubrk_open", "ubrk_close", "ubrk_setUText", "ubrk_first", "ubrk_next",
+	"utext_openUTF8", "utext_close",
 	};
 
 #ifdef _WIN32
@@ -3352,6 +3369,75 @@ namespace hz
 			}
 		}
 		return r;
+	}
+
+	// Decode one UTF-8 code point without pulling in ICU's U8_NEXT macro
+	// (that macro lives in a header but calls utf8_nextCharSafeBody in the lib).
+	static UChar32 next_utf8(const char* s, int32_t len, int32_t& i)
+	{
+		const unsigned char* p = reinterpret_cast<const unsigned char*>(s);
+		unsigned char c = p[i];
+		if (c < 0x80) { i += 1; return c; }
+		if (c < 0xE0 && i + 1 < len) { i += 2; return ((c & 0x1F) << 6) | (p[i - 1] & 0x3F); }
+		if (c < 0xF0 && i + 2 < len) { i += 3; return ((c & 0x0F) << 12) | ((p[i - 2] & 0x3F) << 6) | (p[i - 1] & 0x3F); }
+		if (i + 3 < len) { i += 4; return ((c & 0x07) << 18) | ((p[i - 3] & 0x3F) << 12) | ((p[i - 2] & 0x3F) << 6) | (p[i - 1] & 0x3F); }
+		i += 1; return 0xFFFD;
+	}
+
+	bool icu_text_is_rtl(const char* text, size_t len)
+	{
+		if (!icub) get_icu(U_ICU_VERSION_MAJOR_NUM);
+		if (!icub || !icub->_u_charDirection || !text) return false;
+		const int32_t n = static_cast<int32_t>(len);
+		for (int32_t i = 0; i < n;)
+		{
+			UChar32 cp = next_utf8(text, n, i);
+			switch (icub->_u_charDirection(cp))
+			{
+			case U_LEFT_TO_RIGHT: return false;
+			case U_RIGHT_TO_LEFT:
+			case U_RIGHT_TO_LEFT_ARABIC: return true;
+			default: break;
+			}
+		}
+		return false;
+	}
+
+	text_breaks icu_analyze_breaks(const char* text, int32_t len)
+	{
+		text_breaks out;
+		if (!icub) get_icu(U_ICU_VERSION_MAJOR_NUM);
+		if (!icub || !text || len <= 0) return out;
+		auto b = icub;
+		if (!b->_utext_openUTF8 || !b->_utext_close || !b->_ubrk_open ||
+			!b->_ubrk_close || !b->_ubrk_setUText || !b->_ubrk_first || !b->_ubrk_next)
+			return out;
+
+		UErrorCode status = U_ZERO_ERROR;
+		UText* ut = b->_utext_openUTF8(nullptr, text, len, &status);
+		if (U_FAILURE(status) || !ut) return out;
+
+		auto collect = [&](UBreakIteratorType type, std::vector<int32_t>& dest) {
+			UErrorCode st = U_ZERO_ERROR;
+			UBreakIterator* it = b->_ubrk_open(type, "root", nullptr, 0, &st);
+			if (!it || U_FAILURE(st)) return false;
+			b->_ubrk_setUText(it, ut, &st);
+			if (U_FAILURE(st)) { b->_ubrk_close(it); return false; }
+			// Callers iterate with start=0 and treat each entry as a segment END,
+			// so record ubrk_next() offsets only -- skip ubrk_first()'s 0 origin.
+			// This matches the original `for (start = first(), end = next(); ...)`
+			// loops in vgui.cpp / richtext.cpp exactly.
+			b->_ubrk_first(it);
+			for (int32_t p = b->_ubrk_next(it); p != UBRK_DONE; p = b->_ubrk_next(it))
+				dest.push_back(p);
+			b->_ubrk_close(it);
+			return true;
+		};
+		bool g = collect(UBRK_CHARACTER, out.graphemes);
+		bool l = collect(UBRK_LINE, out.lines);
+		b->_utext_close(ut);
+		out.ok = g && l;
+		return out;
 	}
 #endif
 
