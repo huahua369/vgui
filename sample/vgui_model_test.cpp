@@ -4321,6 +4321,32 @@ static void on_focus_change(vgui_context*, vgui_widget* old_w, vgui_widget* new_
 	c->last_new = new_w;
 }
 
+static void test_text_shaping_word_wrap(font_familys_t* fonts)
+{
+	// OVG interprets text_box_rt::word_wrap as a UBreakIteratorType. A zero
+	// value (the zero-init default) is UBRK_CHARACTER, which splits Arabic
+	// into per-letter shaping segments and breaks joining/ligatures.
+	std::unique_ptr<ovg_ctx_cb, decltype(&free_ctx_cb)> cb(new_ctx_cb(), free_ctx_cb);
+	std::unique_ptr<rvg_t, void (*)(rvg_t*)> vg(cb->new_rvg(cb->ac), cb->destroy_rvg);
+	std::unique_ptr<vgui_context, decltype(&vgui_destroy)> ctx(vgui_create(fonts, 16.0f), vgui_destroy);
+	vg->width = 320;
+	vg->height = 240;
+	vgui_context_set_size(ctx.get(), vg->width, vg->height);
+	auto* root = vgui_root(ctx.get());
+	vgui_widget_set_layout(root, VGUI_LAYOUT_ABSOLUTE);
+	auto* label = vgui_widget_add(root, VGUI_LABEL, "\xd8\xa7\xd9\x84\xd8\xb9\xd8\xb1\xd8\xa8\xd9\x8a\xd8\xa9");
+	vgui_widget_set_pos(label, 20, 30);
+
+	static int submitted_wrap = -1;
+	submitted_wrap = -1;
+	cb->add_text = [](rvg_t*, text_st_t*, text_style_t*, text_box_rt* b) {
+		if (b) submitted_wrap = (int)b->word_wrap;
+	};
+	vgui_draw(ctx.get(), cb.get(), vg.get());
+	check(submitted_wrap != 0,
+		"text shaping: vgui submits a non-character break iterator so Arabic joining is preserved");
+}
+
 static void test_tree_filter_and_focus(vgui_context* ui, const vgui_style& style)
 {
 	vgui_widget* tree = vgui_widget_add(vgui_root(ui), VGUI_TREE, nullptr);
@@ -6972,6 +6998,7 @@ int main()
 	test_dock_document_tabs(ui, style);
 	test_dock_multi_context(familys);
 	test_i18n_rtl(ui);
+	test_text_shaping_word_wrap(familys);
 	test_tree_filter_and_focus(ui, style);
 	test_popup(ui);
 	test_multi_click(ui, style);

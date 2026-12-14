@@ -13382,6 +13382,12 @@ static void vgui_text_prepare(vgui_context* ctx, vgui_widget* w,
 	run.box.text_align = { ax, ay };
 	run.box.rc = { x,y,tw, th };
 	run.box.baseline = (int)metrics.ascent;
+	// OVG treats word_wrap as a UBreakIteratorType: 0 (the zero-init default)
+	// is UBRK_CHARACTER and splits text into per-grapheme shaping segments,
+	// which breaks Arabic joining/ligatures. Use ICU line breaks so a whole
+	// Arabic word reaches HarfBuzz in one segment, matching other OVG callers
+	// and the documented text_box_rt default.
+	run.box.word_wrap = 2;
 	run.text.pos = { x, y };
 	run.text.size = { tw, height };
 	run.text.text = text.data();
