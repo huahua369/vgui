@@ -4347,6 +4347,74 @@ static void test_text_shaping_word_wrap(font_familys_t* fonts)
 		"text shaping: vgui submits a non-character break iterator so Arabic joining is preserved");
 }
 
+static void test_shaped_caret_metrics(font_familys_t* fonts)
+{
+	// The caret map must come from the same shaped runs the renderer draws:
+	// Arabic logical start sits at the visual right edge, Latin at the left.
+	text_box_rt box = {};
+	box.word_wrap = 2;
+	const char* arabic = "\xd8\xa7\xd9\x84\xd8\xb9\xd8\xb1\xd8\xa8\xd9\x8a\xd8\xa9";
+	int arabic_len = (int)strlen(arabic);
+	std::vector<float> arabic_x((size_t)arabic_len + 1, -1.0f);
+	float arabic_w = vg_measure_text_carets(fonts, 16, arabic, arabic_len,
+		&box, arabic_x.data());
+	check(arabic_w > 1.0f && arabic_x[0] > arabic_x[(size_t)arabic_len] + 1.0f,
+		"caret metrics: Arabic logical start maps to the visual right edge");
+	check(near(arabic_x[0], arabic_w, 0.5f) && near(arabic_x[(size_t)arabic_len], 0.0f, 0.5f),
+		"caret metrics: Arabic line ends span the shaped width");
+	check(near(arabic_x[1], arabic_x[0], 0.001f),
+		"caret metrics: UTF-8 continuation bytes share their character caret");
+
+	const char latin[] = "abc";
+	std::vector<float> latin_x(sizeof(latin), -1.0f);
+	float latin_w = vg_measure_text_carets(fonts, 16, latin, 3, &box, latin_x.data());
+	check(near(latin_x[0], 0.0f, 0.5f) && near(latin_x[3], latin_w, 0.5f),
+		"caret metrics: Latin boundaries advance left to right");
+}
+
+static void test_rtl_edit_caret_map(font_familys_t* fonts)
+{
+	// Click mapping must invert logical order for an RTL line. The widget has
+	// zero padding so its inner box matches the public rect exactly.
+	std::unique_ptr<ovg_ctx_cb, decltype(&free_ctx_cb)> cb(new_ctx_cb(), free_ctx_cb);
+	std::unique_ptr<rvg_t, void (*)(rvg_t*)> vg(cb->new_rvg(cb->ac), cb->destroy_rvg);
+	vg->width = 320;
+	vg->height = 240;
+	std::unique_ptr<vgui_context, decltype(&vgui_destroy)> ctx(vgui_create(fonts, 16.0f), vgui_destroy);
+	vgui_context_set_size(ctx.get(), vg->width, vg->height);
+	vgui_widget_set_layout(vgui_root(ctx.get()), VGUI_LAYOUT_ABSOLUTE);
+	vgui_context_set_direction(ctx.get(), VGUI_DIRECTION_RTL);
+	vgui_widget* edit = vgui_widget_add(vgui_root(ctx.get()), VGUI_EDIT, nullptr);
+	vgui_widget_set_pos(edit, 20, 30);
+	vgui_widget_set_size(edit, 200, 30);
+	vgui_widget_set_padding(edit, 0, 0, 0, 0);
+	const char* arabic = "\xd8\xa7\xd9\x84\xd8\xb9\xd8\xb1\xd8\xa8\xd9\x8a\xd8\xa9";
+	vgui_edit_set_text(edit, arabic);
+	vgui_update(ctx.get(), 0.016f);
+	vgui_set_focus(ctx.get(), edit);
+
+	float ex = 0, ey = 0, ew = 0, eh = 0;
+	vgui_widget_get_rect(edit, &ex, &ey, &ew, &eh);
+	float cy = ey + eh * 0.5f;
+	click_at(ctx.get(), ex + ew - 2.0f, cy);
+	check(vgui_edit_get_cursor(edit) == 0,
+		"RTL edit hit test: clicking the visual right edge places the caret at logical start");
+	click_at(ctx.get(), ex + 2.0f, cy);
+	check(vgui_edit_get_cursor(edit) == (int)strlen(arabic),
+		"RTL edit hit test: clicking the visual left edge places the caret at logical end");
+
+	vgui_edit_set_cursor(edit, 0);
+	vgui_input_key(ctx.get(), VGUI_KEY_LEFT, 1, 0);
+	vgui_input_key(ctx.get(), VGUI_KEY_LEFT, 0, 0);
+	check(vgui_edit_get_cursor(edit) == 2,
+		"RTL edit keys: visual Left advances to the next logical character");
+	vgui_input_key(ctx.get(), VGUI_KEY_RIGHT, 1, 0);
+	vgui_input_key(ctx.get(), VGUI_KEY_RIGHT, 0, 0);
+	check(vgui_edit_get_cursor(edit) == 0,
+		"RTL edit keys: visual Right returns to the previous logical character");
+	vgui_context_set_direction(ctx.get(), VGUI_DIRECTION_LTR);
+}
+
 static void test_tree_filter_and_focus(vgui_context* ui, const vgui_style& style)
 {
 	vgui_widget* tree = vgui_widget_add(vgui_root(ui), VGUI_TREE, nullptr);
@@ -6999,6 +7067,8 @@ int main()
 	test_dock_multi_context(familys);
 	test_i18n_rtl(ui);
 	test_text_shaping_word_wrap(familys);
+	test_shaped_caret_metrics(familys);
+	test_rtl_edit_caret_map(familys);
 	test_tree_filter_and_focus(ui, style);
 	test_popup(ui);
 	test_multi_click(ui, style);

@@ -1780,6 +1780,83 @@ static float vgui_text_width_n(vgui_widget* w, const char* text, int len)
 	return vgui_measure_text_range(vgui_font_for(ctx, w), (int)fs, text, len);
 }
 
+// Shaped caret metrics: visual x for every UTF-8 byte boundary, produced by
+// the exact shape() pipeline the renderer uses. This is the single source of
+// truth for edit-box cursor, selection and hit-test positions; unlike the
+// nominal-advance estimate above it accounts for Arabic joining and bidi
+// run reordering (logical byte 0 maps to the right edge in an RTL run).
+struct vgui_shaped_text
+{
+	std::vector<float> byte_x;
+	float width = 0.0f;
+};
+static void vgui_text_shaped(vgui_widget* w, const char* text, int len, vgui_shaped_text& out)
+{
+	out.byte_x.resize((size_t)len + 1);
+	text_box_rt box = {};
+	box.word_wrap = 2;   // matches vgui_text_prepare: ICU line breaking
+	vgui_context* ctx = w ? w->ctx : nullptr;
+	out.width = vg_measure_text_carets(vgui_font_for(ctx, w),
+		(int)vgui_font_size(ctx, w), text, len, &box, out.byte_x.data());
+}
+
+// Password edits draw one mask glyph per logical character. Keep the rendered
+// string in one place so measurement, drawing and hit tests use the same text.
+static std::string vgui_edit_shown_text(vgui_widget* w, const std::string& text)
+{
+	if (!w || !w->password) return text;
+	std::string shown;
+	shown.reserve(text.size());
+	for (int i = 0; i < (int)text.size();)
+	{
+		if (text[(size_t)i] == '\n')
+		{
+			shown.push_back('\n');
+			i++;
+		}
+		else
+		{
+			shown.push_back(w->password_char);
+			i = vgui_u8_next(text, i);
+		}
+	}
+	return shown;
+}
+
+// Byte-boundary bridges between the original line and its displayed form.
+// Password masking preserves character columns, so UTF-8 column counts are a
+// stable mapping in both directions.
+static int vgui_edit_line_to_shown_byte(const std::string& line,
+	const std::string& shown, int line_byte)
+{
+	return vgui_u8_byte_at_col(shown, vgui_u8_col_at_byte(line, line_byte));
+}
+
+static int vgui_edit_shown_to_line_byte(const std::string& line,
+	const std::string& shown, int shown_byte)
+{
+	return vgui_u8_byte_at_col(line, vgui_u8_col_at_byte(shown, shown_byte));
+}
+
+// Renderer alignment: origin_x = x + (tw - shaped_width) * ax, where ax is 1
+// in RTL and 0 in LTR, and tw is the unshaped box width (see vgui_text_prepare).
+static float vgui_text_align_offset(vgui_widget* w, float width,
+	const char* text, int len, float shaped_width)
+{
+	const bool rtl = vgui_is_rtl(w->ctx);
+	const float tw = std::max(width, vgui_text_width_n(w, text, len));
+	return (tw - shaped_width) * (rtl ? 1.0f : 0.0f);
+}
+
+// Left edge of the shaped glyph block for a line drawn with vgui_draw_text.
+static float vgui_edit_line_origin_x(vgui_widget* w, float ix, float iw,
+	const char* text, int len, float shaped_width)
+{
+	const bool rtl = vgui_is_rtl(w->ctx);
+	const float tx = rtl ? ix + w->edit_scroll_x : ix - w->edit_scroll_x;
+	return tx + vgui_text_align_offset(w, iw, text, len, shaped_width);
+}
+
 // Greedy word wrapping used by dialogs and toasts.  Existing newlines are
 // preserved, runs of spaces at a break are dropped, and a single glyph
 // wider than max_width still occupies its own line instead of looping.
@@ -1856,9 +1933,9 @@ static std::vector<std::string> vgui_wrap_text(vgui_context* ctx, vgui_widget* o
 	return lines;
 }
 
-// Widest rendered line of an edit box.  vgui_text_width already has a
-// full-string cache; this per-widget cache avoids rebuilding that key (and
-// the password mask) on every frame and on every scrollbar hit test.
+// Widest rendered line of an edit box. Shaping is not cheap, so cache it per
+// widget/font instead of rebuilding the password mask and run on every frame
+// and scrollbar hit test.
 static float vgui_edit_content_width(vgui_widget* w)
 {
 	if (!w) return 0.0f;
@@ -1870,36 +1947,16 @@ static float vgui_edit_content_width(vgui_widget* w)
 		w->edit_content_font_size == fs)
 		return w->edit_content_w;
 
-	float width = 0.0f;
 	int len = (int)w->edit_text.size();
 	if (!w->multiline)
 	{
 		size_t nl = w->edit_text.find('\n');
 		if (nl != std::string::npos) len = (int)nl;
 	}
-	if (w->password)
-	{
-		std::string masked;
-		masked.reserve((size_t)len);
-		for (int i = 0; i < len;)
-		{
-			if (w->edit_text[(size_t)i] == '\n')
-			{
-				masked.push_back('\n');
-				i++;
-			}
-			else
-			{
-				masked.push_back(w->password_char);
-				i = vgui_u8_next(w->edit_text, i);
-			}
-		}
-		width = vgui_text_width(w, masked);
-	}
-	else
-	{
-		width = vgui_text_width_n(w, w->edit_text.data(), len);
-	}
+	std::string shown = vgui_edit_shown_text(w, w->edit_text.substr(0, (size_t)len));
+	vgui_shaped_text shaped;
+	vgui_text_shaped(w, shown.data(), (int)shown.size(), shaped);
+	float width = shaped.width;
 
 	w->edit_content_w = width;
 	w->edit_content_w_valid = 1;
@@ -8208,24 +8265,35 @@ static void vgui_edit_line_bytes(const std::string& s, int line, int& begin, int
 	end = i;
 }
 
-// Nearest byte boundary to a local x position inside [begin, end), using the
-// real text metrics so clicks and carets agree with the rendered glyphs.
-static int vgui_edit_byte_from_x(vgui_widget* w, int begin, int end, float lx)
+// Nearest character boundary to a visual x position inside [begin, end). The
+// incoming x is measured from tx (the scrolled text-box edge); shaped byte_x
+// is measured from the shaped glyph block, so the renderer's alignment offset
+// is removed here. Password lines are hit-tested against the displayed mask.
+static int vgui_edit_byte_from_x(vgui_widget* w, int begin, int end, float tx_x)
 {
-	if (lx <= 0 || !w) return begin;
+	if (!w || begin >= end) return begin;
 	const std::string& s = w->edit_text;
-	int i = begin;
-	float prev = 0;
-	while (i < end)
+	std::string line = s.substr((size_t)begin, (size_t)(end - begin));
+	std::string shown = vgui_edit_shown_text(w, line);
+	vgui_shaped_text shaped;
+	vgui_text_shaped(w, shown.data(), (int)shown.size(), shaped);
+	if (shaped.byte_x.empty()) return begin;
+	float iw = std::max(0.0f, w->abs_w - w->padding[0] - w->padding[2]);
+	float align = vgui_text_align_offset(w, iw, shown.data(), (int)shown.size(), shaped.width);
+	float lx = tx_x - align;
+	int best = 0;
+	float best_d = std::fabs(shaped.byte_x[0] - lx);
+	for (int i = vgui_u8_next(shown, 0);; i = vgui_u8_next(shown, i))
 	{
-		int j = vgui_u8_next(s, i);
-		if (j > end) j = end;
-		float cur = prev + vgui_text_width_n(w, s.data() + i, j - i);
-		if (lx < (prev + cur) * 0.5f) return i;
-		prev = cur;
-		i = j;
+		float d = std::fabs(shaped.byte_x[(size_t)i] - lx);
+		if (d < best_d)
+		{
+			best_d = d;
+			best = i;
+		}
+		if (i == (int)shown.size()) break;
 	}
-	return end;
+	return begin + vgui_edit_shown_to_line_byte(line, shown, best);
 }
 
 static void vgui_edit_ensure_visible(vgui_widget* w)
@@ -8240,10 +8308,28 @@ static void vgui_edit_ensure_visible(vgui_widget* w)
 	int lb = 0, le = 0;
 	vgui_edit_line_bytes(w->edit_text, line, lb, le);
 	int upto = std::min(std::max(w->edit_cursor, lb), le);
-	float cx = vgui_text_width_n(w, w->edit_text.data() + lb, upto - lb);
+	std::string line_text = w->edit_text.substr((size_t)lb, (size_t)(le - lb));
+	std::string shown = vgui_edit_shown_text(w, line_text);
+	vgui_shaped_text shaped;
+	vgui_text_shaped(w, shown.data(), (int)shown.size(), shaped);
+	int caret_byte = vgui_edit_line_to_shown_byte(line_text, shown, upto - lb);
+	float ix = w->abs_x + w->padding[0];
+	float caret_x = vgui_edit_line_origin_x(w, ix, inner_w, shown.data(),
+		(int)shown.size(), shaped.width) + shaped.byte_x[(size_t)caret_byte];
 	float cy = line * lh;
-	if (cx - w->edit_scroll_x > inner_w - 2) w->edit_scroll_x = cx - inner_w + 2;
-	if (cx - w->edit_scroll_x < 0) w->edit_scroll_x = cx;
+	// RTL scrolls the text to the right to reveal a caret near the left edge;
+	// LTR scrolls it to the left to reveal one near the right edge.
+	bool rtl = vgui_is_rtl(w->ctx);
+	if (rtl)
+	{
+		if (caret_x < ix + 2) w->edit_scroll_x += ix + 2 - caret_x;
+		if (caret_x > ix + inner_w - 2) w->edit_scroll_x -= caret_x - (ix + inner_w - 2);
+	}
+	else
+	{
+		if (caret_x > ix + inner_w - 2) w->edit_scroll_x += caret_x - (ix + inner_w - 2);
+		if (caret_x < ix + 2) w->edit_scroll_x -= ix + 2 - caret_x;
+	}
 	if (w->multiline)
 	{
 		if (cy - w->edit_scroll_y > inner_h - lh) w->edit_scroll_y = cy - inner_h + lh;
@@ -8493,6 +8579,92 @@ static int vgui_edit_word_next(const std::string& s, int i)
 	return i;
 }
 
+// Move one caret stop in visual key direction (dir -1 left, +1 right). The
+// candidates come from the same shaped byte map used for drawing, so RTL runs
+// invert logical prev/next and ligature clusters are not split into syllables.
+static int vgui_edit_visual_move(vgui_widget* w, int from, int dir, bool word)
+{
+	if (!w || !dir) return from;
+	int line = 0, col = 0;
+	vgui_edit_line_col(w->edit_text, from, line, col);
+	(void)col;
+	int lb = 0, le = 0;
+	vgui_edit_line_bytes(w->edit_text, line, lb, le);
+	if (lb >= le) return from;
+	std::string line_text = w->edit_text.substr((size_t)lb, (size_t)(le - lb));
+	std::string shown = vgui_edit_shown_text(w, line_text);
+	vgui_shaped_text shaped;
+	vgui_text_shaped(w, shown.data(), (int)shown.size(), shaped);
+	if (shaped.byte_x.size() < 2) return from;
+
+	int at = vgui_edit_clamp_index(line_text, from - lb);
+	int shown_at = vgui_edit_line_to_shown_byte(line_text, shown, at);
+	float x = shaped.byte_x[(size_t)shown_at];
+	bool rtl_flow = shaped.byte_x[0] > shaped.byte_x.back() + 0.5f;
+	int logical_dir = rtl_flow ? -dir : dir;
+	std::vector<int> candidates;
+	if (word)
+	{
+		candidates.push_back(vgui_edit_line_to_shown_byte(line_text, shown,
+			vgui_edit_word_prev(line_text, at)));
+		candidates.push_back(vgui_edit_line_to_shown_byte(line_text, shown,
+			vgui_edit_word_next(line_text, at)));
+		std::sort(candidates.begin(), candidates.end(), [&](int a, int b) {
+			int da = a > shown_at ? a - shown_at : shown_at - a;
+			int db = b > shown_at ? b - shown_at : shown_at - b;
+			return da < db;
+			});
+	}
+	else
+	{
+		std::vector<int> bounds;
+		for (int i = 0;; i = vgui_u8_next(shown, i))
+		{
+			bounds.push_back(i);
+			if (i == (int)shown.size()) break;
+		}
+		if (logical_dir > 0)
+			candidates = std::move(bounds);
+		else
+			candidates.assign(bounds.rbegin(), bounds.rend());
+	}
+	// Pick the nearest candidate that is both logically forward for this key
+	// and visually forward. Zero-advance characters share the current caret x;
+	// they still count as one stop so crossing a soft hyphen moves the caret.
+	int best_shown = -1;
+	for (int candidate : candidates)
+	{
+		if (candidate == shown_at) continue;
+		if (logical_dir > 0 ? candidate < shown_at : candidate > shown_at) continue;
+		float delta = (shaped.byte_x[(size_t)candidate] - x) * (float)dir;
+		if (delta >= -0.5f)
+		{
+			best_shown = candidate;
+			break;
+		}
+	}
+	if (best_shown < 0) return from;
+	return lb + vgui_edit_shown_to_line_byte(line_text, shown, best_shown);
+}
+
+// Flow direction of the current cursor line, derived from the shaped caret
+// map. Used by Home/End to follow the visual start/end of an RTL line.
+static bool vgui_edit_line_is_rtl(vgui_widget* w)
+{
+	if (!w) return false;
+	int line = 0, col = 0;
+	vgui_edit_line_col(w->edit_text, w->edit_cursor, line, col);
+	(void)col;
+	int lb = 0, le = 0;
+	vgui_edit_line_bytes(w->edit_text, line, lb, le);
+	std::string line_text = w->edit_text.substr((size_t)lb, (size_t)(le - lb));
+	std::string shown = vgui_edit_shown_text(w, line_text);
+	vgui_shaped_text shaped;
+	vgui_text_shaped(w, shown.data(), (int)shown.size(), shaped);
+	return shaped.byte_x.size() > 1 &&
+		shaped.byte_x[0] > shaped.byte_x.back() + 0.5f;
+}
+
 static void vgui_edit_move(vgui_widget* w, int new_cursor, bool select)
 {
 	w->edit_cursor = vgui_edit_clamp_index(w->edit_text, new_cursor);
@@ -8543,13 +8715,13 @@ static int vgui_edit_index_at(vgui_widget* w, float x, float y)
 {
 	float ix = w->abs_x + w->padding[0];
 	float iw = std::max(0.0f, w->abs_w - w->padding[0] - w->padding[2]);
-	float lx = vgui_is_rtl(w->ctx)
-		? ix + iw + w->edit_scroll_x - x
-		: x - ix + w->edit_scroll_x;
+	bool rtl = vgui_is_rtl(w->ctx);
+	float tx = rtl ? ix + w->edit_scroll_x : ix - w->edit_scroll_x;
+	float tx_x = x - tx;
 	int line = vgui_edit_line_at_y(w, y);
 	int lb = 0, le = 0;
 	vgui_edit_line_bytes(w->edit_text, line, lb, le);
-	return vgui_edit_byte_from_x(w, lb, le, lx);
+	return vgui_edit_byte_from_x(w, lb, le, tx_x);
 }
 
 // Word (or single CJK character / whitespace run) around a byte index.
@@ -8757,18 +8929,25 @@ static bool vgui_edit_key(vgui_widget* w, int key, int down, int mods)
 		}
 		return true;
 	case VGUI_KEY_LEFT:
-		vgui_edit_move(w, ctrl ? vgui_edit_word_prev(w->edit_text, w->edit_cursor) : vgui_u8_prev(w->edit_text, w->edit_cursor), shift);
+		vgui_edit_move(w, vgui_edit_visual_move(w, w->edit_cursor, -1, ctrl), shift);
 		return true;
 	case VGUI_KEY_RIGHT:
-		vgui_edit_move(w, ctrl ? vgui_edit_word_next(w->edit_text, w->edit_cursor) : vgui_u8_next(w->edit_text, w->edit_cursor), shift);
+		vgui_edit_move(w, vgui_edit_visual_move(w, w->edit_cursor, 1, ctrl), shift);
 		return true;
 	case VGUI_KEY_HOME:
-		vgui_edit_move(w, ctrl ? 0 : vgui_edit_byte_from_line_col(w->edit_text, line, 0), shift);
+		if (ctrl || !vgui_edit_line_is_rtl(w))
+			vgui_edit_move(w, ctrl ? 0 : vgui_edit_byte_from_line_col(w->edit_text, line, 0), shift);
+		else
+			vgui_edit_move(w, vgui_edit_byte_from_line_col(w->edit_text, line, 1 << 30), shift);
 		return true;
 	case VGUI_KEY_END:
 		if (ctrl)
 		{
 			vgui_edit_move(w, size, shift);
+		}
+		else if (vgui_edit_line_is_rtl(w))
+		{
+			vgui_edit_move(w, vgui_edit_byte_from_line_col(w->edit_text, line, 0), shift);
 		}
 		else
 		{
@@ -14376,10 +14555,12 @@ static void vgui_draw_edit(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 	struct vgui_edit_draw_line
 	{
 		std::string shown;
+		vgui_shaped_text shaped;
 		int line_start = 0;
 		int line_end = 0;
 		int caret_byte = 0;
 		float ty = 0;
+		float origin_x = 0;
 	};
 	std::vector<vgui_edit_draw_line> draw_lines;
 	std::vector<vgui_sel_band> sel_bands;
@@ -14391,49 +14572,52 @@ static void vgui_draw_edit(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 		int line_end = line_start;
 		while (line_end < (int)w->edit_text.size() && w->edit_text[(size_t)line_end] != '\n') line_end++;
 		std::string line = w->edit_text.substr((size_t)line_start, (size_t)(line_end - line_start));
-		std::string shown = line;
-		if (w->password)
-		{
-			shown.clear();
-			for (int i = 0; i < (int)line.size(); i = vgui_u8_next(line, i))
-				shown.push_back(w->password_char);
-		}
+		std::string shown = vgui_edit_shown_text(w, line);
+		vgui_shaped_text shaped;
+		vgui_text_shaped(w, shown.data(), (int)shown.size(), shaped);
+		float origin_x = vgui_edit_line_origin_x(w, ix, iw, shown.data(),
+			(int)shown.size(), shaped.width);
 		float ty = iy - w->edit_scroll_y + line_index * lh;
 
 		if (sel_b > sel_a && sel_a < line_end && sel_b > line_start)
 		{
 			int a = std::max(sel_a, line_start) - line_start;
 			int b = std::min(sel_b, line_end) - line_start;
-			int sa = vgui_u8_byte_at_col(shown, vgui_u8_col_at_byte(line, a));
-			int sb = vgui_u8_byte_at_col(shown, vgui_u8_col_at_byte(line, b));
-			float wa = vgui_text_width_n(w, shown.data(), sa);
-			float wb = vgui_text_width_n(w, shown.data(), sb);
-			float sx = rtl ? tx + iw - wb : tx + wa;
-			float sw = wb - wa;
+			int sa = vgui_edit_line_to_shown_byte(line, shown, a);
+			int sb = vgui_edit_line_to_shown_byte(line, shown, b);
+			float xa = origin_x + shaped.byte_x[(size_t)sa];
+			float xb = origin_x + shaped.byte_x[(size_t)sb];
+			float x0 = std::min(xa, xb);
+			float x1 = std::max(xa, xb);
 			// 选中换行符时补一小段尾巴，让跨行选中看起来是连续的
 			if (sel_b > line_end)
 			{
 				float tail = std::min(st.edit.selection_tail_max_width, lh * st.edit.selection_tail_line_ratio);
-				if (rtl)
-					sx -= tail;	// RTL 下选区末端在左侧
-				sw += tail;
+				if (xb >= xa) x1 += tail;
+				else x0 -= tail;
 			}
-			if (sw < st.edit.selection_min_width) sw = st.edit.selection_min_width;
+			if (x1 - x0 < st.edit.selection_min_width)
+			{
+				if (xb >= xa) x1 = x0 + st.edit.selection_min_width;
+				else x0 = x1 - st.edit.selection_min_width;
+			}
 			vgui_sel_band band;
-			band.x0 = sx;
-			band.x1 = sx + sw;
+			band.x0 = x0;
+			band.x1 = x1;
 			band.y0 = ty;
 			band.y1 = ty + lh;
 			sel_bands.push_back(band);
 		}
 
 		vgui_edit_draw_line dl;
-		dl.caret_byte = vgui_u8_byte_at_col(shown,
-			vgui_u8_col_at_byte(line, w->edit_cursor - line_start));
+		dl.shaped = std::move(shaped);
+		dl.caret_byte = vgui_edit_line_to_shown_byte(line, shown,
+			vgui_edit_clamp_index(line, w->edit_cursor - line_start));
 		dl.shown = std::move(shown);
 		dl.line_start = line_start;
 		dl.line_end = line_end;
 		dl.ty = ty;
+		dl.origin_x = origin_x;
 		draw_lines.push_back(std::move(dl));
 
 		if (line_end >= (int)w->edit_text.size()) break;
@@ -14458,8 +14642,7 @@ static void vgui_draw_edit(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 		if (w->focused && w->edit_cursor >= dl.line_start && w->edit_cursor <= dl.line_end)
 		{
 			// Draw the caret only for the line containing the cursor.
-			float prefix = vgui_text_width_n(w, dl.shown.data(), dl.caret_byte);
-			float cx = rtl ? tx + iw - prefix : tx + prefix;
+			float cx = dl.origin_x + dl.shaped.byte_x[(size_t)dl.caret_byte];
 			bool blink = (std::fmod(w->caret_blink, st.edit.caret_blink_period) <
 				st.edit.caret_blink_period * st.edit.caret_blink_duty);
 			if (blink)
@@ -14468,21 +14651,22 @@ static void vgui_draw_edit(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 
 		if (!w->ime_text.empty() && w->edit_cursor >= dl.line_start && w->edit_cursor <= dl.line_end)
 		{
-			float prefix = vgui_text_width_n(w, dl.shown.data(), dl.caret_byte);
-			float cx = rtl ? tx + iw - prefix : tx + prefix;
-			if (rtl)
-				vgui_draw_text_raw(ctx, cb, vg, w, w->ime_text, cx - std::max(iw, 1.0f), dl.ty,
-					std::max(iw, 1.0f), lh, ctx->theme.accent, 1.0f, 0.5f);
-			else
-				vgui_draw_text_raw(ctx, cb, vg, w, w->ime_text, cx, dl.ty, iw, lh,
-					ctx->theme.accent, 0.0f, 0.5f);
+			float cx = dl.origin_x + dl.shaped.byte_x[(size_t)dl.caret_byte];
+			float ime_w = std::max(iw, 1.0f);
+			float ime_x = rtl ? cx - ime_w : cx;
+			vgui_shaped_text ime_shaped;
+			vgui_text_shaped(w, w->ime_text.data(), (int)w->ime_text.size(), ime_shaped);
+			float ime_origin = ime_x + vgui_text_align_offset(w, ime_w,
+				w->ime_text.data(), (int)w->ime_text.size(), ime_shaped.width);
+			vgui_draw_text_raw(ctx, cb, vg, w, w->ime_text, ime_x, dl.ty, ime_w, lh,
+				ctx->theme.accent, rtl ? 1.0f : 0.0f, 0.5f);
 			int ia = vgui_edit_clamp_index(w->ime_text, w->ime_cursor);
 			int ib = vgui_edit_clamp_index(w->ime_text, w->ime_cursor + w->ime_length);
 			if (ib < ia) std::swap(ia, ib);
-			float ua = vgui_text_width_n(w, w->ime_text.data(), ia);
-			float ub = vgui_text_width_n(w, w->ime_text.data(), ib);
-			float ux = rtl ? cx - ub : cx + ua;
-			float uw = ub - ua;
+			float ua = ime_origin + ime_shaped.byte_x[(size_t)ia];
+			float ub = ime_origin + ime_shaped.byte_x[(size_t)ib];
+			float ux = std::min(ua, ub);
+			float uw = std::fabs(ub - ua);
 			vgui_fill_rect(cb, vg, ux, dl.ty + lh - st.edit.ime_underline_width,
 				std::max(st.edit.ime_underline_min_width, uw), st.edit.ime_underline_width, 0,
 				ctx->theme.accent);
@@ -23256,12 +23440,23 @@ extern "C" {
 		int lb = 0, le = 0;
 		vgui_edit_line_bytes(w->edit_text, line, lb, le);
 		int upto = std::min(std::max(w->edit_cursor, lb), le);
-		float caret_x = vgui_text_width_n(w, w->edit_text.data() + lb, upto - lb);
+		std::string line_text = w->edit_text.substr((size_t)lb, (size_t)(le - lb));
+		std::string shown = vgui_edit_shown_text(w, line_text);
+		vgui_shaped_text shaped;
+		vgui_text_shaped(w, shown.data(), (int)shown.size(), shaped);
+		int caret_byte = vgui_edit_line_to_shown_byte(line_text, shown, upto - lb);
+		float rx = vgui_edit_line_origin_x(w, w->abs_x + w->padding[0],
+			w->abs_w - w->padding[0] - w->padding[2], shown.data(),
+			(int)shown.size(), shaped.width) + shaped.byte_x[(size_t)caret_byte];
 		float cell = 0;
 		if (!w->ime_text.empty())
-			cell = vgui_text_width_n(w, w->ime_text.data(), vgui_u8_next(w->ime_text, 0));
+		{
+			int first = vgui_u8_next(w->ime_text, 0);
+			vgui_shaped_text ime_shaped;
+			vgui_text_shaped(w, w->ime_text.data(), first, ime_shaped);
+			cell = ime_shaped.width;
+		}
 		if (cell < 1) cell = vgui_font_size(ctx, w);
-		float rx = w->abs_x + w->padding[0] - w->edit_scroll_x + caret_x;
 		float ry = w->abs_y + w->padding[1] - w->edit_scroll_y + line * lh;
 		if (x) *x = (int)std::floor(rx);
 		if (y) *y = (int)std::floor(ry);
