@@ -372,12 +372,16 @@ struct editor_state
 	vgui_item_id gameview_panel = 0;
 	/* 面板拖出/合并引擎（tear-off 入队、浮动窗口生命周期、合并回收）。 */
 	dock_floater_host floater;
-	/* 跨窗口 drop 命中组件（Dock C）。当前 game_editor 只有一个常驻窗口，
-	 * 仅注册主 Dock 为 target——命中永远落在源 Dock，迁移路径按设计安全
-	 * 退化为 B 的“拖回即合并”。此处保留完整接线作为宿主接入范例：未来
-	 * 增加第二个带 Dock 的窗口时，只需对它 register_target() 即可激活
-	 * 跨窗口迁移 / 一次连续拖放，无需改动钩子。 */
+	/* 跨窗口 drop 命中组件（Dock C）。默认只注册主 Dock，行为安全退化为
+	 * B 的“拖回即合并”；VGUI_XDOCK_AUX=1 时额外创建下面这个带 Dock 的
+	 * 副窗口并注册为 target，跨窗口迁移 / 一次连续拖放即可真实触发。 */
 	std::unique_ptr<crosswindow_dock_host> xdock;
+	/* 可选的第二个常驻 Dock 窗口（跨窗口停靠演示目标）。窗口归 app_mgr，
+	 * context 归 viewport；关闭副窗口前先把 GAME VIEW 搬回主 Dock，避免
+	 * 页面随副 context 一起销毁。 */
+	os_window* aux_window = nullptr;
+	vgui_context* aux_ui = nullptr;
+	vgui_widget* aux_dock = nullptr;
 	/* 主机/后端句柄缓存（main() 启动时填充，供 tear_off 回调与浮动窗口工厂
 	 * 使用）。 */
 	app_mgr* wg = nullptr;
@@ -3948,6 +3952,34 @@ static void save_editor_layout(editor_state& state, const std::string& path)
 	fflush(stdout);
 }
 
+/* 副窗口关闭 / 进程退出前，把迁移过去的 GAME VIEW 搬回主 Dock，避免页面
+ * 随副 context 一起销毁；其余面板在副 Dock 里只是占位页，直接随之释放。 */
+static void return_gameview_to_main(editor_state& state)
+{
+	if (!state.shell || !state.aux_dock || state.gameview.dock != state.aux_dock)
+		return;
+	state.gameview.release_texture();
+	vgui_widget* page = build_gameview_page(state.ui, state.shell->dock());
+	if (!page)
+		return;
+	vgui_dock_panel_desc desc;
+	vgui_dock_panel_desc_default(&desc);
+	desc.id = "gameview";
+	desc.title = "GAME VIEW";
+	desc.panel = page;
+	desc.zone = VGUI_DOCK_RIGHT;
+	const vgui_item_id panel = vgui_dock_add(state.shell->dock(), &desc);
+	if (!panel)
+	{
+		vgui_widget_destroy(page);
+		return;
+	}
+	state.gameview_panel = panel;
+	state.gameview.ui = state.ui;
+	state.gameview.window = nullptr;
+	state.gameview.dock = nullptr;
+}
+
 int main()
 {
 	// ---- 后端初始化 ----
@@ -4037,13 +4069,73 @@ int main()
 		g.gameview.ui = g.ui;
 	}
 
-	/* 跨窗口命中组件：构造并注册主 Dock 为唯一 drop target。game_editor
-	 * 当前只有一个常驻窗口，register_target 一个即可；下方的跨窗口钩子已
-	 * 完整接线，未来增加第二个带 Dock 的窗口时只需对它 register_target()
-	 * 即可激活跨窗口迁移 / 一次连续拖放，不必改动任何钩子。显式传 ui，
-	 * 不依赖 viewport->ui 的赋值时机。 */
+	/* 可选的第二个常驻 Dock 窗口：VGUI_XDOCK_AUX=1 开启。放在主窗口右侧，
+	 * 有自己的 vgui_context 与 Dock；默认不创建，保持既有单窗口行为。 */
+	if (std::getenv("VGUI_XDOCK_AUX"))
+	{
+		const int aux_w = 720, aux_h = 520;
+		os_window* aux = wg->create("vgui 跨窗口停靠目标", aux_w, aux_h, 0, true);
+		if (aux)
+		{
+			int mx = 0, my = 0, mw = 0, mh = 0;
+			SDL_GetWindowPosition(form->window, &mx, &my);
+			SDL_GetWindowSize(form->window, &mw, &mh);
+			SDL_SetWindowPosition(aux->window, mx + mw + 24, my + 40);
+
+			vgui_context* aux_ui = vgui_create(familys, 16.0f);
+			vgui_context_set_size(aux_ui, aux_w, aux_h);
+			vgui_widget* root = vgui_root(aux_ui);
+			vgui_widget_set_layout(root, VGUI_LAYOUT_COLUMN);
+			vgui_widget_set_padding(root, 0, 0, 0, 0);
+			vgui_widget_set_gap(root, 0);
+			vgui_widget_set_align_items(root, VGUI_ALIGN_STRETCH);
+			g.aux_dock = vgui_widget_add(root, VGUI_DOCK, nullptr);
+			vgui_widget_set_grow(g.aux_dock, 1.0f);
+			vgui_widget_set_align_self(g.aux_dock, VGUI_ALIGN_STRETCH);
+			vgui_dock_set_zone_size(g.aux_dock, VGUI_DOCK_BOTTOM, 120.0f);
+			const struct { const char* id; const char* title; uint32_t color; } aux_pages[] = {
+				{ "aux-outliner", "AUX OUTLINER", 0xFF1B243A },
+				{ "aux-console", "AUX CONSOLE", 0xFF243A24 },
+			};
+			for (const auto& page : aux_pages)
+			{
+				vgui_widget* body = vgui_widget_create(aux_ui, VGUI_PANEL, nullptr);
+				vgui_widget_set_layout(body, VGUI_LAYOUT_COLUMN);
+				vgui_widget_set_padding(body, 12, 12, 12, 12);
+				vgui_widget_set_background(body, page.color);
+				vgui_widget* label = vgui_widget_add(body, VGUI_LABEL, page.title);
+				vgui_widget_set_size(label, 0, 24);
+				vgui_widget_set_text_color(label, 0xFFE6EDF5);
+				vgui_dock_panel_desc desc;
+				vgui_dock_panel_desc_default(&desc);
+				desc.id = page.id;
+				desc.title = page.title;
+				desc.panel = body;
+				desc.zone = VGUI_DOCK_CENTER;
+				vgui_dock_add(g.aux_dock, &desc);
+			}
+			if (host.attach(aux, aux_ui))
+			{
+				g.aux_window = aux;
+				g.aux_ui = aux_ui;
+			}
+			else
+			{
+				vgui_destroy(aux_ui);
+				if (aux->viewport) aux->viewport->ui = nullptr;
+				wg->destroy(aux->id);
+				g.aux_dock = nullptr;
+			}
+		}
+	}
+
+	/* 跨窗口命中组件：主 Dock 总是 target；副窗口存在时一并注册，下方的
+	 * 跨窗口钩子无需改动即可把面板迁移到它。显式传 ui，不依赖 viewport
+	 * ->ui 的赋值时机。 */
 	g.xdock = std::make_unique<crosswindow_dock_host>(wg);
 	g.xdock->register_target(form, g.shell->dock(), "main", ui);
+	if (g.aux_window)
+		g.xdock->register_target(g.aux_window, g.aux_dock, "aux", g.aux_ui);
 
 	/* 面板拖出/合并引擎接线：GAME VIEW 面板的页面在面板所在 context 里
 	 * 重建（remove 模式），其余面板 detach 保留真实页 + 内置占位页。 */
@@ -4109,8 +4201,8 @@ int main()
 	/* 跨窗口迁移钩子（Dock C）。resolve 转发给命中组件；migrate_page 在
 	 * 目标 context 重建 GAME VIEW 真实页（widget 不能跨 context，且原生
 	 * 纹理已由 teardown_page 在源侧释放、下一帧 sync_texture 按新 owner
-	 * 重绑）；migrated 同步 GAME VIEW 的归属指针。当前只注册了主 Dock，
-	 * 这些钩子不会被真正触发，但保证加第二个窗口后零改动即可工作。 */
+	 * 重绑）；migrated 同步 GAME VIEW 的归属指针。VGUI_XDOCK_AUX=1 开启
+	 * 第二个 Dock 后，这些钩子被真实拖放 / 确定性探针触发。 */
 	fhooks.crosswindow_user = &g;
 	fhooks.resolve_target = +[](float sx, float sy,
 		crosswindow_drop_result& out, void* user) -> bool
@@ -4150,7 +4242,8 @@ int main()
 
 	dock_floater_opts fopts;
 	/* VGUI_XDOCK_WIRING=1 显式开启一次连续拖放；默认关闭，保持既有 B 的
-	 * 两段式行为与所有现有自测不变。单窗口下即使开启也会安全退化为合并。 */
+	 * 两段式行为与所有现有自测不变。只有同时开了 VGUI_XDOCK_AUX 才有
+	 * 第二个 Dock 可迁，否则仍安全退化为合并。 */
 	fopts.continuous_docking = (std::getenv("VGUI_XDOCK_WIRING") != nullptr);
 	g.floater.attach(wg, &host, g.shell->dock(), form, familys, 16.0f,
 		fopts, fhooks);
@@ -4180,10 +4273,52 @@ int main()
 		if (form->pending_close)
 			running = false;
 
+		/* 副窗口关闭：先把可能迁过去的 GAME VIEW 搬回主 Dock，再销毁它的
+		 * UI context / rvg / OS 窗口；跨窗口注册表同步摘掉该 target。 */
+		if (g.aux_window && g.aux_window->pending_close)
+		{
+			return_gameview_to_main(g);
+			if (g.xdock)
+				g.xdock->unregister_target(g.aux_window);
+			host.detach(g.aux_window);
+			vgui_destroy(g.aux_ui);
+			if (g.aux_window->viewport)
+				g.aux_window->viewport->ui = nullptr;
+			wg->destroy(g.aux_window->id);
+			g.aux_window = nullptr;
+			g.aux_ui = nullptr;
+			g.aux_dock = nullptr;
+		}
+
+		/* 有副 Dock 时，用确定性探针把 GAME VIEW 从主 Dock 直接迁到它，
+		 * 覆盖真正的跨窗口 tab 命中 / 目标 ctx 重建 / 归属指针同步路径。 */
+		if (max_frames > 0 && g.aux_window && frame == max_frames / 3)
+		{
+			float sx = 0, sy = 0;
+			if (g.xdock->screen_point_for(g.aux_window, g.aux_dock,
+					VGUI_DOCK_CENTER, -1, sx, sy))
+			{
+				g.floater.request_direct_migrate(g.gameview_panel, sx, sy);
+				printf("PROBE queued direct migration to aux dock at frame %d\n",
+					frame);
+				fflush(stdout);
+			}
+		}
+
 		/* 面板拖出/合并引擎：处理入队的 tear-off（建无边框浮动窗口）、实时
 		 * 拖动跟随、浮动窗口合并回收。放在 begin_frame 之前，建出的窗口
 		 * 当帧就得到更新；一次 host.end_frame() 覆盖主窗口 + 全部浮动窗口。 */
 		g.floater.tick();
+		if (max_frames > 0 && g.aux_window && frame == max_frames / 3 + 2)
+		{
+			printf("INFO xdock aux: targets=%zu windows=%zu panel_in_aux=%d "
+				"gameview_ui_is_aux=%d panel=%llu\n",
+				g.xdock->target_count(), host.size(),
+				vgui_dock_get_index(g.aux_dock, g.gameview_panel) >= 0 ? 1 : 0,
+				g.gameview.ui == g.aux_ui ? 1 : 0,
+				(unsigned long long)g.gameview_panel);
+			fflush(stdout);
+		}
 
 		/* 视口抗锯齿：2D 矢量上下文（ovg）唯一的抗锯齿开关就是 MSAA 采样数，
 		 * Canvas / NodeGraph / 所有面板的斜边和圆点都靠它平滑。把 View > MSAA
@@ -4666,27 +4801,38 @@ int main()
 		 * SDL_EVENT_WINDOW_CLOSE_REQUESTED → pending_close → 合并回主 Dock
 		 * 路径，验证关掉浮动窗口后编辑器继续渲染且面板回到主 Dock。 */
 		if (max_frames > 0 && frame == max_frames * 2 / 3
-			&& g.floater.floater_count() > 0
 			&& std::getenv("VGUI_ALLOW_MERGE"))
 		{
-			if (os_window* fw_win = g.floater.floater_window(g.gameview_panel))
+			if (g.floater.floater_count() > 0)
+			{
+				if (os_window* fw_win = g.floater.floater_window(g.gameview_panel))
+				{
+					SDL_Event ev = {};
+					ev.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+					ev.window.windowID = fw_win->id;
+					SDL_PushEvent(&ev);
+				}
+				printf("PROBE pushed close request for a floating window "
+					"(floaters=%zu)\n", g.floater.floater_count());
+			}
+			else if (g.aux_window)
 			{
 				SDL_Event ev = {};
 				ev.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
-				ev.window.windowID = fw_win->id;
+				ev.window.windowID = g.aux_window->id;
 				SDL_PushEvent(&ev);
+				printf("PROBE pushed close request for the aux dock window\n");
 			}
-			printf("PROBE pushed close request for a floating window "
-				"(floaters=%zu)\n", g.floater.floater_count());
 			fflush(stdout);
 		}
-		/* 合并后确认：浮动窗口已销毁、面板回到主 Dock（gameview.ui 指回主
-		 * 上下文），且游戏视图纹理仍绑定（跨上下文重建成功）。 */
+		/* 合并 / 副窗口关闭后确认：浮动窗口或 aux 已销毁、面板回到主 Dock
+		 * （gameview.ui 指回主上下文），游戏视图纹理仍绑定。 */
 		if (max_frames > 0 && frame == max_frames * 2 / 3 + 3)
 		{
-			printf("INFO after merge: floaters=%zu gameview_ui_is_main=%d "
-				"panel=%llu texture=%s\n",
+			printf("INFO after merge: floaters=%zu aux_alive=%d "
+				"gameview_ui_is_main=%d panel=%llu texture=%s\n",
 				g.floater.floater_count(),
+				g.aux_window ? 1 : 0,
 				g.gameview.ui == g.ui ? 1 : 0,
 				(unsigned long long)g.gameview_panel,
 				g.gameview.texture ? "bound" : "none");
@@ -4697,6 +4843,8 @@ int main()
 	}
 
 	// ---- 清理 ----
+	/* 迁移到副 Dock 的 GAME VIEW 先回主 Dock，布局保存才能记录真实归属。 */
+	return_gameview_to_main(g);
 	/* Save before the shell and floater windows are torn down: capture_layout()
 	 * reads the live dock and capture_floaters() samples the OS rectangles. */
 	save_editor_layout(g, layout_path);

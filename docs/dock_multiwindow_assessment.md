@@ -585,3 +585,29 @@ setter `set_viewports_enabled()` 全仓库无调用（`docking()` 的唯一调�
 回归：`ctest` 5/5；B floater demo 22/22；crosswindow 74/74（序列化层未动）；game_editor SIM_DRAG floaters=1；kit PASS（debug）；release/debug 全量构建通过。
 
 > 坑：Python `SetProcessDPIAware()` 后 `MoveWindow` 用物理像素，而 SDL 的 `GetWindowSize` 是 client 点且不含边框——验证数值会有固定偏移，断言要比对「保存值 → 恢复值」而非「注入值 → 保存值」。
+
+---
+
+## 18. 实施记录：game_editor 第二 Dock 与跨窗口迁移实机验证（2026-12-15）
+
+> 落实 §15.4「只注册主 Dock，跨窗口路径永不触发」的遗留项。仍不改 core / 跨窗口组件，只在 `sample/vgui_game_editor.cpp` 增加**可选**的第二常驻 Dock 窗口，把已接好的钩子真正跑通；§15.2「不为演示恢复专用窗口架构」的决策保留为「默认不建窗口」。
+
+### 18.1 改动
+
+| 项 | 内容 |
+|---|---|
+| 环境变量 | `VGUI_XDOCK_AUX=1` 创建第二 OS 窗口（720×520，置于主窗口右侧），有自己的 `vgui_context` + `VGUI_DOCK`（两个占位页）；默认不创建，单窗口行为 / 截图基线不变 |
+| 注册 | `crosswindow_dock_host::register_target(aux_win, aux_dock, "aux", aux_ui)`；主 Dock 仍注册为 `"main"`。`xdock` 现有两个 target，跨窗口命中与迁移路径不再是死代码 |
+| 生命周期 | 副窗口 `pending_close` → `return_gameview_to_main()` 先把 GAME VIEW 在目标 ctx 重建回主 Dock → 摘 target / `host.detach` / `vgui_destroy(aux_ui)` / `wg->destroy`；退出清理同样先回迁，布局保存记录真实归属 |
+| 有界探针 | `VGUI_EDITOR_FRAMES=N` 下第 N/3 帧用 `request_direct_migrate()` 把 GAME VIEW 从主 Dock 直接迁到 aux；第 N/3+2 帧输出 `panel_in_aux` / `gameview_ui_is_aux`；`VGUI_ALLOW_MERGE=1` 时第 2N/3 帧向 aux 投递关闭请求，第 2N/3+3 帧输出回迁结果 |
+
+`VGUI_XDOCK_WIRING=1`（一次连续拖放）仍独立开关；只有与 `VGUI_XDOCK_AUX=1` 同时开启才有第二个 Dock 可迁，否则依旧安全退化为 B 的合并。
+
+### 18.2 验证
+
+增量构建 `vgui_game_editor` 通过（改动的仅 sample 文件；ovg / cppwinrt 的两条既有警告与本次无关）。
+
+- `VGUI_EDITOR_FRAMES=18 VGUI_XDOCK_AUX=1 VGUI_ALLOW_MERGE=1`：`windows=2` → `PROBE queued direct migration to aux dock` → `xdock aux: targets=2 windows=2 panel_in_aux=1 gameview_ui_is_aux=1 panel=3` → `PROBE pushed close request for the aux dock window` → `after merge: floaters=0 aux_alive=0 gameview_ui_is_main=1 panel=12 texture=bound`，`windows_at_exit=1`。迁移、目标 ctx 重建、副窗口关闭回迁全链路通过。
+- 默认 `VGUI_EDITOR_FRAMES=18`：`windows=1`、无 aux 探针输出、`gameview_ui_is_main=1 panel=11`，与改动前行为一致。
+
+**仍有边界**：只有 GAME VIEW 具备完整 `migrate_page` / `restore_page` 生命周期钩子；其余 shell 面板迁到 aux 时按组件约定退化为占位页（widget 不能跨 context）。§13.3 的 core 全局稳定 id / widget 序列化改造仍未做，本轮继续以「字符串 id + 目标 ctx 重建」绕开。
