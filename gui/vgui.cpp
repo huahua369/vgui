@@ -14587,8 +14587,23 @@ static void vgui_draw_edit(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 			int sb = vgui_edit_line_to_shown_byte(line, shown, b);
 			float xa = origin_x + shaped.byte_x[(size_t)sa];
 			float xb = origin_x + shaped.byte_x[(size_t)sb];
-			float x0 = std::min(xa, xb);
-			float x1 = std::max(xa, xb);
+			// Expand the band over every caret boundary inside the selection,
+			// not just its two logical endpoints. On a mixed-direction line an
+			// intervening RTL run is laid out in reverse: its logical start sits
+			// at the visual right and its logical end at the visual left, so the
+			// two endpoints alone can describe only a sliver at one edge while
+			// the run spans the whole block. Taking the min/max across the range
+			// covers the entire visual interval, which is what makes the
+			// highlight read as one continuous band in bidi text.
+			float x0 = xa;
+			float x1 = xb;
+			for (int bi = sa + 1; bi < sb; ++bi)
+			{
+				float bx = origin_x + shaped.byte_x[(size_t)bi];
+				x0 = std::min(x0, bx);
+				x1 = std::max(x1, bx);
+			}
+			if (x0 > x1) std::swap(x0, x1);
 			// 选中换行符时补一小段尾巴，让跨行选中看起来是连续的
 			if (sel_b > line_end)
 			{

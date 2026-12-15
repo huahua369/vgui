@@ -4372,6 +4372,92 @@ static void test_shaped_caret_metrics(font_familys_t* fonts)
 		"caret metrics: Latin boundaries advance left to right");
 }
 
+static void test_mixed_selection_span(font_familys_t* fonts)
+{
+	// A selected RTL run inside an LTR line: its logical start caret sits at the
+	// visual right edge and its logical end caret near the same place (before
+	// the trailing Latin glyph). Endpoint-only min/max would paint a sliver;
+	// the band must expand over every caret boundary in the selected range.
+	std::unique_ptr<ovg_ctx_cb, decltype(&free_ctx_cb)> cb(new_ctx_cb(), free_ctx_cb);
+	std::unique_ptr<rvg_t, void (*)(rvg_t*)> vg(cb->new_rvg(cb->ac), cb->destroy_rvg);
+	vg->width = 640;
+	vg->height = 120;
+	std::unique_ptr<vgui_context, decltype(&vgui_destroy)> ctx(vgui_create(fonts, 16.0f), vgui_destroy);
+	vgui_context_set_size(ctx.get(), vg->width, vg->height);
+	vgui_widget_set_layout(vgui_root(ctx.get()), VGUI_LAYOUT_ABSOLUTE);
+
+	const char* arabic = "\xd8\xa7\xd9\x84\xd8\xb9\xd8\xb1\xd8\xa8\xd9\x8a\xd8\xa9";
+	const int arabic_len = (int)strlen(arabic);
+	std::string text = std::string("A") + arabic + "B";
+
+	vgui_widget* edit = vgui_widget_add(vgui_root(ctx.get()), VGUI_EDIT, nullptr);
+	vgui_widget_set_pos(edit, 20, 20);
+	vgui_widget_set_size(edit, 400, 40);
+	vgui_widget_set_padding(edit, 0, 0, 0, 0);
+	vgui_edit_set_text(edit, text.c_str());
+	vgui_edit_set_selection_rounding(edit, 0);
+	constexpr vgui_color sel_color = 0xff00ff00;
+	vgui_edit_set_selection_color(edit, sel_color);
+	vgui_edit_select(edit, 1, 1 + arabic_len);
+	vgui_update(ctx.get(), 0.016f);
+	vgui_set_focus(ctx.get(), edit);
+
+	static std::vector<float> path_x;
+	static uint32_t cur_color = 0;
+	static float sel_x0 = 0.0f, sel_x1 = 0.0f;
+	static bool got_sel = false;
+	path_x.clear();
+	got_sel = false;
+	static const auto orig_move = cb->move_to;
+	static const auto orig_line = cb->line_to;
+	static const auto orig_quad = cb->quadratic_to;
+	static const auto orig_curve = cb->curve_to;
+	static const auto orig_color = cb->set_source_color;
+	static const auto orig_fill = cb->fill;
+	static uint32_t target = 0xff00ff00;
+	cb->move_to = [](rvg_t* v, float x, float y) { path_x.push_back(x); orig_move(v, x, y); };
+	cb->line_to = [](rvg_t* v, float x, float y) { path_x.push_back(x); orig_line(v, x, y); };
+	cb->quadratic_to = [](rvg_t* v, float x1, float y1, float x2, float y2) {
+		path_x.push_back(x1); path_x.push_back(x2); orig_quad(v, x1, y1, x2, y2);
+	};
+	cb->curve_to = [](rvg_t* v, float x1, float y1, float x2, float y2, float x3, float y3) {
+		path_x.push_back(x1); path_x.push_back(x2); path_x.push_back(x3);
+		orig_curve(v, x1, y1, x2, y2, x3, y3);
+	};
+	cb->set_source_color = [](rvg_t* v, uint32_t c) { cur_color = c; orig_color(v, c); };
+	cb->fill = [](rvg_t* v) {
+		if (cur_color == target && !path_x.empty())
+		{
+			sel_x0 = *std::min_element(path_x.begin(), path_x.end());
+			sel_x1 = *std::max_element(path_x.begin(), path_x.end());
+			got_sel = true;
+		}
+		path_x.clear();
+		orig_fill(v);
+	};
+
+	vgui_draw(ctx.get(), cb.get(), vg.get());
+
+	text_box_rt box = {};
+	box.word_wrap = 2;
+	std::vector<float> x((size_t)text.size() + 1, -1.0f);
+	vg_measure_text_carets(fonts, 16, text.data(), (int)text.size(), &box, x.data());
+	const int sb = 1 + arabic_len;
+	float endpoints = std::fabs(x[(size_t)sb] - x[1]);
+	float lo = 1.0e9f, hi = -1.0e9f;
+	for (int i = 1; i <= sb; ++i)
+	{
+		lo = std::min(lo, x[(size_t)i]);
+		hi = std::max(hi, x[(size_t)i]);
+	}
+	const float full = hi - lo;
+	check(got_sel, "mixed selection: selection polygon captured");
+	check(full > endpoints + 5.0f,
+		"mixed selection: interior RTL caret boundaries extend well past the two endpoints");
+	check(got_sel && (sel_x1 - sel_x0) > full - 2.0f,
+		"mixed selection: highlight band spans the full visual interval of the RTL run");
+}
+
 static void test_rtl_edit_caret_map(font_familys_t* fonts)
 {
 	// Click mapping must invert logical order for an RTL line. The widget has
@@ -7068,6 +7154,7 @@ int main()
 	test_i18n_rtl(ui);
 	test_text_shaping_word_wrap(familys);
 	test_shaped_caret_metrics(familys);
+	test_mixed_selection_span(familys);
 	test_rtl_edit_caret_map(familys);
 	test_tree_filter_and_focus(ui, style);
 	test_popup(ui);
