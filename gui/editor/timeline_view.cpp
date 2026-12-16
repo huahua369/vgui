@@ -46,6 +46,48 @@ namespace vgui_editor_kit {
 			return color ? color : fallback;
 		}
 
+		/* Transport icons are drawn as OVG paths (no glyphs, no bitmaps). */
+		void transport_icon(ovg_ctx_cb* cb, rvg_t* vg, int index,
+			float cx, float cy, float s, uint32_t color)
+		{
+			switch (index)
+			{
+			case 0: // stop
+				ovg_tools::fill_rect(cb, vg, cx - s, cy - s, 2.0f * s, 2.0f * s, color);
+				break;
+			case 1: // previous frame
+				ovg_tools::fill_rect(cb, vg, cx - s, cy - s, s * 0.4f, 2.0f * s, color);
+				ovg_tools::fill_triangle(cb, vg, cx + s, cy - s,
+					cx + s, cy + s, cx - s * 0.4f, cy, color);
+				break;
+			case 2: // play / pause (caller picks via index 6)
+				ovg_tools::fill_triangle(cb, vg, cx - s * 0.8f, cy - s,
+					cx - s * 0.8f, cy + s, cx + s, cy, color);
+				break;
+			case 3: // next frame
+				ovg_tools::fill_triangle(cb, vg, cx - s, cy - s,
+					cx - s, cy + s, cx + s, cy, color);
+				ovg_tools::fill_rect(cb, vg, cx + s * 0.6f, cy - s,
+					s * 0.4f, 2.0f * s, color);
+				break;
+			case 4: // loop
+				ovg_tools::line(cb, vg, cx - s, cy - s * 0.45f,
+					cx + s * 0.45f, cy - s * 0.45f, color, 1.5f);
+				ovg_tools::fill_triangle(cb, vg, cx + s * 0.8f, cy - s * 0.9f,
+					cx + s * 0.8f, cy, cx + s * 0.25f, cy - s * 0.45f, color);
+				ovg_tools::line(cb, vg, cx + s, cy + s * 0.45f,
+					cx - s * 0.45f, cy + s * 0.45f, color, 1.5f);
+				ovg_tools::fill_triangle(cb, vg, cx - s * 0.8f, cy + s * 0.9f,
+					cx - s * 0.8f, cy, cx - s * 0.25f, cy + s * 0.45f, color);
+				break;
+			case 6: // pause
+				ovg_tools::fill_rect(cb, vg, cx - s, cy - s, s * 0.7f, 2.0f * s, color);
+				ovg_tools::fill_rect(cb, vg, cx + s * 0.3f, cy - s, s * 0.7f, 2.0f * s, color);
+				break;
+			default: break;
+			}
+		}
+
 		bool near_time(double a, double b)
 		{
 			return std::fabs(a - b) <= kEpsilon;
@@ -1117,6 +1159,37 @@ namespace vgui_editor_kit {
 		playhead_listener_ = std::move(listener);
 	}
 
+	void timeline_view::set_transport_listener(transport_listener listener)
+	{
+		transport_listener_ = std::move(listener);
+	}
+
+	void timeline_view::set_playing(bool playing)
+	{
+		if (playing_ == playing)
+			return;
+		playing_ = playing;
+		notify_change();
+	}
+
+	void timeline_view::dispatch_transport(transport_action action)
+	{
+		if (transport_listener_)
+		{
+			transport_listener_(action);
+			return;
+		}
+		switch (action)
+		{
+		case transport_action::stop: stop(); break;
+		case transport_action::previous_frame: step_frames(-1); break;
+		case transport_action::toggle_play: toggle_play(); break;
+		case transport_action::next_frame: step_frames(1); break;
+		case transport_action::toggle_loop: set_loop(!loop_); break;
+		default: break;
+		}
+	}
+
 	void timeline_view::set_track_header(std::string text)
 	{
 		if (track_header_ == text)
@@ -2094,11 +2167,11 @@ namespace vgui_editor_kit {
 				{
 					switch (transport)
 					{
-					case 0: self->stop(); break;
-					case 1: self->step_frames(-1); break;
-					case 2: self->toggle_play(); break;
-					case 3: self->step_frames(1); break;
-					case 4: self->set_loop(!self->loop_); break;
+					case 0: self->dispatch_transport(transport_action::stop); break;
+					case 1: self->dispatch_transport(transport_action::previous_frame); break;
+					case 2: self->dispatch_transport(transport_action::toggle_play); break;
+					case 3: self->dispatch_transport(transport_action::next_frame); break;
+					case 4: self->dispatch_transport(transport_action::toggle_loop); break;
 					default: break;
 					}
 					return 1;
@@ -2340,7 +2413,7 @@ namespace vgui_editor_kit {
 			const int key = event->key;
 			if (self->transport_visible_ && key == ' ')
 			{
-				self->toggle_play();
+				self->dispatch_transport(transport_action::toggle_play);
 				return 1;
 			}
 			if (key == VGUI_KEY_DELETE || key == VGUI_KEY_BACKSPACE)
@@ -2797,8 +2870,6 @@ namespace vgui_editor_kit {
 
 		static const float widths[5] = { 34.0f, 28.0f, 48.0f, 28.0f,
 			40.0f };
-		const char* labels[5] = { "Stop", "|<",
-			playing_ ? "Pause" : "Play", ">|", "Loop" };
 		for (int i = 0; i < 5; ++i)
 		{
 			const bool checked = i == 4 && loop_;
@@ -2812,8 +2883,10 @@ namespace vgui_editor_kit {
 			ovg_tools::stroke_round_rect_frame(cb, vg, bx, by, bw, bh,
 				4.0f * scale, to_ovg(checked ? accent : button_border),
 				1.0f);
-			vgui_custom_draw_text(widget, cb, vg, labels[i], bx, by,
-				bw, bh, checked ? accent : text, 0.5f, 0.5f);
+			const vgui_color icon_color = checked ? accent : text;
+			transport_icon(cb, vg, playing_ && i == 2 ? 6 : i,
+				bx + bw * 0.5f, by + bh * 0.5f, 4.6f * scale,
+				to_ovg(icon_color));
 		}
 
 		if (m.width > 360.0f * scale)

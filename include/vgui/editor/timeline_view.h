@@ -58,6 +58,18 @@ namespace vgui_editor_kit {
 		smooth
 	};
 
+	/* Transport button actions.  Hosts that own the playback clock can listen
+	 * and keep their own state authoritative; without a listener the timeline
+	 * uses its built-in playback state as before. */
+	enum class transport_action
+	{
+		stop,
+		previous_frame,
+		toggle_play,
+		next_frame,
+		toggle_loop
+	};
+
 	struct timeline_keyframe
 	{
 		/* Stable per-timeline id.  add_keyframe() allocates one when this is 0. */
@@ -135,6 +147,7 @@ namespace vgui_editor_kit {
 		using selection_listener =
 			std::function<void(const std::vector<object_id>&)>;
 		using playhead_listener = std::function<void(double)>;
+		using transport_listener = std::function<void(transport_action)>;
 		using keyframe_reselect_listener = std::function<void(const timeline_keyframe&)>;
 		using change_listener = std::function<void()>;
 		using keyframe_edit_listener = std::function<void(
@@ -248,6 +261,12 @@ namespace vgui_editor_kit {
 		/* Pauses and moves the playhead by whole frames. */
 		void step_frames(int frames);
 		void set_playhead_listener(playhead_listener listener);
+		/* Receives transport button / Space actions.  When set, the timeline no
+		 * longer mutates its own playing state for those actions; hosts should
+		 * call set_playing() to reflect their authoritative state. */
+		void set_transport_listener(transport_listener listener);
+		/* Syncs the play/pause icon from a host-owned clock without ticking. */
+		void set_playing(bool playing);
 		/* Hides the transport row and disables Space playback when false.
 		 * The playback API and other keyboard navigation remain available. */
 		void set_transport_visible(bool visible);
@@ -365,6 +384,7 @@ namespace vgui_editor_kit {
 		double snap_time_value(double time) const noexcept;
 
 		int transport_hit(float content_x, float content_y) const;
+		void dispatch_transport(transport_action action);
 		float transport_button_x(int button) const;
 		double choose_time_step() const;
 
@@ -393,6 +413,7 @@ namespace vgui_editor_kit {
 		keyframe_reselect_listener keyframe_reselect_listener_;
 		change_listener change_listener_;
 		playhead_listener playhead_listener_;
+		transport_listener transport_listener_;
 		keyframe_edit_listener keyframe_edit_listener_;
 
 		timeline_view_state view_{};
