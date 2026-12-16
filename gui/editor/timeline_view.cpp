@@ -328,6 +328,11 @@ namespace vgui_editor_kit {
 
 	timeline_view::~timeline_view()
 	{
+		detach();
+	}
+
+	void timeline_view::detach()
+	{
 		if (context_ && focus_token_)
 			vgui_context_remove_focus_listener(context_, focus_token_);
 		focus_token_ = 0;

@@ -160,6 +160,10 @@ namespace vgui_editor_kit {
 		timeline_view(const timeline_view&) = delete;
 		timeline_view& operator=(const timeline_view&) = delete;
 
+		/* Detaches from the context/widget before the owner destroys them.
+		 * Idempotent; the destructor calls this as well. */
+		void detach();
+
 		void build(vgui_widget* parent);
 		vgui_widget* widget() const noexcept;
 		bool built() const noexcept;
