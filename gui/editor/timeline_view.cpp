@@ -25,6 +25,9 @@ namespace vgui_editor_kit {
 		constexpr float kMaxTrackHeight = 80.0f;
 		constexpr float kKeyframeSize = 5.0f;
 		constexpr float kKeyframeHit = 7.0f;
+		constexpr float kTransportButtonWidths[5] = { 34.0f, 28.0f, 48.0f, 28.0f, 40.0f };
+		constexpr float kTransportGap = 4.0f;
+		constexpr float kTransportEdge = 6.0f;
 		constexpr double kEpsilon = 1e-9;
 		constexpr double kMinPixelsPerSecond = 0.001;
 
@@ -86,6 +89,15 @@ namespace vgui_editor_kit {
 				break;
 			default: break;
 			}
+		}
+
+		/* 播放控制按钮组右对齐：从内容区右边缘向左排布。 */
+		float transport_buttons_origin(float content_width, float scale)
+		{
+			float total = kTransportEdge * scale;
+			for (float w : kTransportButtonWidths) total += w * scale;
+			total += 4.0f * kTransportGap * scale;
+			return content_width - total;
 		}
 
 		bool near_time(double a, double b)
@@ -2081,14 +2093,13 @@ namespace vgui_editor_kit {
 			content_x < 0.0f || content_x >= m.width)
 			return -1;
 		const float scale = ui_scale();
-		static const float widths[5] = { 34.0f, 28.0f, 48.0f, 28.0f, 40.0f };
-		float x = 6.0f * scale;
+		float x = transport_buttons_origin(m.width, scale);
 		for (int i = 0; i < 5; ++i)
 		{
-			const float width = widths[i] * scale;
+			const float width = kTransportButtonWidths[i] * scale;
 			if (content_x >= x && content_x < x + width)
 				return i;
-			x += width + 4.0f * scale;
+			x += width + kTransportGap * scale;
 		}
 		return -1;
 	}
@@ -2096,10 +2107,9 @@ namespace vgui_editor_kit {
 	float timeline_view::transport_button_x(int button) const
 	{
 		const float scale = ui_scale();
-		static const float widths[5] = { 34.0f, 28.0f, 48.0f, 28.0f, 40.0f };
-		float x = 6.0f * scale;
+		float x = transport_buttons_origin(layout_metrics().width, scale);
 		for (int i = 0; i < 5 && i < button; ++i)
-			x += widths[i] * scale + 4.0f * scale;
+			x += kTransportButtonWidths[i] * scale + kTransportGap * scale;
 		return x;
 	}
 
@@ -2868,14 +2878,12 @@ namespace vgui_editor_kit {
 			x + m.width, y + m.transport_y + m.transport_height,
 			to_ovg(panel_border), 1.0f, VG_LINE_CAP_BUTT);
 
-		static const float widths[5] = { 34.0f, 28.0f, 48.0f, 28.0f,
-			40.0f };
 		for (int i = 0; i < 5; ++i)
 		{
 			const bool checked = i == 4 && loop_;
 			const float bx = x + transport_button_x(i);
 			const float by = y + m.transport_y + 4.0f * scale;
-			const float bw = widths[i] * scale;
+			const float bw = kTransportButtonWidths[i] * scale;
 			const float bh = 18.0f * scale;
 			ovg_tools::fill_round_rect(cb, vg, bx, by, bw, bh,
 				4.0f * scale, to_ovg(checked ? with_alpha(accent, 0x50)
@@ -2889,15 +2897,16 @@ namespace vgui_editor_kit {
 				to_ovg(icon_color));
 		}
 
-		if (m.width > 360.0f * scale)
+		const float transport_left = transport_buttons_origin(m.width, scale);
+		if (transport_left > 200.0f * scale)
 		{
 			char buffer[64];
 			std::snprintf(buffer, sizeof(buffer), "%.3f / %.3f s",
 				playhead_, duration_);
 			vgui_custom_draw_text(widget, cb, vg, buffer,
-				x + m.width - 190.0f * scale, y + m.transport_y,
-				182.0f * scale, m.transport_height,
-				with_alpha(text, 0xD0), 1.0f, 0.5f);
+				x + kTransportEdge * scale, y + m.transport_y,
+				transport_left - kTransportEdge * scale - 8.0f * scale,
+				m.transport_height, with_alpha(text, 0xD0), 0.0f, 0.5f);
 		}
 	}
 
