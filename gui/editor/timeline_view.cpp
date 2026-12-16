@@ -1411,6 +1411,11 @@ namespace vgui_editor_kit {
 		keyframe_edit_listener_ = std::move(listener);
 	}
 
+	void timeline_view::set_context_menu_listener(context_menu_listener listener)
+	{
+		context_menu_listener_ = std::move(listener);
+	}
+
 	/* --------------------------------------------------------------------- */
 	/* Geometry                                                              */
 	/* --------------------------------------------------------------------- */
@@ -2274,6 +2279,29 @@ namespace vgui_editor_kit {
 		{
 			if (self->gesture_ != timeline_gesture::none)
 				return 0;
+			if (event->button == 3 && inside)
+			{
+				self->request_focus();
+				const object_id keyframe = self->hit_test(x, y);
+				object_id track = invalid_object;
+				if (keyframe != invalid_object)
+				{
+					self->find_keyframe(keyframe, &track);
+					/* Match canvas menus: right-clicking a key outside the current
+					 * selection collapses to that key; right-clicking one already
+					 * selected keeps the multi-selection intact. */
+					if (!self->is_selected(keyframe))
+						self->set_selection({ keyframe }, keyframe);
+				}
+				else if (y >= m.lanes_y)
+					track = self->track_at(y);
+				if (track != invalid_object)
+					self->set_selected_track(track);
+				if (self->context_menu_listener_)
+					self->context_menu_listener_(keyframe, track,
+						event->x, event->y, mods);
+				return 1;
+			}
 			if (event->button == 2 && inside)
 			{
 				self->gesture_ = timeline_gesture::pan;

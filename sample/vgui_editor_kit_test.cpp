@@ -11335,6 +11335,40 @@ static int test_timeline_view()
 			timeline.track_at(10.0f) != invalid_object)
 			return fail("t02 timeline track_at");
 
+		/* Right-click fires the context hook and selects the hit keyframe. */
+		{
+			object_id ctx_key = invalid_object;
+			object_id ctx_track = invalid_object;
+			float ctx_x = -1.0f, ctx_y = -1.0f;
+			int ctx_calls = 0;
+			timeline.set_context_menu_listener(
+				[&](object_id key, object_id track, float x, float y, int) {
+					ctx_key = key; ctx_track = track; ctx_x = x; ctx_y = y;
+					++ctx_calls;
+				});
+			down_at(270.0f, 63.0f, 3);
+			up_at(270.0f, 63.0f, 3);
+			if (ctx_calls != 1 || ctx_key != k1 || ctx_track != ta ||
+				timeline.selection_ids().size() != 1 ||
+				timeline.selection_ids()[0] != k1 ||
+				timeline.primary_selection() != k1)
+				return fail("t02 timeline context menu on keyframe");
+			if (!close_to(ctx_x, 271.0f, 0.01f) ||
+				!close_to(ctx_y, 64.0f, 0.01f))
+				return fail("t02 timeline context menu local coords");
+			/* Right-click on empty lane space reports no keyframe but a track. */
+			down_at(600.0f, 89.0f, 3);
+			up_at(600.0f, 89.0f, 3);
+			if (ctx_key != invalid_object || ctx_track != tb)
+				return fail("t02 timeline context menu empty lane");
+			/* Right-click outside any track reports neither. */
+			down_at(10.0f, 20.0f, 3);
+			up_at(10.0f, 20.0f, 3);
+			if (ctx_key != invalid_object || ctx_track != invalid_object)
+				return fail("t02 timeline context menu outside tracks");
+			timeline.set_context_menu_listener({});
+		}
+
 		/* Click, Ctrl toggle and Shift append. */
 		click_at(270.0f, 63.0f);
 		if (!timeline.focused() || timeline.selection_ids().size() != 1 ||

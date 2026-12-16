@@ -20,6 +20,9 @@
  *  * MMB pans horizontally, Ctrl+wheel zooms around the cursor, Shift+wheel
  *    pans horizontally and the plain wheel scrolls the track list.  Tracks can
  *    also be selected by clicking their header.
+ *  * RMB fires a context_menu_listener with the hit keyframe, track and local
+ *    coordinates.  Hit keyframes become selected; hosts use the hook for popup
+ *    menus.
  *  * Snap defaults to 1/30 s.  set_frame_rate() keeps the step in sync until a
  *    custom step is supplied with set_snap_step().
  *
@@ -160,6 +163,13 @@ namespace vgui_editor_kit {
 		using keyframe_edit_listener = std::function<void(
 			const std::vector<keyframe_ref>& before,
 			const std::vector<keyframe_ref>& after)>;
+		/* Right-click on the timeline.  keyframe is invalid_object when the
+		 * press missed every keyframe; track is the row under the pointer
+		 * (invalid_object outside any track).  x/y are widget-local coordinates
+		 * so hosts can place a popup menu at the screen position.  The view
+		 * selects the hit keyframe before firing, matching canvas menus. */
+		using context_menu_listener = std::function<void(
+			object_id keyframe, object_id track, float x, float y, int mods)>;
 
 		timeline_view() = default;
 		~timeline_view();
@@ -304,6 +314,8 @@ namespace vgui_editor_kit {
 		 * called for direct model edits, drag motion, cancel, or undo/redo.
 		 * Do not modify tracks, keyframes or gestures from this callback. */
 		void set_keyframe_edit_listener(keyframe_edit_listener listener);
+		/* Right-click hook for host popup menus.  See context_menu_listener. */
+		void set_context_menu_listener(context_menu_listener listener);
 
 		/* ---- geometry / interaction ----------------------------------- */
 		/* Enables value->vertical mapping on a track.  Requires valid finite
@@ -440,6 +452,7 @@ namespace vgui_editor_kit {
 		playhead_listener playhead_listener_;
 		transport_listener transport_listener_;
 		keyframe_edit_listener keyframe_edit_listener_;
+		context_menu_listener context_menu_listener_;
 
 		timeline_view_state view_{};
 		double min_zoom_ = 4.0;
