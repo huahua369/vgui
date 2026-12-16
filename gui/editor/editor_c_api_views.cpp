@@ -493,6 +493,18 @@ namespace {
 			return drawings;
 		};
 	}
+	if (d.row_matches_filter) {
+		out.row_matches_filter = [d, owner](size_t row, int column,
+			const std::string& text) {
+			return d.row_matches_filter(owner->user, row, column,
+				text.c_str()) != 0;
+		};
+	}
+	if (d.move_row) {
+		out.move_row = [d, owner](size_t from, size_t to) {
+			return d.move_row(owner->user, from, to) != 0;
+		};
+	}
 	return out;
 }
 
@@ -1450,6 +1462,50 @@ extern "C" {
 		size_t source_row)
 	{
 		return table ? table->impl.display_index_of(source_row) : -1;
+	}
+
+	int vgui_editor_table_set_filter(vgui_editor_table* table, int column,
+		const char* filter_text)
+	{
+		return table && filter_text && table->impl.set_filter(column,
+			vgeditor::to_text(filter_text)) ? 1 : 0;
+	}
+
+	int vgui_editor_table_filter_column(vgui_editor_table* table)
+	{
+		return table ? table->impl.filter_column() : -1;
+	}
+
+	size_t vgui_editor_table_filter_text(vgui_editor_table* table, char* out,
+		size_t cap)
+	{
+		if (!table)
+			return 0;
+		return vgeditor::copy_string(out, cap,
+			table->impl.filter_text().c_str());
+	}
+
+	void vgui_editor_table_clear_filter(vgui_editor_table* table)
+	{
+		if (table)
+			table->impl.clear_filter();
+	}
+
+	void vgui_editor_table_set_frozen(vgui_editor_table* table, size_t rows,
+		size_t columns)
+	{
+		if (table)
+			table->impl.set_frozen(rows, columns);
+	}
+
+	size_t vgui_editor_table_frozen_rows(vgui_editor_table* table)
+	{
+		return table ? table->impl.frozen_rows() : 0;
+	}
+
+	size_t vgui_editor_table_frozen_columns(vgui_editor_table* table)
+	{
+		return table ? table->impl.frozen_columns() : 0;
 	}
 
 	void vgui_editor_table_visible_row_range(vgui_editor_table* table, size_t* first,

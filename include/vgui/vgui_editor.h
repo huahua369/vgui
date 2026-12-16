@@ -2146,6 +2146,15 @@ extern "C" {
 		 * valid until the pull call returns. */
 		size_t (*drawings)(void* user, vgui_editor_table_drawing* out,
 			size_t cap);
+		/* Optional fast filter predicate; called once per source row when the
+		 * table filter changes or the source is refreshed.  Return non-zero to
+		 * keep the row.  `filter_column` is -1 for all columns.  Without this
+		 * callback, the table searches cell_text case-insensitively. */
+		int (*row_matches_filter)(void* user, size_t row, int filter_column,
+			const char* filter_text);
+		/* Optional source-order move. `to` is the final index after the move;
+		 * row_id must also be supplied for drag undo/redo. */
+		int (*move_row)(void* user, size_t from, size_t to);
 	} vgui_editor_table_source;
 
 	VGUI_API void vgui_editor_table_source_default(
@@ -2223,7 +2232,21 @@ extern "C" {
 		size_t display_row);
 	VGUI_API int vgui_editor_table_display_index_of(vgui_editor_table* table,
 		size_t source_row);
-	/* Materialized window of rows; either out may be NULL. */
+	/* Filter column -1 searches every column.  Empty text clears the filter.
+	 * filter_text() uses the standard bytes-needed string convention. */
+	VGUI_API int vgui_editor_table_set_filter(vgui_editor_table* table,
+		int column, const char* filter_text);
+	VGUI_API int vgui_editor_table_filter_column(vgui_editor_table* table);
+	VGUI_API size_t vgui_editor_table_filter_text(vgui_editor_table* table,
+		char* out, size_t cap);
+	VGUI_API void vgui_editor_table_clear_filter(vgui_editor_table* table);
+	/* Freeze the first displayed rows and source columns. */
+	VGUI_API void vgui_editor_table_set_frozen(vgui_editor_table* table,
+		size_t rows, size_t columns);
+	VGUI_API size_t vgui_editor_table_frozen_rows(vgui_editor_table* table);
+	VGUI_API size_t vgui_editor_table_frozen_columns(vgui_editor_table* table);
+	/* Materialized scrollable row window; frozen rows are excluded. Either out
+	 * may be NULL. */
 	VGUI_API void vgui_editor_table_visible_row_range(vgui_editor_table* table,
 		size_t* first, size_t* count);
 	VGUI_API int vgui_editor_table_sort_column(vgui_editor_table* table);

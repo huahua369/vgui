@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -50,6 +51,7 @@ static void check(bool ok, const char* what)
 
 struct record
 {
+	object_id stable_id = invalid_object;
 	std::string id;
 	std::string name;
 	std::string dept;		/* enumeration: sales / eng / ops / hr */
@@ -87,6 +89,7 @@ static std::vector<record> make_rows(std::size_t count)
 	for (std::size_t i = 0; i < count; ++i)
 	{
 		record r;
+		r.stable_id = (object_id)(i + 1);
 		char id[32];
 		snprintf(id, sizeof(id), "R%05d", (int)i);
 		r.id = id;
@@ -100,6 +103,15 @@ static std::vector<record> make_rows(std::size_t count)
 		rows.push_back(std::move(r));
 	}
 	return rows;
+}
+
+static bool contains_folded(const std::string& value,
+	const std::string& query)
+{
+	return std::search(value.begin(), value.end(), query.begin(), query.end(),
+		[](unsigned char a, unsigned char b) {
+			return std::tolower(a) == std::tolower(b);
+		}) != value.end();
 }
 
 /* ------------------------------------------------------------------------- */
@@ -170,6 +182,7 @@ struct app_state
 	vgui_context* ui = nullptr;
 	vgui_widget* status = nullptr;
 	vgui_widget* sort_info = nullptr;
+	vgui_widget* filter_input = nullptr;
 	vgui_texture* badge_texture = nullptr;
 	vgui_texture* float_texture = nullptr;
 	std::vector<table_drawing> drawings;
@@ -229,13 +242,17 @@ void app_state::refresh_status()
 	char buf[320];
 	if (!sel.valid())
 		snprintf(buf, sizeof(buf),
-			"rows=%zu  visible=%zu  cell_queries(paint)=%zu  selection: none",
+			"rows=%zu  visible=%zu  filter=%s  cell_queries(paint)=%zu  selection: none",
 			g->table.row_count(), g->table.display_row_count(),
+			g->table.filter_text().empty() ? "none" :
+				g->table.filter_text().c_str(),
 			g->table.last_render_cell_queries());
 	else
 		snprintf(buf, sizeof(buf),
-			"rows=%zu  visible=%zu  cell_queries(paint)=%zu  selection: r%zu-r%zu c%d-c%d (%zux%zu)",
+			"rows=%zu  visible=%zu  filter=%s  cell_queries(paint)=%zu  selection: r%zu-r%zu c%d-c%d (%zux%zu)",
 			g->table.row_count(), g->table.display_row_count(),
+			g->table.filter_text().empty() ? "none" :
+				g->table.filter_text().c_str(),
 			g->table.last_render_cell_queries(),
 			sel.first_row() + 1, sel.last_row() + 1,
 			sel.first_column() + 1, sel.last_column() + 1,
@@ -298,6 +315,33 @@ static void on_button(vgui_widget* w, const vgui_event* e, void* user)
 		g->table.clear_sort();
 		g->set_note("sort cleared");
 	}
+	else if (std::strcmp(id, "filter_apply") == 0)
+	{
+		const char* text = g->filter_input
+			? vgui_widget_get_text(g->filter_input) : "";
+		g->table.set_filter(-1, text ? text : "");
+		g->set_note(text && text[0] ? "filter applied to all columns" :
+			"filter cleared");
+		g->refresh_status();
+	}
+	else if (std::strcmp(id, "filter_clear") == 0)
+	{
+		g->table.clear_filter();
+		if (g->filter_input)
+			vgui_widget_set_text(g->filter_input, "");
+		g->set_note("filter cleared");
+		g->refresh_status();
+	}
+	else if (std::strcmp(id, "freeze_1x1") == 0)
+	{
+		g->table.set_frozen(1, 1);
+		g->set_note("froze the first row and column");
+	}
+	else if (std::strcmp(id, "unfreeze") == 0)
+	{
+		g->table.set_frozen(0, 0);
+		g->set_note("cleared frozen rows and columns");
+	}
 	else if (std::strcmp(id, "sel_all") == 0)
 	{
 		g->table.select_all();
@@ -339,7 +383,12 @@ static void on_button(vgui_widget* w, const vgui_event* e, void* user)
 	}
 	else if (std::strcmp(id, "add_row") == 0)
 	{
-		g->rows.push_back(make_rows(g->rows.size() + 1).back());
+		object_id next_id = 1;
+		for (const record& row : g->rows)
+			next_id = std::max(next_id, row.stable_id + 1);
+		record added = make_rows(1).back();
+		added.stable_id = next_id;
+		g->rows.push_back(std::move(added));
 		g->rows.back().id = "N" + std::to_string(g->rows.size());
 		g->rows.back().name = "New " + g->rows.back().id;
 		g->table.refresh();
@@ -406,6 +455,28 @@ static vgui_widget* make_toolbar(vgui_context* ui)
 	vgui_widget_add(bar, VGUI_SEPARATOR, nullptr);
 	make_button(bar, "+ Row", "add_row");
 	make_button(bar, "- Row", "del_row");
+	vgui_widget_add(bar, VGUI_SEPARATOR, nullptr);
+	make_button(bar, "Freeze 1×1", "freeze_1x1");
+	make_button(bar, "Unfreeze", "unfreeze");
+	return bar;
+}
+
+static vgui_widget* make_filterbar(vgui_context* ui)
+{
+	vgui_widget* bar = vgui_widget_add(vgui_root(ui), VGUI_PANEL, nullptr);
+	vgui_widget_set_layout(bar, VGUI_LAYOUT_ROW);
+	vgui_widget_set_padding(bar, 8, 4, 8, 4);
+	vgui_widget_set_gap(bar, 6);
+	vgui_widget_set_align_items(bar, VGUI_ALIGN_CENTER);
+	vgui_widget_set_size(bar, 0, 36);
+	vgui_widget_set_align_self(bar, VGUI_ALIGN_STRETCH);
+	vgui_widget_set_background(bar, 0xFF1C2530);
+	vgui_widget_add(bar, VGUI_LABEL, "Filter all columns:");
+	g->filter_input = vgui_widget_add(bar, VGUI_EDIT, "");
+	vgui_widget_set_size(g->filter_input, 260.0f, 28.0f);
+	vgui_widget_set_grow(g->filter_input, 1.0f);
+	make_button(bar, "Apply", "filter_apply");
+	make_button(bar, "Clear", "filter_clear");
 	return bar;
 }
 
@@ -426,7 +497,17 @@ static void configure_table(vgui_context* ui)
 	table_source source;
 	source.row_count = []() { return g->rows.size(); };
 	source.row_id = [](std::size_t row) {
-		return (object_id)(row + 1);
+		const record* r = g->row_at(row);
+		return r ? r->stable_id : invalid_object;
+	};
+	source.move_row = [](std::size_t from, std::size_t to) {
+		if (from >= g->rows.size() || to >= g->rows.size() || from == to)
+			return false;
+		record moved = std::move(g->rows[from]);
+		g->rows.erase(g->rows.begin() + from);
+		g->rows.insert(g->rows.begin() + to,
+			std::move(moved));
+		return true;
 	};
 	source.cell_text = [](std::size_t row,
 		const std::string& column) -> std::string {
@@ -452,6 +533,24 @@ static void configure_table(vgui_context* ui)
 			return buf;
 		}
 		return {};
+	};
+	source.row_matches_filter = [](std::size_t row, int filter_column,
+		const std::string& query) {
+		const record* r = g->row_at(row);
+		if (!r) return false;
+		char revenue[48], badge[32];
+		snprintf(revenue, sizeof(revenue), "%.2f", r->revenue);
+		snprintf(badge, sizeof(badge), "badge://%zu", row);
+		const std::string values[] = { r->id, r->name, r->dept,
+			std::to_string(r->units), revenue, r->active ? "true" : "false",
+			r->color, r->pos, badge };
+		if (filter_column >= 0)
+			return filter_column < (int)(sizeof(values) / sizeof(values[0])) &&
+				contains_folded(values[filter_column], query);
+		for (const std::string& value : values)
+			if (contains_folded(value, query))
+				return true;
+		return false;
 	};
 	source.cell_image = [](std::size_t row,
 		const std::string& column) -> table_cell_image {
@@ -795,14 +894,15 @@ static void run_probe()
 	g->table.clear_sort();
 	check(g->table.sort_specs().empty(), "clear_sort empties specs");
 
-	/* S0: multi-column sort + v2 state round-trip. */
+	/* S0: multi-column sort + current table-state round-trip. */
 	check(g->table.set_sort_specs({ { 2, true }, { 4, false } }) &&
 		g->table.sort_specs().size() == 2, "multi-column sort accepted");
 	check(!g->table.set_sort_specs({ { 2, true }, { 2, false } }),
 		"duplicate sort column rejected");
 	const table_state saved = g->table.capture_state();
-	check(saved.version == 2 && saved.sorts.size() == 2,
-		"capture_state writes v2 with 2 keys");
+	check(saved.version == table_state::current_version &&
+		saved.sorts.size() == 2,
+		"capture_state writes the current version with 2 keys");
 	std::string json = table_state_to_json(saved);
 	table_state loaded;
 	std::string jerr;
@@ -810,6 +910,24 @@ static void run_probe()
 		loaded.sorts.size() == 2, "table_state JSON round-trip");
 	g->table.apply_state(loaded);
 	check(g->table.sort_specs().size() == 2, "apply_state restores multi-sort");
+	g->table.clear_sort();
+
+	/* S2: host-side indexed filtering keeps the 5000-row demo from reading
+	 * every cell, preserves hidden selection, and composes with sorting. */
+	check(g->table.select_cell(0, 1), "select a row before filtering");
+	check(g->table.set_filter(-1, "R00042") &&
+		g->table.display_row_count() == 1 &&
+		g->table.source_row_at(0) == 42,
+		"filter searches every column and returns the matching row");
+	check(g->table.selected_cell().row == 0 &&
+		g->table.display_index_of(0) == -1,
+		"filter keeps a hidden selected row");
+	check(g->table.set_sort(3, true) && g->table.display_row_count() == 1,
+		"filter projection composes with sorting");
+	g->table.clear_filter();
+	check(g->table.display_row_count() == g->rows.size() &&
+		g->table.display_index_of(0) >= 0,
+		"clearing the filter restores all rows and the selection");
 	g->table.clear_sort();
 
 	/* S1: rectangular selection + TSV copy. */
@@ -1247,6 +1365,7 @@ int main()
 
 	vgui_widget* bar = make_toolbar(g->ui);
 	(void)bar;
+	make_filterbar(g->ui);
 	configure_table(g->ui);
 
 	vgui_widget* footer = vgui_widget_add(vgui_root(g->ui), VGUI_PANEL, nullptr);

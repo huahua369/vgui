@@ -444,6 +444,14 @@ static size_t tbl_cell_text(void* user, size_t row, const char* column, char* ou
 	return emit_text(out, cap, value);
 }
 
+static int tbl_matches_filter(void* user, size_t row, int filter_column,
+	const char* filter_text)
+{
+	(void)user;
+	return row < 3 && (filter_column == -1 || filter_column == 0) &&
+		filter_text && strcmp(filter_text, "alpha") == 0 && row == 1;
+}
+
 static vgui_editor_object_id tbl_row_id(void* user, size_t row)
 {
 	(void)user;
@@ -682,6 +690,8 @@ void test_table(probe* p)
 		"the table source default has no callbacks");
 	check(source.cell_image == NULL,
 		"the table source default has no image callback");
+	check(source.row_matches_filter == NULL,
+		"the table source default has no filter callback");
 	vgui_editor_table_source_default(NULL);
 
 	{
@@ -703,6 +713,7 @@ void test_table(probe* p)
 	source.row_id = tbl_row_id;
 	source.cell_style = tbl_cell_style;
 	source.cell_image = tbl_cell_image;
+	source.row_matches_filter = tbl_matches_filter;
 	source.user = p;
 	source.release_user = release_probe;
 	p->released = 0;
@@ -751,6 +762,22 @@ void test_table(probe* p)
 	check(vgui_editor_table_column_count(table) == 0, "clear_columns empties the model");
 	vgui_editor_table_set_columns(table, columns, 2);
 	check(vgui_editor_table_column_count(table) == 2, "set_columns replaces the model");
+	check(vgui_editor_table_set_filter(table, 0, "alpha") == 1 &&
+		vgui_editor_table_filter_column(table) == 0 &&
+		vgui_editor_table_display_row_count(table) == 1 &&
+		vgui_editor_table_source_row_at(table, 0) == 1,
+		"the C table filter callback builds a filtered projection");
+	{
+		char text[16] = {};
+		check(vgui_editor_table_filter_text(table, NULL, 0) == 5 &&
+			vgui_editor_table_filter_text(table, text, sizeof(text)) == 5 &&
+			strcmp(text, "alpha") == 0,
+			"the C table filter text uses the bytes-needed string convention");
+	}
+	vgui_editor_table_clear_filter(table);
+	check(vgui_editor_table_filter_column(table) == -1 &&
+		vgui_editor_table_display_row_count(table) == 3,
+		"clearing the C table filter restores all rows");
 
 	memset(&read_col, 0, sizeof(read_col));
 	check(vgui_editor_table_column_at(table, 0, &read_col) == 1, "column 0 is readable");
@@ -978,6 +1005,7 @@ void test_table(probe* p)
 		check(vgui_editor_table_select_row(table, 1) == 1 &&
 			vgui_editor_table_select_column(table, 0) == 1,
 			"row and column selection are accepted");
+		vgui_editor_table_clear_sort(table);
 		vgui_editor_table_select_all(table);
 		vgui_editor_table_get_selection(table, &range);
 		check(range.focus.row == 2 && range.focus.column == 1,

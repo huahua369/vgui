@@ -241,6 +241,15 @@ namespace vgui_editor_kit {
 		 * should return only drawings intersecting the visible range for very
 		 * large sheets; geometry is recomputed from anchors each frame. */
 		std::function<std::vector<table_drawing>()> drawings;
+		/* Optional host-side filter predicate.  Called once per source row when
+		 * a non-empty filter is applied or refreshed.  The host can use indexes
+		 * to avoid reading every cell; without it, table_view searches cell_text
+		 * in the selected column (or all columns when column == -1). */
+		std::function<bool(std::size_t row, int filter_column,
+			const std::string& filter_text)> row_matches_filter;
+		/* Optional source-order move. `to` is the final source index after the
+		 * move; the table calls this only when stable row ids are available. */
+		std::function<bool(std::size_t from, std::size_t to)> move_row;
 	};
 
 	struct table_row_range
@@ -269,9 +278,9 @@ namespace vgui_editor_kit {
 
 	struct table_state
 	{
-		/* Version 2 adds the `sorts` array for multi-column sorting.  Version
-		 * 1 files remain readable: they map to a single sort spec. */
-		static constexpr int current_version = 2;
+		/* Version 2 adds multi-column sorting, version 3 adds filtering, and
+		 * version 4 adds frozen rows and columns.  Earlier versions remain readable. */
+		static constexpr int current_version = 4;
 
 		int version = current_version;
 		std::vector<float> column_widths;
@@ -280,6 +289,10 @@ namespace vgui_editor_kit {
 		bool sort_ascending = true;
 		/* Full sort priority list (empty means unsorted). */
 		std::vector<table_sort_spec> sorts;
+		int filter_column = -1; /* -1 searches every column */
+		std::string filter_text;
+		std::size_t frozen_rows = 0;
+		std::size_t frozen_columns = 0;
 	};
 
 	std::string table_state_to_json(const table_state& state);
@@ -289,7 +302,7 @@ namespace vgui_editor_kit {
 	/* S5: optional read-only serialization of the floating-drawing snapshot.
 	 * This is a HOST-side helper for saving/restoring drawing geometry (e.g.
 	 * in editor_layout); it is deliberately separate from table_state, which
-	 * stays at v2.  The borrowed `texture` pointer is never serialized - a
+	 * stores view state only.  The borrowed `texture` pointer is never serialized;
 	 * restored drawing has texture == nullptr and the host re-binds it by key.
 	 * Fields absent in older JSON default to the same values as a fresh
 	 * table_drawing, so forward-compatible additions stay readable. */
@@ -341,8 +354,9 @@ namespace vgui_editor_kit {
 		float column_width(std::size_t index) const noexcept;
 
 		/* ---- rows / sorting ------------------------------------------- */
-		/* Re-reads row_count, rebuilds sort keys and clamps scrolling and
-		 * selection.  Does not query cell text unless a sort is active. */
+		/* Re-reads row_count, rebuilds filter/sort projections and clamps
+		 * scrolling and selection.  Filtering without a host predicate may
+		 * query cell text once per source row. */
 		void refresh();
 		/* Re-reads one row's content; rebuilds the order when the sorted
 		 * column changed. */
@@ -354,6 +368,7 @@ namespace vgui_editor_kit {
 		std::size_t source_row_at(std::size_t display_row) const noexcept;
 		/* Source row -> displayed row, or -1 when the row is hidden/invalid. */
 		int display_index_of(std::size_t source_row) const noexcept;
+		/* Visible scrollable rows; frozen rows are excluded from this range. */
 		table_row_range visible_row_range() const noexcept;
 
 		int sort_column() const noexcept;
@@ -375,6 +390,23 @@ namespace vgui_editor_kit {
 		bool toggle_sort_spec(int column, bool ascending = true);
 		/* Removes one column from the sort list.  Returns false when absent. */
 		bool remove_sort_spec(int column);
+
+		/* Filter rows through the host predicate, or by case-insensitive text
+		 * search in the selected column (-1 searches all columns).  Empty text
+		 * clears the filter.  Hidden rows retain their selection state. */
+		bool set_filter(int column, std::string text);
+		int filter_column() const noexcept;
+		const std::string& filter_text() const noexcept;
+		void clear_filter();
+
+		/* Keeps the first displayed rows and source columns fixed while scrolling.
+		 * Counts are clamped to the current model dimensions. */
+		void set_frozen(std::size_t rows, std::size_t columns);
+		std::size_t frozen_rows() const noexcept;
+		std::size_t frozen_columns() const noexcept;
+
+		/* Reorders one source row. Disabled while sorted or filtered. */
+		bool move_row(std::size_t from, std::size_t to);
 
 		/* ---- selection / navigation ----------------------------------- */
 		/* The active cell (selection focus).  Single-cell selection remains
@@ -583,6 +615,7 @@ namespace vgui_editor_kit {
 			float x = 0.0f, y = 0.0f, width = 0.0f, height = 0.0f;
 			float header_x = 0.0f, header_y = 0.0f;
 			float header_width = 0.0f, header_height = 0.0f;
+			float row_header_x = 0.0f, row_header_width = 0.0f;
 			float body_x = 0.0f, body_y = 0.0f;
 			float body_width = 0.0f, body_height = 0.0f;
 			bool vertical_scrollbar = false;
@@ -593,6 +626,8 @@ namespace vgui_editor_kit {
 			float hbar_width = 0.0f, hbar_height = 0.0f;
 			float columns_width = 0.0f;
 			float rows_height = 0.0f;
+			float frozen_width = 0.0f;
+			float frozen_height = 0.0f;
 		};
 
 		static void on_draw(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
@@ -645,11 +680,20 @@ namespace vgui_editor_kit {
 		float column_width_px(std::size_t column) const;
 		float row_height_px() const;
 		float column_offset(std::size_t column) const;
+		float column_screen_offset(std::size_t column) const;
+		float display_row_screen_offset(std::size_t row) const;
+		float frozen_width_px() const;
+		float frozen_height_px() const;
 		int column_at(float content_x) const;
+		int column_at_view(float screen_x) const;
 		std::size_t row_at(float content_y) const;
+		std::size_t row_at_view(float screen_y) const;
 		void clamp_scroll();
 
 		void rebuild_display();
+		bool row_matches_filter(std::size_t source_row) const;
+		bool selection_contains_row(std::size_t source_row) const;
+		std::vector<std::size_t> selected_rows_display_order() const;
 		void notify_selection();
 		void notify_edit(const table_cell& cell, const std::string& value);
 		const table_column* column_at_index(int index) const;
@@ -666,6 +710,9 @@ namespace vgui_editor_kit {
 			const std::string& text);
 		object_id row_id_at(std::size_t source_row) const;
 		bool find_row_id(object_id id, std::size_t& out) const;
+		bool move_row_by_id(object_id id, object_id before_id,
+			std::size_t fallback_index);
+		bool can_reorder_rows() const noexcept;
 
 		void ensure_text_editor();
 		void ensure_number_editor();
@@ -706,11 +753,16 @@ namespace vgui_editor_kit {
 
 		/* Sorted display order.  Empty means the natural source order. */
 		std::vector<std::size_t> display_;
+		bool display_active_ = false;
 		/* Full sort priority list (source of truth for sorting). */
 		std::vector<table_sort_spec> sort_specs_;
 		/* Primary-key mirror, kept for existing callers and getters. */
 		int sort_column_ = -1;
 		bool sort_ascending_ = true;
+		int filter_column_ = -1;
+		std::string filter_text_;
+		std::size_t frozen_rows_ = 0;
+		std::size_t frozen_columns_ = 0;
 
 		table_cell selected_{};
 		object_id selected_row_id_ = invalid_object;
@@ -752,7 +804,7 @@ namespace vgui_editor_kit {
 		float row_height_ = 24.0f;
 		float scroll_x_ = 0.0f;
 		float scroll_y_ = 0.0f;
-		std::size_t hover_row_ = 0;
+		std::size_t hover_row_ = static_cast<std::size_t>(-1);
 		int hover_column_ = -1;
 
 		bool resizing_ = false;
@@ -765,6 +817,10 @@ namespace vgui_editor_kit {
 		bool dragging_vbar_ = false;
 		bool dragging_hbar_ = false;
 		float drag_thumb_offset_ = 0.0f;
+		bool row_drag_active_ = false;
+		std::size_t row_drag_from_ = 0;
+		std::size_t row_drag_to_ = 0;
+		std::size_t row_drag_slot_ = 0;
 
 		enum class edit_kind
 		{

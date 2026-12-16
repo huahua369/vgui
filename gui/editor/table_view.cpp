@@ -14,6 +14,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstdint>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -210,6 +211,43 @@ namespace vgui_editor_kit {
 				x + padding, y, avail, height, color, align, 0.5f);
 		}
 
+		void draw_filter_match(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
+			const std::string& text, const std::string& filter, float x,
+			float y, float width, float height, table_alignment alignment,
+			vgui_color accent)
+		{
+			if (text.empty() || filter.empty() || width <= 0.0f || height <= 0.0f)
+				return;
+			const float padding = kCellPaddingX * ui_scale_of(widget);
+			const float available = std::max(1.0f, width - padding * 2.0f);
+			const std::string shown = elide_text_to_width(widget, text, available);
+			const std::string lowered = lower_copy(shown);
+			const std::size_t at = lowered.find(lower_copy(filter));
+			if (at == std::string::npos)
+				return;
+			const std::string before = shown.substr(0, at);
+			const std::string match = shown.substr(at, filter.size());
+			const float text_width = vgui_widget_measure_text(widget, shown.c_str());
+			const float before_width = vgui_widget_measure_text(widget,
+				before.c_str());
+			const float match_width = vgui_widget_measure_text(widget,
+				match.c_str());
+			float align = 0.0f;
+			if (alignment == table_alignment::center)
+				align = 0.5f;
+			else if (alignment == table_alignment::right)
+				align = 1.0f;
+			const float text_x = x + padding +
+				std::max(0.0f, available - text_width) * align;
+			const float highlight_height = std::max(2.0f,
+				height * 0.62f);
+			const float highlight_y = y + (height - highlight_height) * 0.5f;
+			ovg_tools::fill_round_rect(cb, vg, text_x + before_width,
+				highlight_y, std::max(1.0f, match_width), highlight_height,
+				2.0f * ui_scale_of(widget),
+				to_ovg(with_alpha(accent, 0x66)));
+		}
+
 		vgui_image_fit to_image_fit(table_image_fit fit)
 		{
 			switch (fit)
@@ -259,6 +297,14 @@ namespace vgui_editor_kit {
 			sorts.push_back({ { "column", spec.column },
 				{ "ascending", spec.ascending } });
 		root["sorts"] = sorts;
+		root["filter"] = {
+			{ "column", state.filter_column },
+			{ "text", state.filter_text }
+		};
+		root["frozen"] = {
+			{ "rows", state.frozen_rows },
+			{ "columns", state.frozen_columns }
+		};
 		return root.dump();
 	}
 
@@ -370,6 +416,56 @@ namespace vgui_editor_kit {
 			{
 				parsed.sort_column = parsed.sorts.front().column;
 				parsed.sort_ascending = parsed.sorts.front().ascending;
+			}
+
+			if (file_version >= 3)
+			{
+				auto filter = root.find("filter");
+				if (filter != root.end())
+				{
+					if (!filter->is_object())
+						return fail("filter must be an object");
+					auto column = filter->find("column");
+					if (column != filter->end())
+					{
+						if (!column->is_number_integer())
+							return fail("filter.column must be an integer");
+						parsed.filter_column = column->get<int>();
+						if (parsed.filter_column < -1)
+							return fail("filter.column is invalid");
+					}
+					auto filter_text = filter->find("text");
+					if (filter_text != filter->end())
+					{
+						if (!filter_text->is_string())
+							return fail("filter.text must be a string");
+						parsed.filter_text = filter_text->get<std::string>();
+					}
+				}
+			}
+			if (file_version >= 4)
+			{
+				auto frozen = root.find("frozen");
+				if (frozen != root.end())
+				{
+					if (!frozen->is_object())
+						return fail("frozen must be an object");
+					auto read_count = [&](const char* key,
+						std::size_t& value) {
+						auto entry = frozen->find(key);
+						if (entry == frozen->end())
+							return true;
+						if (!entry->is_number_unsigned() &&
+							(!entry->is_number_integer() ||
+							 entry->get<std::int64_t>() < 0))
+							return false;
+						value = entry->get<std::size_t>();
+						return true;
+					};
+					if (!read_count("rows", parsed.frozen_rows) ||
+						!read_count("columns", parsed.frozen_columns))
+						return fail("frozen counts must be non-negative integers");
+				}
 			}
 
 			out = std::move(parsed);
@@ -716,18 +812,30 @@ namespace vgui_editor_kit {
 				column.label = column.id;
 			columns_.push_back(std::move(column));
 		}
+		if (filter_column_ >= (int)columns_.size())
+		{
+			filter_column_ = -1;
+			filter_text_.clear();
+		}
+
 		if (sort_column_ >= (int)columns_.size())
 			clear_sort();
 		else if (sort_column_ >= 0 && !columns_[(size_t)sort_column_].sortable)
 			clear_sort();
 		else if (sort_column_ >= 0)
 			rebuild_display();
+		if (!filter_text_.empty())
+			rebuild_display();
+		frozen_columns_ = std::min(frozen_columns_, columns_.size());
 		clamp_scroll();
 	}
 
 	void table_view::clear_columns()
 	{
 		columns_.clear();
+		frozen_columns_ = 0;
+		frozen_rows_ = 0;
+		clear_filter();
 		clear_sort();
 		clear_selection();
 		scroll_x_ = 0.0f;
@@ -770,7 +878,15 @@ namespace vgui_editor_kit {
 		{
 			std::size_t restored = 0;
 			if (find_row_id(selected_row_id_, restored))
+			{
+				const std::size_t old_row = selected_.row;
+				const bool single_cell = selection_.anchor == selection_.focus;
 				selected_.row = restored;
+				if (selection_.focus.row == old_row)
+					selection_.focus.row = restored;
+				if (single_cell && selection_.anchor.row == old_row)
+					selection_.anchor.row = restored;
+			}
 			else if (selected_.valid())
 			{
 				clear_selection();
@@ -789,7 +905,7 @@ namespace vgui_editor_kit {
 	{
 		if (source_row >= row_count_)
 			return;
-		if (!sort_specs_.empty())
+		if (!sort_specs_.empty() || !filter_text_.empty())
 			rebuild_display();
 		clamp_scroll();
 	}
@@ -801,14 +917,14 @@ namespace vgui_editor_kit {
 
 	std::size_t table_view::display_row_count() const noexcept
 	{
-		return row_count_;
+		return display_active_ ? display_.size() : row_count_;
 	}
 
 	std::size_t table_view::source_row_at(std::size_t display_row) const noexcept
 	{
-		if (display_row >= row_count_)
+		if (display_row >= display_row_count())
 			return 0;
-		if (display_.empty())
+		if (!display_active_)
 			return display_row;
 		return display_row < display_.size() ? display_[display_row] : 0;
 	}
@@ -817,7 +933,7 @@ namespace vgui_editor_kit {
 	{
 		if (source_row >= row_count_)
 			return -1;
-		if (display_.empty())
+		if (!display_active_)
 			return (int)source_row;
 		for (std::size_t i = 0; i < display_.size(); ++i)
 		{
@@ -831,16 +947,21 @@ namespace vgui_editor_kit {
 	{
 		layout_metrics m = metrics();
 		const float row_height = row_height_px();
-		if (m.body_height <= 0.0f || row_height <= 0.0f || row_count_ == 0)
+		const std::size_t shown_rows = display_row_count();
+		const float scroll_height = std::max(0.0f,
+			m.body_height - m.frozen_height);
+		if (scroll_height <= 0.0f || row_height <= 0.0f ||
+			shown_rows <= frozen_rows_)
 			return {};
-		const std::size_t first = (std::size_t)std::max(0.0f,
+		const std::size_t scroll_first = (std::size_t)std::max(0.0f,
 			std::floor(scroll_y_ / row_height));
-		if (first >= row_count_)
+		const std::size_t first = frozen_rows_ + scroll_first;
+		if (first >= shown_rows)
 			return {};
-		const float visible_height = std::max(0.0f, m.body_height);
+		const float visible_height = scroll_height;
 		std::size_t count = (std::size_t)std::max(1.0f,
-			std::ceil((scroll_y_ + visible_height) / row_height)) - first;
-		count = std::min(count, row_count_ - first);
+			std::ceil((scroll_y_ + visible_height) / row_height)) - scroll_first;
+		count = std::min(count, shown_rows - first);
 		return { first, count };
 	}
 
@@ -884,7 +1005,7 @@ namespace vgui_editor_kit {
 		sort_specs_.clear();
 		sort_column_ = -1;
 		sort_ascending_ = true;
-		display_.clear();
+		rebuild_display();
 		clamp_scroll();
 	}
 
@@ -957,7 +1078,7 @@ namespace vgui_editor_kit {
 				{
 					sort_column_ = -1;
 					sort_ascending_ = true;
-					display_.clear();
+					rebuild_display();
 				}
 				else
 				{
@@ -972,11 +1093,144 @@ namespace vgui_editor_kit {
 		return false;
 	}
 
+	bool table_view::set_filter(int column, std::string text)
+	{
+		if (column < -1 || column >= (int)columns_.size())
+			return false;
+		if (text.empty())
+		{
+			clear_filter();
+			return true;
+		}
+		if (filter_column_ == column && filter_text_ == text)
+			return true;
+		filter_column_ = column;
+		filter_text_ = std::move(text);
+		rebuild_display();
+		clamp_scroll();
+		if (widget_)
+			vgui_widget_mark_dirty(widget_);
+		return true;
+	}
+
+	int table_view::filter_column() const noexcept
+	{
+		return filter_column_;
+	}
+
+	const std::string& table_view::filter_text() const noexcept
+	{
+		return filter_text_;
+	}
+
+	void table_view::clear_filter()
+	{
+		if (filter_text_.empty())
+		{
+			filter_column_ = -1;
+			return;
+		}
+		filter_column_ = -1;
+		filter_text_.clear();
+		rebuild_display();
+		clamp_scroll();
+		if (widget_)
+			vgui_widget_mark_dirty(widget_);
+	}
+
+	void table_view::set_frozen(std::size_t rows, std::size_t columns)
+	{
+		frozen_rows_ = std::min(rows, display_row_count());
+		frozen_columns_ = std::min(columns, columns_.size());
+		clamp_scroll();
+		if (widget_)
+			vgui_widget_mark_dirty(widget_);
+	}
+
+	std::size_t table_view::frozen_rows() const noexcept
+	{
+		return frozen_rows_;
+	}
+
+	std::size_t table_view::frozen_columns() const noexcept
+	{
+		return frozen_columns_;
+	}
+
+	bool table_view::move_row_by_id(object_id id, object_id before_id,
+		std::size_t fallback_index)
+	{
+		if (!source_.move_row || id == invalid_object)
+			return false;
+		std::size_t from = 0;
+		if (!find_row_id(id, from) || row_count_ == 0)
+			return false;
+		std::size_t target = std::min(fallback_index, row_count_ - 1);
+		if (before_id != invalid_object)
+		{
+			std::size_t anchor = 0;
+			if (find_row_id(before_id, anchor))
+				target = anchor - (from < anchor ? 1 : 0);
+		}
+		else
+			target = row_count_ - 1;
+		if (from == target)
+			return true;
+		if (!source_.move_row(from, target))
+			return false;
+		refresh();
+		if (widget_)
+			vgui_widget_mark_dirty(widget_);
+		return true;
+	}
+
+	bool table_view::can_reorder_rows() const noexcept
+	{
+		return source_.move_row && source_.row_id && sort_specs_.empty() &&
+			filter_text_.empty();
+	}
+
+	bool table_view::move_row(std::size_t from, std::size_t to)
+	{
+		if (!source_.move_row || !source_.row_id || !sort_specs_.empty() ||
+			!filter_text_.empty() || from >= row_count_ || to >= row_count_)
+			return false;
+		if (from == to)
+			return true;
+		const object_id moved_id = row_id_at(from);
+		if (moved_id == invalid_object)
+			return false;
+		const object_id undo_before = from + 1 < row_count_
+			? row_id_at(from + 1) : invalid_object;
+		if (!source_.move_row(from, to))
+			return false;
+		refresh();
+		const object_id redo_before = to + 1 < row_count_
+			? row_id_at(to + 1) : invalid_object;
+		if (commands_)
+		{
+			commands_->push(std::make_unique<function_command>("Move row",
+				[this, moved_id, redo_before, to]() {
+					(void)move_row_by_id(moved_id, redo_before, to);
+				}, [this, moved_id, undo_before, from]() {
+					(void)move_row_by_id(moved_id, undo_before, from);
+				}));
+		}
+		if (widget_)
+			vgui_widget_mark_dirty(widget_);
+		return true;
+	}
+
 	void table_view::rebuild_display()
 	{
 		display_.clear();
-		if (sort_specs_.empty() || row_count_ == 0)
+		const bool filtering = !filter_text_.empty();
+		display_active_ = filtering || !sort_specs_.empty();
+		if (!display_active_ || row_count_ == 0)
+		{
+			frozen_rows_ = std::min(frozen_rows_, display_row_count());
 			return;
+		}
 
 		/* Validate the priority list against current columns.  Invalid specs
 		 * leave the table in natural order (getters still mirror spec[0]). */
@@ -995,7 +1249,10 @@ namespace vgui_editor_kit {
 		{
 			if (spec.column < 0 || spec.column >= (int)columns_.size() ||
 				!columns_[(std::size_t)spec.column].sortable)
+			{
+				frozen_rows_ = std::min(frozen_rows_, display_row_count());
 				return;
+			}
 			const table_column& column = columns_[(std::size_t)spec.column];
 			key_meta meta;
 			meta.column = spec.column;
@@ -1027,6 +1284,8 @@ namespace vgui_editor_kit {
 		entries.reserve(row_count_);
 		for (std::size_t row = 0; row < row_count_; ++row)
 		{
+			if (filtering && !row_matches_filter(row))
+				continue;
 			entry item;
 			item.row = row;
 			item.keys.reserve(metas.size());
@@ -1042,6 +1301,14 @@ namespace vgui_editor_kit {
 				item.keys.push_back(std::move(key));
 			}
 			entries.push_back(std::move(item));
+		}
+		if (metas.empty())
+		{
+			display_.reserve(entries.size());
+			for (const entry& item : entries)
+				display_.push_back(item.row);
+			frozen_rows_ = std::min(frozen_rows_, display_row_count());
+			return;
 		}
 
 		auto compare_key = [](const cell_key& a, const cell_key& b,
@@ -1080,6 +1347,68 @@ namespace vgui_editor_kit {
 		display_.reserve(entries.size());
 		for (const entry& item : entries)
 			display_.push_back(item.row);
+		frozen_rows_ = std::min(frozen_rows_, display_row_count());
+	}
+
+	bool table_view::row_matches_filter(std::size_t source_row) const
+	{
+		if (source_.row_matches_filter)
+			return source_.row_matches_filter(source_row, filter_column_,
+				filter_text_);
+		const std::string needle = lower_copy(filter_text_);
+		if (needle.empty())
+			return true;
+		if (filter_column_ >= 0)
+			return lower_copy(cell_text(source_row, filter_column_)).find(needle)
+				!= std::string::npos;
+		for (std::size_t column = 0; column < columns_.size(); ++column)
+		{
+			if (lower_copy(cell_text(source_row, (int)column)).find(needle)
+				!= std::string::npos)
+				return true;
+		}
+		return false;
+	}
+
+	bool table_view::selection_contains_row(std::size_t source_row) const
+	{
+		if (!selection_.valid())
+			return false;
+		const int row = display_index_of(source_row);
+		if (row < 0)
+			return false;
+		const int anchor = display_index_of(selection_.anchor.row);
+		const int focus = display_index_of(selection_.focus.row);
+		if (anchor >= 0 && focus >= 0)
+			return row >= std::min(anchor, focus) &&
+				row <= std::max(anchor, focus);
+		return source_row >= selection_.first_row() &&
+			source_row <= selection_.last_row();
+	}
+
+	std::vector<std::size_t> table_view::selected_rows_display_order() const
+	{
+		std::vector<std::size_t> rows;
+		if (!selection_.valid())
+			return rows;
+		const int anchor = display_index_of(selection_.anchor.row);
+		const int focus = display_index_of(selection_.focus.row);
+		if (anchor >= 0 && focus >= 0)
+		{
+			const int first = std::min(anchor, focus);
+			const int last = std::max(anchor, focus);
+			rows.reserve((std::size_t)(last - first + 1));
+			for (int display = first; display <= last; ++display)
+				rows.push_back(source_row_at((std::size_t)display));
+			return rows;
+		}
+		for (std::size_t display = 0; display < display_row_count(); ++display)
+		{
+			const std::size_t row = source_row_at(display);
+			if (row >= selection_.first_row() && row <= selection_.last_row())
+				rows.push_back(row);
+		}
+		return rows;
 	}
 
 	/* --------------------------------------------------------------------- */
@@ -1156,18 +1485,20 @@ namespace vgui_editor_kit {
 
 	void table_view::select_all()
 	{
-		if (row_count_ == 0 || columns_.empty())
+		const std::size_t count = display_row_count();
+		if (count == 0 || columns_.empty())
 		{
 			clear_selection();
 			return;
 		}
-		select_range({ 0, 0 }, { row_count_ - 1,
+		select_range({ source_row_at(0), 0 }, { source_row_at(count - 1),
 			(int)columns_.size() - 1 });
 	}
 
 	bool table_view::select_row(std::size_t source_row)
 	{
-		if (source_row >= row_count_ || columns_.empty())
+		if (source_row >= row_count_ || display_index_of(source_row) < 0 ||
+			columns_.empty())
 			return false;
 		return select_range({ source_row, 0 },
 			{ source_row, (int)columns_.size() - 1 });
@@ -1175,19 +1506,24 @@ namespace vgui_editor_kit {
 
 	bool table_view::select_column(int column)
 	{
-		if (column < 0 || column >= (int)columns_.size() || row_count_ == 0)
+		const std::size_t count = display_row_count();
+		if (column < 0 || column >= (int)columns_.size() || count == 0)
 			return false;
-		return select_range({ 0, column }, { row_count_ - 1, column });
+		return select_range({ source_row_at(0), column },
+			{ source_row_at(count - 1), column });
 	}
 
 	table_cell table_view::hit_test(float content_x, float content_y) const
 	{
 		layout_metrics m = metrics();
-		if (content_x < 0.0f || content_y < 0.0f ||
-			content_x >= m.body_width || content_y < m.header_height ||
+		const float grid_left = m.body_x - m.x;
+		if (content_x < grid_left || content_y < 0.0f ||
+			content_x >= grid_left + m.body_width ||
+			content_y < m.header_height ||
 			content_y >= m.header_height + m.body_height)
 			return {};
-		int column = column_at(content_x + scroll_x_);
+		const float grid_x = content_x - grid_left;
+		int column = column_at_view(grid_x);
 		/* When the body is wider than the sum of all columns there is empty
 		 * space to the right of the last column (no horizontal scrollbar).
 		 * Clamp to the last column so a click/hover/double-click in that gap
@@ -1197,8 +1533,7 @@ namespace vgui_editor_kit {
 			column = (int)columns_.size() - 1;
 		if (column < 0)
 			return {};
-		const std::size_t display = row_at(content_y - m.header_height +
-			scroll_y_);
+		const std::size_t display = row_at_view(content_y - m.header_height);
 		if (display == kNoRow)
 			return {};
 		return { source_row_at(display), column };
@@ -1346,13 +1681,13 @@ namespace vgui_editor_kit {
 		float content_y) const
 	{
 		const layout_metrics m = metrics();
-		const float px = content_x + scroll_x_;
-		const float py = content_y - m.header_height + scroll_y_;
+		const float px = m.x + content_x;
+		const float py = m.y + content_y;
 		/* drawings_ is z-ascending: iterate backwards so the topmost wins. */
 		for (auto it = drawings_.rbegin(); it != drawings_.rend(); ++it)
 		{
 			float dx = 0.0f, dy = 0.0f, dw = 0.0f, dh = 0.0f;
-			if (!drawing_content_rect(*it, &dx, &dy, &dw, &dh))
+			if (!drawing_abs_rect(*it, &dx, &dy, &dw, &dh))
 				continue;
 			if (px >= dx && px < dx + dw && py >= dy && py < dy + dh)
 				return it->id;
@@ -1367,15 +1702,9 @@ namespace vgui_editor_kit {
 		{
 			if (d.id != id)
 				continue;
-			float cx = 0.0f, cy = 0.0f, cw = 0.0f, ch = 0.0f;
-			if (!drawing_content_rect(d, &cx, &cy, &cw, &ch))
-				return false;
 			/* Absolute window coordinates, like cell_rect/header_rect. */
-			const layout_metrics m = metrics();
-			if (x) *x = m.body_x + cx - scroll_x_;
-			if (y) *y = m.body_y + cy - scroll_y_;
-			if (width) *width = cw;
-			if (height) *height = ch;
+			if (!drawing_abs_rect(d, x, y, width, height))
+				return false;
 			return true;
 		}
 		return false;
@@ -1421,8 +1750,14 @@ namespace vgui_editor_kit {
 		if (!drawing_content_rect(drawing, &cx, &cy, &cw, &ch))
 			return false;
 		const layout_metrics m = metrics();
-		if (x) *x = m.body_x + cx - scroll_x_;
-		if (y) *y = m.body_y + cy - scroll_y_;
+		const bool anchored = drawing.anchor_from.valid() &&
+			drawing.anchor_to.valid();
+		const float screen_x = cx - (anchored && cx < frozen_width_px()
+			? 0.0f : scroll_x_);
+		const float screen_y = cy - (anchored && cy < frozen_height_px()
+			? 0.0f : scroll_y_);
+		if (x) *x = m.body_x + screen_x;
+		if (y) *y = m.body_y + screen_y;
 		if (width) *width = cw;
 		if (height) *height = ch;
 		return true;
@@ -1842,6 +2177,33 @@ namespace vgui_editor_kit {
 		return std::max(1.0f, row_height_ * ui_scale());
 	}
 
+	float table_view::frozen_width_px() const
+	{
+		float width = 0.0f;
+		for (std::size_t column = 0;
+			column < std::min(frozen_columns_, columns_.size()); ++column)
+			width += column_width_px(column);
+		return width;
+	}
+
+	float table_view::frozen_height_px() const
+	{
+		return (float)std::min(frozen_rows_, display_row_count()) *
+			row_height_px();
+	}
+
+	float table_view::column_screen_offset(std::size_t column) const
+	{
+		const float offset = column_offset(column);
+		return column < frozen_columns_ ? offset : offset - scroll_x_;
+	}
+
+	float table_view::display_row_screen_offset(std::size_t row) const
+	{
+		const float offset = (float)row * row_height_px();
+		return row < frozen_rows_ ? offset : offset - scroll_y_;
+	}
+
 	table_view::layout_metrics table_view::metrics() const
 	{
 		layout_metrics m;
@@ -1858,50 +2220,65 @@ namespace vgui_editor_kit {
 		if (m.width <= 0.0f || m.height <= 0.0f)
 			return m;
 
-		m.header_x = m.x;
+		m.row_header_x = m.x;
+		m.row_header_width = can_reorder_rows()
+			? std::min(28.0f * scale, m.width * 0.25f) : 0.0f;
+		m.header_x = m.x + m.row_header_width;
 		m.header_y = m.y;
-		m.header_width = m.width;
+		m.header_width = m.width - m.row_header_width;
 		m.header_height = std::min(kHeaderHeight * scale, m.height);
-		m.body_x = m.x;
+		m.body_x = m.x + m.row_header_width;
 		m.body_y = m.y + m.header_height;
-		m.body_width = m.width;
+		m.body_width = m.width - m.row_header_width;
 		m.body_height = std::max(0.0f, m.height - m.header_height);
 
 		m.columns_width = 0.0f;
 		for (std::size_t i = 0; i < columns_.size(); ++i)
 			m.columns_width += column_width_px(i);
-		m.rows_height = (float)row_count_ * row_height_px();
+		m.rows_height = (float)display_row_count() * row_height_px();
+		m.frozen_width = std::min(frozen_width_px(), m.body_width);
+		m.frozen_height = std::min(frozen_height_px(), m.body_height);
 
 		const float thickness = kScrollbarThickness * scale;
-		bool vbar = m.rows_height > m.body_height + 0.5f;
+		bool vbar = m.rows_height - m.frozen_height >
+			m.body_height - m.frozen_height + 0.5f;
 		if (vbar)
 			m.body_width = std::max(0.0f, m.body_width - thickness);
-		bool hbar = m.columns_width > m.body_width + 0.5f;
+		m.frozen_width = std::min(frozen_width_px(), m.body_width);
+		bool hbar = m.columns_width - m.frozen_width >
+			m.body_width - m.frozen_width + 0.5f;
 		if (hbar)
 			m.body_height = std::max(0.0f, m.body_height - thickness);
-		if (!vbar && m.rows_height > m.body_height + 0.5f)
+		m.frozen_height = std::min(frozen_height_px(), m.body_height);
+		if (!vbar && m.rows_height - m.frozen_height >
+			m.body_height - m.frozen_height + 0.5f)
 		{
 			vbar = true;
 			m.body_width = std::max(0.0f, m.body_width - thickness);
-			if (m.columns_width > m.body_width + 0.5f)
+			m.frozen_width = std::min(frozen_width_px(), m.body_width);
+			if (m.columns_width - m.frozen_width >
+				m.body_width - m.frozen_width + 0.5f)
 				hbar = true;
 		}
+		m.frozen_width = std::min(frozen_width_px(), m.body_width);
+		m.frozen_height = std::min(frozen_height_px(), m.body_height);
 
 		m.vertical_scrollbar = vbar;
 		m.horizontal_scrollbar = hbar;
 		if (vbar)
 		{
 			m.vbar_x = m.x + m.width - thickness;
-			m.vbar_y = m.body_y;
+			m.vbar_y = m.body_y + m.frozen_height;
 			m.vbar_width = thickness;
-			m.vbar_height = std::max(0.0f, m.height - m.header_height -
+			m.vbar_height = std::max(0.0f, m.body_height - m.frozen_height -
 				(hbar ? thickness : 0.0f));
 		}
 		if (hbar)
 		{
-			m.hbar_x = m.x;
+			m.hbar_x = m.body_x + m.frozen_width;
 			m.hbar_y = m.y + m.height - thickness;
-			m.hbar_width = std::max(0.0f, m.width - (vbar ? thickness : 0.0f));
+			m.hbar_width = std::max(0.0f, m.body_width - m.frozen_width -
+				(vbar ? thickness : 0.0f));
 			m.hbar_height = thickness;
 		}
 		return m;
@@ -1935,7 +2312,24 @@ namespace vgui_editor_kit {
 		if (row_height <= 0.0f || content_y < 0.0f)
 			return kNoRow;
 		const std::size_t row = (std::size_t)std::floor(content_y / row_height);
-		return row < row_count_ ? row : kNoRow;
+		return row < display_row_count() ? row : kNoRow;
+	}
+
+	int table_view::column_at_view(float screen_x) const
+	{
+		const float frozen_width = frozen_width_px();
+		if (screen_x < frozen_width)
+			return column_at(screen_x);
+		return column_at(screen_x + scroll_x_);
+	}
+
+	std::size_t table_view::row_at_view(float screen_y) const
+	{
+		if (screen_y < 0.0f)
+			return kNoRow;
+		if (screen_y < frozen_height_px())
+			return row_at(screen_y);
+		return row_at(screen_y + scroll_y_);
 	}
 
 	bool table_view::cell_rect(std::size_t source_row, int column, float* x,
@@ -1949,9 +2343,9 @@ namespace vgui_editor_kit {
 			return false;
 		const layout_metrics m = metrics();
 		if (x)
-			*x = m.body_x + column_offset((std::size_t)column) - scroll_x_;
+			*x = m.body_x + column_screen_offset((std::size_t)column);
 		if (y)
-			*y = m.body_y + (float)display * row_height_px() - scroll_y_;
+			*y = m.body_y + display_row_screen_offset((std::size_t)display);
 		if (width)
 			*width = column_width_px((std::size_t)column);
 		if (height)
@@ -1966,7 +2360,7 @@ namespace vgui_editor_kit {
 			return false;
 		const layout_metrics m = metrics();
 		if (x)
-			*x = m.header_x + column_offset((std::size_t)column) - scroll_x_;
+			*x = m.header_x + column_screen_offset((std::size_t)column);
 		if (y)
 			*y = m.header_y;
 		if (width)
@@ -2006,13 +2400,15 @@ namespace vgui_editor_kit {
 	float table_view::max_scroll_x() const noexcept
 	{
 		const layout_metrics m = metrics();
-		return std::max(0.0f, m.columns_width - m.body_width);
+		return std::max(0.0f, m.columns_width - m.frozen_width -
+			std::max(0.0f, m.body_width - m.frozen_width));
 	}
 
 	float table_view::max_scroll_y() const noexcept
 	{
 		const layout_metrics m = metrics();
-		return std::max(0.0f, m.rows_height - m.body_height);
+		return std::max(0.0f, m.rows_height - m.frozen_height -
+			std::max(0.0f, m.body_height - m.frozen_height));
 	}
 
 	void table_view::scroll_to_row(std::size_t source_row)
@@ -2022,12 +2418,14 @@ namespace vgui_editor_kit {
 			return;
 		const layout_metrics m = metrics();
 		const float row_height = row_height_px();
-		const float top = (float)display * row_height;
+		if ((std::size_t)display < frozen_rows_)
+			return;
+		const float top = (float)(display - (int)frozen_rows_) * row_height;
 		const float bottom = top + row_height;
 		if (top < scroll_y_)
 			scroll_y_ = top;
-		else if (bottom > scroll_y_ + m.body_height)
-			scroll_y_ = bottom - m.body_height;
+		else if (bottom > scroll_y_ + m.body_height - m.frozen_height)
+			scroll_y_ = bottom - (m.body_height - m.frozen_height);
 		clamp_scroll();
 	}
 
@@ -2878,8 +3276,10 @@ namespace vgui_editor_kit {
 		request.files = files;
 		request.source = "paste";
 		/* Anchor at the current selection's top-left cell when available. */
-		if (selection_.valid())
-			request.anchor = { selection_.first_row(),
+		const std::vector<std::size_t> selected_rows =
+			selected_rows_display_order();
+		if (!selected_rows.empty())
+			request.anchor = { selected_rows.front(),
 				selection_.first_column() };
 		request.drawing.anchor_from = request.anchor;
 		request.drawing.anchor_to = request.anchor;
@@ -2967,17 +3367,7 @@ namespace vgui_editor_kit {
 	{
 		if (!selection_.valid())
 			return {};
-		/* Rows in display order so copy/paste stay aligned after sorting. */
-		std::vector<std::pair<int, std::size_t>> ordered;
-		for (std::size_t row = selection_.first_row();
-			row <= selection_.last_row(); ++row)
-		{
-			if (row >= row_count_)
-				break;
-			const int di = display_index_of(row);
-			ordered.push_back({ di < 0 ? (int)row : di, row });
-		}
-		std::sort(ordered.begin(), ordered.end());
+		const std::vector<std::size_t> ordered = selected_rows_display_order();
 		std::string out;
 		for (std::size_t r = 0; r < ordered.size(); ++r)
 		{
@@ -2988,7 +3378,7 @@ namespace vgui_editor_kit {
 			{
 				if (col > selection_.first_column())
 					out.push_back('\t');
-				out += tsv_escape(cell_text(ordered[r].second, col));
+				out += tsv_escape(cell_text(ordered[r], col));
 			}
 		}
 		return out;
@@ -3010,8 +3400,7 @@ namespace vgui_editor_kit {
 		/* Clear every editable cell in the selection as one undo record. */
 		commands_->begin_transaction("Cut cells");
 		bool any = false;
-		for (std::size_t row = selection_.first_row();
-			row <= selection_.last_row() && row < row_count_; ++row)
+		for (std::size_t row : selected_rows_display_order())
 		{
 			for (int col = selection_.first_column();
 				col <= selection_.last_column(); ++col)
@@ -3064,16 +3453,7 @@ namespace vgui_editor_kit {
 			return false;
 		}
 		/* Anchor at the selection's top-left in display order. */
-		std::vector<std::pair<int, std::size_t>> ordered;
-		for (std::size_t row = selection_.first_row();
-			row <= selection_.last_row(); ++row)
-		{
-			if (row >= row_count_)
-				break;
-			const int di = display_index_of(row);
-			ordered.push_back({ di < 0 ? (int)row : di, row });
-		}
-		std::sort(ordered.begin(), ordered.end());
+		const std::vector<std::size_t> ordered = selected_rows_display_order();
 		const int anchor_col = selection_.first_column();
 		const std::size_t max_cols = grid.front().size();
 		if (anchor_col + (int)max_cols > (int)columns_.size())
@@ -3092,7 +3472,7 @@ namespace vgui_editor_kit {
 		bool any = false;
 		for (std::size_t r = 0; r < grid.size(); ++r)
 		{
-			const std::size_t source_row = ordered[r].second;
+			const std::size_t source_row = ordered[r];
 			for (std::size_t c = 0; c < grid[r].size(); ++c)
 			{
 				const int col = anchor_col + (int)c;
@@ -3208,6 +3588,10 @@ namespace vgui_editor_kit {
 		state.sort_column = sort_column_;
 		state.sort_ascending = sort_ascending_;
 		state.sorts = sort_specs_;
+		state.filter_column = filter_column_;
+		state.filter_text = filter_text_;
+		state.frozen_rows = frozen_rows_;
+		state.frozen_columns = frozen_columns_;
 		return state;
 	}
 
@@ -3227,6 +3611,13 @@ namespace vgui_editor_kit {
 					*error = "invalid column width";
 				return false;
 			}
+		}
+		if (state.filter_column < -1 || (!state.filter_text.empty() &&
+			state.filter_column >= (int)columns_.size()))
+		{
+			if (error)
+				*error = "invalid filter column in table state";
+			return false;
 		}
 		const std::size_t count = std::min(state.column_widths.size(),
 			columns_.size());
@@ -3263,6 +3654,11 @@ namespace vgui_editor_kit {
 			clear_sort();
 		else
 			set_sort(state.sort_column, state.sort_ascending);
+		filter_column_ = state.filter_text.empty() ? -1 : state.filter_column;
+		filter_text_ = state.filter_text;
+		rebuild_display();
+		set_frozen(state.frozen_rows, state.frozen_columns);
+		clamp_scroll();
 
 		if (error)
 			error->clear();
@@ -3348,30 +3744,39 @@ namespace vgui_editor_kit {
 		 * the header background). */
 		const uint32_t header_sep = to_ovg(with_alpha(text_color, 0x55));
 
-		ovg_tools::fill_rect(cb, vg, m.header_x, m.header_y,
-			m.header_width, m.header_height, to_ovg(header_bg));
-		ovg_tools::line(cb, vg, m.header_x, m.header_y + m.header_height - 0.5f,
-			m.header_x + m.header_width, m.header_y + m.header_height - 0.5f,
+		ovg_tools::fill_rect(cb, vg, m.x, m.header_y,
+			m.width, m.header_height, to_ovg(header_bg));
+		ovg_tools::line(cb, vg, m.x, m.header_y + m.header_height - 0.5f,
+			m.x + m.width, m.header_y + m.header_height - 0.5f,
 			to_ovg(border), 1.0f, VG_LINE_CAP_BUTT);
+		if (m.row_header_width > 0.0f)
+			ovg_tools::line(cb, vg, m.header_x, m.header_y,
+				m.header_x, m.header_y + m.header_height, to_ovg(border),
+				1.0f, VG_LINE_CAP_BUTT);
 
-		scoped_view_clip clip(cb, vg, m.header_x, m.header_y, m.body_width,
-			m.header_height);
-		if (!clip.visible())
-			return;
 		const float scale = ui_scale();
-		float offset = -scroll_x_;
-		for (std::size_t i = 0; i < columns_.size(); ++i)
+		for (int pass = 0; pass < 2; ++pass)
 		{
-			const table_column& column = columns_[i];
-			const float column_width = column_width_px(i);
-			const float column_x = m.header_x + offset;
-			if (column_x + column_width < m.header_x)
-			{
-				offset += column_width;
+			const bool frozen_pass = pass == 1;
+			const float clip_x = m.header_x +
+				(frozen_pass ? 0.0f : m.frozen_width);
+			const float clip_width = frozen_pass ? m.frozen_width
+				: m.body_width - m.frozen_width;
+			scoped_view_clip clip(cb, vg, clip_x, m.header_y, clip_width,
+				m.header_height);
+			if (!clip.visible())
 				continue;
-			}
-			if (column_x > m.header_x + m.body_width)
-				break;
+			for (std::size_t i = 0; i < columns_.size(); ++i)
+			{
+				if ((i < frozen_columns_) != frozen_pass)
+					continue;
+				const table_column& column = columns_[i];
+				const float column_width = column_width_px(i);
+				const float column_x = m.header_x + column_screen_offset(i);
+				if (column_x + column_width < clip_x)
+					continue;
+				if (column_x > clip_x + clip_width)
+					break;
 
 			/* Find this column in the sort priority list (mirror getters
 			 * still expose sort_column_/sort_ascending_ for single sorts). */
@@ -3422,18 +3827,13 @@ namespace vgui_editor_kit {
 					m.header_y + m.header_height, header_sep,
 					1.0f, VG_LINE_CAP_BUTT);
 			}
-			offset += column_width;
+			}
 		}
 	}
 
 	void table_view::draw_body(ovg_ctx_cb* cb, rvg_t* vg,
 		vgui_widget* widget, const layout_metrics& m)
 	{
-		scoped_view_clip clip(cb, vg, m.body_x, m.body_y, m.body_width,
-			m.body_height);
-		if (!clip.visible())
-			return;
-
 		vgui_theme theme = {};
 		if (context_)
 			vgui_context_get_theme(context_, &theme);
@@ -3451,20 +3851,82 @@ namespace vgui_editor_kit {
 			? theme.row_selected_text : row_text;
 		const vgui_color accent = theme.accent ? theme.accent : 0xFF409EFFu;
 		const uint32_t grid_color = to_ovg(with_alpha(border, 0x55));
+		const table_row_range visible = visible_row_range();
+		const float row_height = row_height_px();
+		const float scale = ui_scale();
+		const std::size_t frozen_visible_count = std::min(frozen_rows_,
+			(std::size_t)std::ceil(m.frozen_height / row_height));
+		std::vector<std::size_t> visible_rows;
+		visible_rows.reserve(frozen_visible_count + visible.count);
+		for (std::size_t display = 0; display < frozen_visible_count; ++display)
+			visible_rows.push_back(display);
+		for (std::size_t i = 0; i < visible.count; ++i)
+			visible_rows.push_back(visible.first + i);
+
+		if (m.row_header_width > 0.0f)
+		{
+			scoped_view_clip gutter_clip(cb, vg, m.row_header_x, m.body_y,
+				m.row_header_width, m.body_height);
+			if (gutter_clip.visible())
+			{
+				const vgui_color gutter_bg = theme.button_bg ? theme.button_bg
+					: 0xFF232831u;
+				ovg_tools::fill_rect(cb, vg, m.row_header_x, m.body_y,
+					m.row_header_width, m.body_height, to_ovg(gutter_bg));
+				for (std::size_t display : visible_rows)
+				{
+					const std::size_t row = source_row_at(display);
+					const float top = m.body_y +
+						display_row_screen_offset(display);
+					const bool frozen_row = display < frozen_rows_;
+					const float clip_y = m.body_y +
+						(frozen_row ? 0.0f : m.frozen_height);
+					const float clip_height = frozen_row ? m.frozen_height
+						: m.body_height - m.frozen_height;
+					scoped_view_clip row_clip(cb, vg, m.row_header_x, clip_y,
+						m.row_header_width, clip_height);
+					if (!row_clip.visible() || top + row_height <= clip_y ||
+						top >= clip_y + clip_height)
+						continue;
+					const bool selected = selected_.valid() &&
+						selected_.row == row;
+					const bool hovered = hover_row_ == row;
+					if (selected)
+						ovg_tools::fill_rect(cb, vg, m.row_header_x, top,
+							m.row_header_width, row_height, to_ovg(selection));
+					else if (hovered)
+						ovg_tools::fill_rect(cb, vg, m.row_header_x, top,
+							m.row_header_width, row_height,
+							to_ovg(with_alpha(row_hover, 0x66)));
+					const std::string label = std::to_string(display + 1);
+					draw_cell_text(widget, cb, vg, label, m.row_header_x, top,
+						m.row_header_width, row_height,
+						selected ? selection_text : row_text,
+						table_alignment::right, true);
+				}
+			}
+		}
+
+		if (m.body_width <= 0.0f || m.body_height <= 0.0f)
+			return;
 
 		ovg_tools::fill_rect(cb, vg, m.body_x, m.body_y, m.body_width,
 			m.body_height, to_ovg(background));
 
-		const table_row_range visible = visible_row_range();
-		const float row_height = row_height_px();
-		const float scale = ui_scale();
-		const float first_top = m.body_y + (float)visible.first * row_height -
-			scroll_y_;
-		for (std::size_t i = 0; i < visible.count; ++i)
+		for (std::size_t display : visible_rows)
 		{
-			const std::size_t display = visible.first + i;
 			const std::size_t row = source_row_at(display);
-			const float top = first_top + (float)i * row_height;
+			const float top = m.body_y + display_row_screen_offset(display);
+			const bool frozen_row = display < frozen_rows_;
+			const float row_clip_y = m.body_y +
+				(frozen_row ? 0.0f : m.frozen_height);
+			const float row_clip_height = frozen_row ? m.frozen_height
+				: m.body_height - m.frozen_height;
+			scoped_view_clip row_clip(cb, vg, m.body_x, row_clip_y,
+				m.body_width, row_clip_height);
+			if (!row_clip.visible() || top + row_height <= row_clip_y ||
+				top >= row_clip_y + row_clip_height)
+				continue;
 			const bool selected_row = selected_.valid() &&
 				selected_.row == row;
 			const bool hovered_row = hover_row_ == row && hover_column_ >= 0;
@@ -3485,23 +3947,44 @@ namespace vgui_editor_kit {
 			if (selected_row && selected_.column >= 0 &&
 				selected_.column < (int)columns_.size())
 			{
-				const float sx = m.body_x +
-					column_offset((std::size_t)selected_.column) - scroll_x_;
+				const std::size_t selected_column =
+					(std::size_t)selected_.column;
+				const bool frozen_column = selected_column < frozen_columns_;
+				const float clip_x = m.body_x +
+					(frozen_column ? 0.0f : m.frozen_width);
+				const float clip_width = frozen_column ? m.frozen_width
+					: m.body_width - m.frozen_width;
+				scoped_view_clip selected_clip(cb, vg, clip_x, row_clip_y,
+					clip_width, row_clip_height);
+				const float sx = m.body_x + column_screen_offset(selected_column);
 				const float sw = column_width_px((std::size_t)selected_.column);
-				ovg_tools::stroke_rect(cb, vg, sx, top, sw, row_height,
-					to_ovg(accent), 1.0f);
+				if (selected_clip.visible())
+					ovg_tools::stroke_rect(cb, vg, sx, top, sw, row_height,
+						to_ovg(accent), 1.0f);
 			}
 
-			float offset = -scroll_x_;
-			for (std::size_t column_index = 0;
-				column_index < columns_.size(); ++column_index)
+			for (int pass = 0; pass < 2; ++pass)
 			{
+				const bool frozen_pass = pass == 1;
+				const float column_clip_x = m.body_x +
+					(frozen_pass ? 0.0f : m.frozen_width);
+				const float column_clip_width = frozen_pass ? m.frozen_width
+					: m.body_width - m.frozen_width;
+				scoped_view_clip column_clip(cb, vg, column_clip_x,
+					row_clip_y, column_clip_width, row_clip_height);
+				if (!column_clip.visible())
+					continue;
+				for (std::size_t column_index = 0;
+					column_index < columns_.size(); ++column_index)
+				{
+				if ((column_index < frozen_columns_) != frozen_pass)
+					continue;
 				const table_column& column = columns_[column_index];
 				const float column_width = column_width_px(column_index);
-				const float cell_x = m.body_x + offset;
-				offset += column_width;
-				if (cell_x + column_width <= m.body_x ||
-					cell_x >= m.body_x + m.body_width)
+				const float cell_x = m.body_x +
+					column_screen_offset(column_index);
+				if (cell_x + column_width <= column_clip_x ||
+					cell_x >= column_clip_x + column_clip_width)
 					continue;
 
 				std::string text;
@@ -3518,7 +4001,9 @@ namespace vgui_editor_kit {
 				++render_cell_queries_;
 
 				const bool in_range = range_mode &&
-					selection_.contains(row, (int)column_index);
+					selection_contains_row(row) &&
+					(int)column_index >= selection_.first_column() &&
+					(int)column_index <= selection_.last_column();
 				vgui_color cell_text_color = (selected_row || in_range)
 					? selection_text : row_text;
 				vgui_color cell_bg = 0;
@@ -3606,9 +4091,15 @@ namespace vgui_editor_kit {
 					}
 				}
 
+				if (!filter_text_.empty() && (filter_column_ < 0 ||
+					filter_column_ == (int)column_index))
+					draw_filter_match(widget, cb, vg, text, filter_text_,
+						cell_x, top, column_width, row_height,
+						column.alignment, accent);
 				draw_cell_text(widget, cb, vg, text, cell_x, top,
 					column_width, row_height, cell_text_color,
 					column.alignment);
+				}
 			}
 
 			ovg_tools::line(cb, vg, m.body_x, top + row_height - 0.5f,
@@ -3618,16 +4109,46 @@ namespace vgui_editor_kit {
 
 		/* Column separators are kept faint so alternating rows remain the
 		 * dominant rhythm. */
-		float offset = -scroll_x_;
 		for (std::size_t i = 0; i + 1 < columns_.size(); ++i)
 		{
-			offset += column_width_px(i);
-			const float sx = m.body_x + offset;
+			const float sx = m.body_x + column_screen_offset(i) +
+				column_width_px(i);
 			if (sx <= m.body_x || sx >= m.body_x + m.body_width)
 				continue;
-			ovg_tools::line(cb, vg, sx, m.body_y, sx,
-				m.body_y + m.body_height, grid_color, 1.0f,
+			const bool freeze_boundary = i + 1 == frozen_columns_;
+			const float line_y = m.body_y +
+				(freeze_boundary || i + 1 < frozen_columns_
+					? 0.0f : m.frozen_height);
+			const float line_height = freeze_boundary
+				? m.body_height : m.body_height - m.frozen_height;
+			ovg_tools::line(cb, vg, sx, line_y, sx,
+				line_y + line_height, grid_color, 1.0f,
 				VG_LINE_CAP_BUTT);
+		}
+		if (frozen_columns_ > 0 && m.frozen_width > 0.0f)
+			ovg_tools::line(cb, vg, m.body_x + m.frozen_width, m.body_y,
+				m.body_x + m.frozen_width, m.body_y + m.body_height,
+				to_ovg(border), 1.5f, VG_LINE_CAP_BUTT);
+		if (frozen_rows_ > 0 && m.frozen_height > 0.0f)
+			ovg_tools::line(cb, vg, m.body_x, m.body_y + m.frozen_height,
+				m.body_x + m.body_width, m.body_y + m.frozen_height,
+				to_ovg(border), 1.5f, VG_LINE_CAP_BUTT);
+		if (m.row_header_width > 0.0f)
+			ovg_tools::line(cb, vg, m.body_x, m.body_y, m.body_x,
+				m.body_y + m.body_height, to_ovg(border), 1.0f,
+				VG_LINE_CAP_BUTT);
+		if (row_drag_active_)
+		{
+			const float row_height = row_height_px();
+			const float line_y = m.body_y + (row_drag_slot_ <= frozen_rows_
+				? (float)row_drag_slot_ * row_height
+				: m.frozen_height + (float)(row_drag_slot_ - frozen_rows_) *
+					row_height - scroll_y_);
+			const float y = std::clamp(line_y, m.body_y,
+				m.body_y + m.body_height);
+			ovg_tools::line(cb, vg, m.row_header_x, y,
+				m.body_x + m.body_width, y, to_ovg(accent),
+				2.0f * scale, VG_LINE_CAP_BUTT);
 		}
 	}
 
@@ -3659,6 +4180,20 @@ namespace vgui_editor_kit {
 			/* Cull drawings entirely outside the visible body. */
 			if (ax + aw <= m.body_x || ax >= m.body_x + m.body_width ||
 				ay + ah <= m.body_y || ay >= m.body_y + m.body_height)
+				continue;
+			const bool frozen_x = ax < m.body_x + m.frozen_width;
+			const bool frozen_y = ay < m.body_y + m.frozen_height;
+			const float clip_x = m.body_x +
+				(frozen_x ? 0.0f : m.frozen_width);
+			const float clip_y = m.body_y +
+				(frozen_y ? 0.0f : m.frozen_height);
+			const float clip_width = frozen_x ? m.frozen_width
+				: m.body_width - m.frozen_width;
+			const float clip_height = frozen_y ? m.frozen_height
+				: m.body_height - m.frozen_height;
+			scoped_view_clip drawing_clip(cb, vg, clip_x, clip_y,
+				clip_width, clip_height);
+			if (!drawing_clip.visible())
 				continue;
 			const bool is_gesture_target =
 				drawing_gesture_active_ && d.id == drawing_gesture_id_;
@@ -3776,8 +4311,9 @@ namespace vgui_editor_kit {
 			if (range > 0.0f)
 			{
 				const float track_h = m.vbar_height - inset * 2.0f;
-				const float ratio = std::clamp(m.body_height /
-					std::max(1.0f, m.rows_height), 0.0f, 1.0f);
+				const float ratio = std::clamp((m.body_height - m.frozen_height) /
+					std::max(1.0f, m.rows_height - m.frozen_height),
+					0.0f, 1.0f);
 				const float thumb_h = std::max(min_thumb,
 					track_h * ratio);
 				const float travel = std::max(0.0f, track_h - thumb_h);
@@ -3801,8 +4337,9 @@ namespace vgui_editor_kit {
 			if (range > 0.0f)
 			{
 				const float track_w = m.hbar_width - inset * 2.0f;
-				const float ratio = std::clamp(m.body_width /
-					std::max(1.0f, m.columns_width), 0.0f, 1.0f);
+				const float ratio = std::clamp((m.body_width - m.frozen_width) /
+					std::max(1.0f, m.columns_width - m.frozen_width),
+					0.0f, 1.0f);
 				const float thumb_w = std::max(min_thumb,
 					track_w * ratio);
 				const float travel = std::max(0.0f, track_w - thumb_w);
@@ -3857,8 +4394,8 @@ namespace vgui_editor_kit {
 			if (range <= 0.0f)
 				return false;
 			const float track_h = m.vbar_height - inset * 2.0f;
-			const float ratio = std::clamp(m.body_height /
-				std::max(1.0f, m.rows_height), 0.0f, 1.0f);
+			const float ratio = std::clamp((m.body_height - m.frozen_height) /
+				std::max(1.0f, m.rows_height - m.frozen_height), 0.0f, 1.0f);
 			const float h = std::min(track_h, std::max(min_thumb,
 				track_h * ratio));
 			const float travel = std::max(0.0f, track_h - h);
@@ -3876,8 +4413,8 @@ namespace vgui_editor_kit {
 			if (range <= 0.0f)
 				return false;
 			const float track_w = m.hbar_width - inset * 2.0f;
-			const float ratio = std::clamp(m.body_width /
-				std::max(1.0f, m.columns_width), 0.0f, 1.0f);
+			const float ratio = std::clamp((m.body_width - m.frozen_width) /
+				std::max(1.0f, m.columns_width - m.frozen_width), 0.0f, 1.0f);
 			const float w = std::min(track_w, std::max(min_thumb,
 				track_w * ratio));
 			const float travel = std::max(0.0f, track_w - w);
@@ -3945,12 +4482,13 @@ namespace vgui_editor_kit {
 			}
 			if (y < m.header_height)
 			{
-				const int column = self->column_at(x + self->scroll_x_);
+				const float view_x = x - (m.header_x - m.x);
+				const int column = self->column_at_view(view_x);
 				if (column < 0)
 					return 1;
-				const float right = self->column_offset((std::size_t)column) +
+				const float right = self->column_screen_offset((std::size_t)column) +
 					self->column_width_px((std::size_t)column);
-				if (std::fabs((x + self->scroll_x_) - right) <= resize_grab)
+				if (std::fabs(view_x - right) <= resize_grab)
 				{
 					self->resizing_ = true;
 					self->resize_column_ = column;
@@ -3968,6 +4506,23 @@ namespace vgui_editor_kit {
 			}
 			if (y < m.header_height + m.body_height)
 			{
+				if (self->can_reorder_rows() && m.row_header_width > 0.0f &&
+					x >= 0.0f && x < m.row_header_width)
+				{
+					const std::size_t display = self->row_at_view(
+						y - m.header_height);
+					if (display != kNoRow)
+					{
+						self->row_drag_from_ = self->source_row_at(display);
+						self->row_drag_to_ = self->row_drag_from_;
+						self->row_drag_slot_ = display;
+						self->row_drag_active_ = true;
+						self->select_row(self->row_drag_from_);
+						vgui_widget_set_cursor(widget, VGUI_CURSOR_HAND);
+						vgui_widget_mark_dirty(widget);
+					}
+					return 1;
+				}
 				/* Selected drawing handles win over everything else.  Convert
 				 * the local point to absolute (event coords are content-local). */
 				const float abs_x = m.x + x;
@@ -4025,6 +4580,44 @@ namespace vgui_editor_kit {
 			return 0;
 
 		case VGUI_EVENT_MOUSE_MOVE:
+			if (self->row_drag_active_)
+			{
+				const std::size_t count = self->display_row_count();
+				std::size_t slot = 0;
+				if (y <= m.header_height)
+					slot = 0;
+				else if (y >= m.header_height + m.body_height)
+					slot = count;
+				else
+				{
+					const std::size_t display = self->row_at_view(
+						y - m.header_height);
+					if (display == kNoRow)
+						slot = count;
+					else
+					{
+						const float top = self->display_row_screen_offset(display);
+						slot = display + ((y - m.header_height - top) >=
+							self->row_height_px() * 0.5f ? 1 : 0);
+					}
+				}
+				if (count > 0)
+				{
+					slot = std::min(slot, count);
+					std::size_t target = slot > self->row_drag_from_
+						? slot - 1 : slot;
+					target = std::min(target, count - 1);
+					if (target != self->row_drag_to_ ||
+						slot != self->row_drag_slot_)
+					{
+						self->row_drag_to_ = target;
+						self->row_drag_slot_ = slot;
+						vgui_widget_mark_dirty(widget);
+					}
+				}
+				vgui_widget_set_cursor(widget, VGUI_CURSOR_HAND);
+				return 1;
+			}
 			if (self->drawing_gesture_active_)
 			{
 				const bool lock_aspect = (event->mods & VGUI_MOD_SHIFT) == 0;
@@ -4098,18 +4691,35 @@ namespace vgui_editor_kit {
 				self->hover_column_ = -1;
 				if (self->hover_drawing_handle_ != drawing_handle::none)
 					self->hover_drawing_handle_ = drawing_handle::none;
-				const int column = self->column_at(x + self->scroll_x_);
+				const float view_x = x - (m.header_x - m.x);
+				const int column = self->column_at_view(view_x);
 				bool near_edge = false;
 				if (column >= 0)
 				{
-					const float right = self->column_offset(
+					const float right = self->column_screen_offset(
 						(std::size_t)column) +
 						self->column_width_px((std::size_t)column);
-					near_edge = std::fabs((x + self->scroll_x_) - right) <=
+					near_edge = std::fabs(view_x - right) <=
 						resize_grab;
 				}
 				vgui_widget_set_cursor(widget, near_edge
 					? VGUI_CURSOR_SIZE_H : VGUI_CURSOR_ARROW);
+				return 1;
+			}
+			if (m.row_header_width > 0.0f && x >= 0.0f &&
+				x < m.row_header_width && y < m.header_height + m.body_height)
+			{
+				const std::size_t display = self->row_at_view(
+					y - m.header_height);
+				const std::size_t row = display == kNoRow
+					? kNoRow : self->source_row_at(display);
+				if (row != self->hover_row_ || self->hover_column_ != -1)
+				{
+					self->hover_row_ = row;
+					self->hover_column_ = -1;
+					vgui_widget_mark_dirty(widget);
+				}
+				vgui_widget_set_cursor(widget, VGUI_CURSOR_HAND);
 				return 1;
 			}
 			{
@@ -4171,6 +4781,17 @@ namespace vgui_editor_kit {
 		case VGUI_EVENT_MOUSE_UP:
 			if (event->button != 1)
 				return 0;
+			if (self->row_drag_active_)
+			{
+				const std::size_t from = self->row_drag_from_;
+				const std::size_t to = self->row_drag_to_;
+				self->row_drag_active_ = false;
+				vgui_widget_mark_dirty(widget);
+				if (from != to)
+					(void)self->move_row(from, to);
+				vgui_widget_set_cursor(widget, VGUI_CURSOR_ARROW);
+				return 1;
+			}
 			if (self->drawing_gesture_active_)
 			{
 				self->commit_drawing_gesture();
@@ -4257,6 +4878,12 @@ namespace vgui_editor_kit {
 		{
 			if (!self->editing_ && event->key == VGUI_KEY_ESCAPE)
 			{
+				if (self->row_drag_active_)
+				{
+					self->row_drag_active_ = false;
+					vgui_widget_mark_dirty(widget);
+					return 1;
+				}
 				/* Escape during a gesture cancels the preview (no undo entry). */
 				if (self->drawing_gesture_active_)
 				{
@@ -4338,7 +4965,8 @@ namespace vgui_editor_kit {
 				display = std::max(0, display - 1);
 				break;
 			case VGUI_KEY_DOWN:
-				display = std::min((int)self->row_count_ - 1, display + 1);
+				display = std::min((int)self->display_row_count() - 1,
+					display + 1);
 				break;
 			case VGUI_KEY_LEFT:
 				column = std::max(0, column - 1);
@@ -4353,20 +4981,20 @@ namespace vgui_editor_kit {
 				break;
 			case VGUI_KEY_END:
 				display = (event->mods & VGUI_MOD_CTRL) != 0
-					? (int)self->row_count_ - 1 : display;
+					? (int)self->display_row_count() - 1 : display;
 				column = (int)self->columns_.size() - 1;
 				break;
 			case VGUI_KEY_PAGE_UP:
 				display = std::max(0, display - (int)page);
 				break;
 			case VGUI_KEY_PAGE_DOWN:
-				display = std::min((int)self->row_count_ - 1,
+				display = std::min((int)self->display_row_count() - 1,
 					display + (int)page);
 				break;
 			default:
 				return 0;
 			}
-			if (self->row_count_ == 0)
+			if (self->display_row_count() == 0)
 				return 1;
 			const std::size_t row = self->source_row_at((std::size_t)display);
 			const table_cell target{ row, column };
@@ -4389,14 +5017,16 @@ namespace vgui_editor_kit {
 			return 0;
 
 		case VGUI_EVENT_CANCEL:
-			if (self->resizing_ || self->dragging_vbar_ ||
+			if (self->row_drag_active_ || self->resizing_ || self->dragging_vbar_ ||
 				self->dragging_hbar_ || self->header_press_column_ >= 0)
 			{
+				self->row_drag_active_ = false;
 				self->resizing_ = false;
 				self->resize_column_ = -1;
 				self->dragging_vbar_ = false;
 				self->dragging_hbar_ = false;
 				self->header_press_column_ = -1;
+				vgui_widget_mark_dirty(widget);
 				return 1;
 			}
 			return 0;

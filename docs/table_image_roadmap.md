@@ -18,7 +18,7 @@
 - demo：`vgui_spreadsheet_demo` 增加第 9 列 Badge，按行轮换四种 fit；自检从 31 → 35 条。
 - 回归：debug 全量构建 104/104、spreadsheet 35/35、multiwindow on-demand 40/40、editor kit PASS、C API 2013/0、截图 13 场景 diff=0、crosswindow 74/74、floater 22/22。
 
-**浮动图几何决策（采纳建议）：不写进 `table_state` v3**。几何作为内容交给宿主数据，通过 `table_source::drawings` 拉模型提供，与 in-cell 图片和现有 `cell_text` 保持一致；`table_state` 保持 v2，S5 的 v3 升级取消。避开双份数据、多视图分裂与撤销跨层问题。
+**浮动图几何决策（采纳建议）：不写进 `table_state`**。几何作为内容交给宿主数据，通过 `table_source::drawings` 拉模型提供，与 in-cell 图片和现有 `cell_text` 保持一致；绘图快照不进入表格视图状态。表格状态当前为 v4（列宽、多列排序、过滤和冻结视图），原规划中专为 drawings 引入的 v3 升级取消。避开双份数据、多视图分裂与撤销跨层问题。
 
 **已完成：浮动图锚定层（对应规划 S2）**
 
@@ -53,7 +53,7 @@
 
 **已完成：辅助信息与快照（对应规划 S5）**
 
-- 决策落实：原规划的 `table_state` v3 drawings 数组**取消**（几何归宿主数据，见上文决策）；改为独立的只读快照自由函数，不碰 `table_state`（仍 v2）。
+- 决策落实：原规划的 `table_state` drawings 数组**取消**（几何归宿主数据，见上文决策）；改为独立的只读快照自由函数，不碰 `table_state`（当前 v4 保存过滤与冻结视图状态）。
 - alt tooltip：表格控件在 `build()` 挂 tooltip provider，hover 浮动图时显示其 `alt_text`（空则回退 `key`）；新增 `drawing_tooltip_text(id)` 公开查询 API（空/unknown id 返回空）。provider 复用该 API，文本 scratch 只在下次回调前有效，符合核心 tooltip 生命周期约定。
 - 只读快照：`table_drawings_to_json()` / `table_drawings_from_json()` 序列化 vector<table_drawing> 的 id/key/双锚点/偏移/尺寸/fit/旋转/透明度/z/alt；**不序列化借用的 texture**（反序列化置空，宿主按 key 重新绑定）。旧 JSON 缺字段用 `table_drawing` 默认值填充，非法根/畸形锚点返回 error。
 - demo：自检从 85 → 92 条，覆盖快照往返几何保真、texture 置空、旧字段兼容、非法输入拒绝、alt tooltip 文本查询。

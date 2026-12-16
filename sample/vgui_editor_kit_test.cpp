@@ -14280,15 +14280,15 @@ int test_table_view()
 			table.sort_specs().size() != 2 || table.sort_specs()[1].column != 2)
 			return fail("table toggle sort spec");
 
-		/* v2 state round-trip and v1 backward compatibility. */
+		/* v2 sort state round-trip and v1 backward compatibility. */
 		table_state s2 = table.capture_state();
-		if (s2.version != 2 || s2.sorts.size() != 2)
-			return fail("table v2 capture");
+		if (s2.version != table_state::current_version || s2.sorts.size() != 2)
+			return fail("table current state capture");
 		table_state parsed2;
 		if (!table_state_from_json(table_state_to_json(s2), parsed2) ||
 			parsed2.sorts.size() != 2 || parsed2.sorts[1].column != 2 ||
 			!parsed2.sorts[1].ascending)
-			return fail("table v2 json round-trip");
+			return fail("table current state json round-trip");
 		table_state v1;
 		if (!table_state_from_json(
 			"{\"version\":1,\"column_widths\":[100],\"sort\":{\"column\":2,\"ascending\":false}}",
@@ -14387,6 +14387,106 @@ int test_table_view()
 		if (!table.cut_selection() || cells[0] != "" || cells[1] != "" ||
 			clipboard != pre_cut)
 			return fail("table cut selection");
+	}
+
+	/* --- S2: filtering, sorting, hidden selection, persistence --------- */
+	{
+		table_view table;
+		table.build(vgui_root(ui));
+		std::vector<std::string> names = {
+			"Amber", "blue", "AMBER", "Cedar", "blueberry" };
+		std::vector<int> scores = { 20, 3, 10, 40, 1 };
+		int row_count_calls = 0;
+		int cell_queries = 0;
+		table_source src;
+		src.row_count = [&]() {
+			++row_count_calls;
+			return names.size();
+		};
+		src.cell_text = [&](std::size_t row, const std::string& column) {
+			++cell_queries;
+			if (row >= names.size()) return std::string();
+			if (column == "name") return names[row];
+			if (column == "score") return std::to_string(scores[row]);
+			return std::string();
+		};
+		src.row_id = [](std::size_t row) {
+			return (object_id)(row + 100);
+		};
+		table.set_source(src);
+		std::vector<table_column> cols(2);
+		cols[0].id = "name";
+		cols[0].label = "Name";
+		cols[1].id = "score";
+		cols[1].label = "Score";
+		cols[1].editor.type = property_type::integer;
+		table.set_columns(std::move(cols));
+
+		if (!table.set_filter(0, "aMb") || table.display_row_count() != 2 ||
+			table.source_row_at(0) != 0 || table.source_row_at(1) != 2 ||
+			table.filter_column() != 0 || table.filter_text() != "aMb")
+			return fail("table case-insensitive column filter");
+		if (!table.select_cell(3, 0) || !table.set_filter(0, "AMBER") ||
+			table.display_index_of(3) != -1 ||
+			table.selected_cell().row != 3)
+			return fail("table filter retains hidden selection");
+		table.clear_filter();
+		if (table.display_row_count() != names.size() ||
+			table.display_index_of(3) != 3 ||
+			table.selected_cell().row != 3)
+			return fail("table clear filter restores selection");
+
+		if (!table.set_sort(1, true) || !table.set_filter(-1, "blue") ||
+			table.display_row_count() != 2 || table.source_row_at(0) != 4 ||
+			table.source_row_at(1) != 1)
+			return fail("table filter and sort display order");
+		if (!table.select_range({ 0, 0 }, { 4, 1 }) ||
+			table.copy_selection() != "blueberry\t1\nblue\t3")
+			return fail("table filtered sorted selection copy order");
+
+		const table_state state = table.capture_state();
+		table_state parsed;
+		if (state.version != table_state::current_version ||
+			!table_state_from_json(table_state_to_json(state), parsed) ||
+			parsed.filter_column != -1 ||
+			parsed.filter_text != "blue" || parsed.sort_column != 1)
+			return fail("table filter state round-trip");
+		table.clear_filter();
+		if (!table.apply_state(parsed) || table.filter_text() != "blue" ||
+			table.display_row_count() != 2)
+			return fail("table filter state apply");
+		table_state v2;
+		if (!table_state_from_json(
+			"{\"version\":2,\"column_widths\":[],\"sorts\":[{\"column\":1,\"ascending\":true}]}",
+			v2) || v2.version != 2 || !v2.filter_text.empty() ||
+			v2.sorts.size() != 1)
+			return fail("table v2 state compatibility");
+
+		/* A host predicate can use an index and avoids probing every cell. */
+		int filter_calls = 0;
+		src.row_matches_filter = [&](std::size_t row, int column,
+			const std::string& text) {
+			++filter_calls;
+			return (column == -1 || column == 0) && row < names.size() &&
+				text == "Amber" && (names[row] == "Amber" ||
+					names[row] == "AMBER");
+		};
+		table.set_source(src);
+		table.refresh();
+		table.clear_sort();
+		cell_queries = 0;
+		row_count_calls = 0;
+		filter_calls = 0;
+		if (!table.set_filter(0, "Amber") ||
+			table.display_row_count() != 2 || cell_queries != 0 ||
+			filter_calls != (int)names.size())
+			return fail("table host filter predicate avoids cell reads");
+		if (row_count_calls != 0)
+			return fail("table filter does not requery row count");
+		row_count_calls = 0;
+		table.refresh();
+		if (row_count_calls != 1 || table.display_row_count() != 2)
+			return fail("table refresh rebuilds filtered projection once");
 	}
 
 	vgui_destroy(ui);
