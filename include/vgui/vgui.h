@@ -1815,6 +1815,10 @@ extern "C" {
 	VGUI_API void vgui_list_clear(vgui_widget* list);
 	VGUI_API int vgui_list_get_count(vgui_widget* list);
 	VGUI_API vgui_item_id vgui_list_get_item_at(vgui_widget* list, int index);
+	/* Absolute-window rectangle for a row (including scroll offset). Returns 0
+	 * when the item is invalid. The rectangle may be outside the visible clip. */
+	VGUI_API int vgui_list_get_item_rect(vgui_widget* list, vgui_item_id item,
+		float* x, float* y, float* w, float* h);
 
 	VGUI_API void vgui_list_set_item_text(vgui_widget* list, vgui_item_id item, const char* text);
 	VGUI_API const char* vgui_list_get_item_text(vgui_widget* list, vgui_item_id item);
@@ -1857,6 +1861,10 @@ extern "C" {
 	VGUI_API int vgui_tree_remove_node(vgui_widget* tree, vgui_item_id node);
 	VGUI_API void vgui_tree_clear(vgui_widget* tree);
 	VGUI_API int vgui_tree_get_node_count(vgui_widget* tree);
+	/* Current flattened visible projection, including virtual trees. */
+	VGUI_API int vgui_tree_get_visible_count(vgui_widget* tree);
+	VGUI_API vgui_item_id vgui_tree_get_visible_item_at(vgui_widget* tree, int index);
+	VGUI_API int vgui_tree_item_has_children(vgui_widget* tree, vgui_item_id node);
 	VGUI_API int vgui_tree_get_root_count(vgui_widget* tree);
 	VGUI_API vgui_item_id vgui_tree_get_root(vgui_widget* tree, int index);
 	VGUI_API int vgui_tree_get_child_count(vgui_widget* tree, vgui_item_id node);

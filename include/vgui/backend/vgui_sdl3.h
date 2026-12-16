@@ -22,6 +22,7 @@
 #include <vgui/backend/vgui_backend_types.h>
 #include <vgui/backend/vgui_renderer_sdl3.h>
 #include <vgui/backend/vgui_render_target.h>
+#include <vgui/backend/vgui_uia.h>
 
 namespace hz {
 	// Returns the monitor scale; pels is a glm::ivec2*.
@@ -116,6 +117,7 @@ struct os_window {
 	WindowType type = WindowType::Regular;
 	bool close_with_parent = true;
 	bool pending_close = false;
+	bool accessibility_enabled = false;
 	bool mouse_in_client = false;        // optional pointer-in-client tracking
 
 	/* ---- On-demand rendering (render only when content changes) -------------
@@ -174,6 +176,11 @@ struct os_window {
 	// window as a draggable title bar through SDL hit-testing.  Only meaningful
 	// for borderless (ef_borderless) windows, which have no OS title bar.
 	void set_hit_test(int top_px);
+	// Enable UI Automation after assigning viewport->ui. Call refresh after
+	// vgui_update() when the host changes models outside SDL input events.
+	bool enable_accessibility();
+	void refresh_accessibility();
+	void disable_accessibility();
 };
 struct PointerState {
 	SDL_Window* window = nullptr;

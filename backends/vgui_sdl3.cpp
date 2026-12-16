@@ -296,11 +296,45 @@ void collect_popups_recursive(os_window* node, std::vector<os_window*>& out) {
 
 
 os_window::~os_window() {
+	disable_accessibility();
 	vgpu_destroy_fbo(&fbo);
 	delete viewport;
 	viewport = nullptr;
 	window = 0;
 }
+
+bool os_window::enable_accessibility()
+{
+	if (!window || !viewport || !viewport->ui)
+		return false;
+	SDL_PropertiesID properties = SDL_GetWindowProperties(window);
+	void* hwnd = SDL_GetPointerProperty(properties,
+		SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+	accessibility_enabled = vgui_uia_attach(hwnd, viewport->ui) != 0;
+	return accessibility_enabled;
+}
+
+void os_window::refresh_accessibility()
+{
+	if (!accessibility_enabled || !window)
+		return;
+	SDL_PropertiesID properties = SDL_GetWindowProperties(window);
+	void* hwnd = SDL_GetPointerProperty(properties,
+		SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+	vgui_uia_refresh(hwnd);
+}
+
+void os_window::disable_accessibility()
+{
+	if (!accessibility_enabled || !window)
+		return;
+	SDL_PropertiesID properties = SDL_GetWindowProperties(window);
+	void* hwnd = SDL_GetPointerProperty(properties,
+		SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+	vgui_uia_detach(hwnd);
+	accessibility_enabled = false;
+}
+
 void os_window::set_capture()
 {
 	SDL_CaptureMouse(1);
@@ -1456,6 +1490,9 @@ int app_mgr::get_event()
 	// Hosts normally call get_event() once per frame.  Re-syncing here also
 	// covers content-scale changes delivered without a window event.
 	sync_ui_scales();
+	for (const std::unique_ptr<os_window>& window : windows_)
+		if (window)
+			window->refresh_accessibility();
 	pump_gamepad();
 	return ts;
 }

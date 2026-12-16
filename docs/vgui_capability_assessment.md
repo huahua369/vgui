@@ -3,7 +3,7 @@
 > 评估对象：vgui v0.3.0（MIT 许可）
 > 评估维度：**普通应用** / **游戏运行时** / **编辑与开发工具**
 > 信息来源：`include/vgui/**` 公共头、`gui/`、`backends/`、`docs/`（runtime_roadmap / render_target_roadmap / editor_roadmap / phase0_3d_editor / chart）
-> 评估日期：2026-11-03
+> 最近复核：2026-12-16（对照当前头文件、路线图和实现记录；历史变更日期保留）
 
 ---
 
@@ -22,8 +22,8 @@ vgui 是一套 **C 接口、保留模式 + 即时录制** 的 GUI 库，分层�
 | 领域 | 成熟度 | 关键证据 |
 |---|---|---|
 | 编辑与开发工具 | ★★★★★ 最成熟，路线图已"收口" | editor kit 全组件完成，`vgui_game_editor` dogfood |
-| 游戏运行时 | ★★★★ 完成 R0–R5 | HUD 合成、世界空间 UI、手柄导航、性能缓存已实现 |
-| 普通应用 | ★★★☆ 控件/布局/i18n 强，配套弱（菜单图标/浮点纹理已补） | 控件齐全，但后端、对话框、富文本、无障碍缺位 |
+| 游戏运行时 | ★★★★ 完成 R0–R6 | HUD 合成、世界空间 UI、手柄导航、性能缓存与持久离屏目标已实现 |
+| 普通应用 | ★★★☆ 控件/布局/i18n 强，配套弱（菜单图标/浮点纹理/Windows UIA 已补） | 控件齐全；仍缺原生菜单、可编辑富文本及 macOS/Linux 系统无障碍桥 |
 
 ---
 
@@ -41,12 +41,11 @@ vgui 是一套 **C 接口、保留模式 + 即时录制** 的 GUI 库，分层�
 - **图表**：折线/面积/柱/径向仪表盘/JSON 仪表板，十万点 min-max 降采样、十字准线、悬浮提示、图例、平移缩放、CSV 导出
 
 ### 2.2 缺的功能 / 短板
-- **文件打开/保存对话框未暴露**（仅桥接 OS 文件*拖入*）；需自建或借 SDL3 对话框 API
 - **富文本 / 语法高亮 / 行号 / 查找替换**：核心 `VGUI_EDIT` 仅纯文本（IME/编辑框内撤销）；但 editor kit 的 CodeEditor（T04）已完整实现多语言语法高亮、行号、查找/替换、只读富文本日志，可在普通应用中单独嵌入
 - **原生（OS）菜单**：仍缺（vgui 菜单为自绘浮层，无系统原生菜单）；但菜单项图标（图片纹理 / emoji）与运行时动态重建已实现，见 §4.2
 - **跨平台后端有限**：唯一后端 SDL3 GPU；**无 iOS / Android、无 WebAssembly / WebGPU 导出、无游戏主机**后端
-- **无障碍（Accessibility）**：仅键盘/手柄/焦点环 + 高对比主题，**无屏幕阅读器 / ARIA 语义**
-- **数据绑定**：P0–P3 已提供可选的响应式绑定层（`vgui_bind` / `vgui_bind_cb` / C++ `vgui::bind`），含编辑日志与撤销集成（`vgui_set_edit_recorder` + editor kit `binding_undo`）、`vgui::model_write` 自动脏标记、PropertyGrid 字段绑定、`vgui::vector_rows` 集合适配器与依赖驱动的 computed 绑定；仍非声明式 UI 描述（无 JSX/模板式字符串 DSL、无依赖自动分析）
+- **无障碍（Accessibility）**：Windows SDL3 UIA provider 已实现，覆盖控件遍历、列表行、当前可见树行、焦点/值/状态/选择/展开与公告；Narrator 实机验收待做。macOS Accessibility 与 Linux AT-SPI provider 仍缺
+- **数据绑定**：P0–P4 响应式绑定与表达式 DSL 已实现；仍非完整声明式 UI 描述（无 JSX/模板式界面结构），依赖自动分析也未实现
 - **无多线程 UI**（明确单线程：纹理创建/更新/绘制须同线程）
 - **无内嵌 WebView / 音视频播放 / 网络**；高级动画仅 hover/press/check 过渡
 - 版本 0.3.0、仅源码兼容（无二进制兼容承诺）；构建依赖重（C++23 + vcpkg：SDL3 / harfbuzz / fontconfig / glm / nlohmann_json / Clipper2 / ovg）
@@ -78,22 +77,19 @@ vgui 是一套 **C 接口、保留模式 + 即时录制** 的 GUI 库，分层�
 ## 4. 编辑与开发工具（最强项，已收口）
 
 ### 4.1 能做的
-- **编辑器外壳**：`editor_shell` 基于 Dock，版本化 JSON 布局持久化（保存/恢复/重置，兼容旧版）；顶部工具栏（场景搜索/Undo-Redo/Grid/视图分段）与底部状态栏（消息/选中对象/坐标/错误）已接入（S07）
+- **编辑器外壳**：`editor_shell` 基于 Dock，版本化 JSON 布局持久化（保存/恢复/重置，兼容旧版）；顶部工具栏与底部状态栏已接入（S07）。`dock_floater_host` 支持浮动 OS 窗口和跨窗口面板迁移；有生命周期钩子的页面可迁移，其余面板显示占位页，见 `docs/dock_multiwindow_assessment.md`。
 - **工具栏辅助组件**：IconButton、ToggleButton、SegmentedControl、Toolbar、StatusBar、SearchBox、Breadcrumb，可绑定 `command_registry` 同步标题/禁用/复选状态（S07）
 - **命令 / 撤销栈**：execute / undo / redo、事务（嵌套）/ 回滚、命令合并、失败命令协议
 - **类型化 PropertyGrid**：文本/整数/浮点/布尔/枚举/颜色/Vector2‑4/资产引用/曲线/渐变、分类折叠、搜索、重置、只读、错误态、多选混合值、复制粘贴、命令栈集成（同行合并 + 批量事务）
 - **Outliner**：虚拟行源、行内重命名、拖放重排/改父子、过滤高亮、双向选中同步
 - **AssetBrowser**：缩略图网格/列表、路径导航 + 防抖搜索、异步缩略图加载与缓存、预览、拖放赋值/清空/丢失态
 - **Viewport**：FBO 尺寸通知、轨道相机（中键平移/右键旋转/滚轮缩放/F 取景/状态保存）、拾取/框选/多选、世界网格与平移/旋转/缩放吸附、平移/旋转/缩放 Gizmo（世界/局部/父级/屏幕空间）、2D Canvas、多视口 HDR(RGBA16F+tonemap)/MSAA/深度预览
-- **Table / DataGrid**（虚拟行、列宽与排序持久化）、**Timeline**、**NodeGraph**、**CodeEditor / RichText**、曲线/渐变编辑器、Console/Log
+- **Table / DataGrid**（虚拟行、多级排序、过滤、冻结、行重排与 v4 视图状态）、**Timeline**、**NodeGraph**、**CodeEditor / RichText**、曲线/渐变编辑器、Console/Log
 - **DPI / HiDPI**：统一 `ui_scale` 贯通核心/kit/SDL3，显示器切换自动同步
 - **i18n**：同核心
-- **无障碍（E05）**：完整键盘导航、焦点陷阱（Tab/Shift+Tab 在陷阱祖先内循环，模态/弹出层/浮动 Dock 自动开启）、`F10` 菜单栏、`F6`/`Shift+F6` 焦点漫游、高对比度主题（`Ctrl+Shift+H`）；`vgui_a11y_role/state/info` 推导角色/名称/值/状态，屏幕阅读器经 `a11y_listener` 接收焦点/值/状态/选中/告警事件（Toast 自动公告）；不实现平台 UIA/AT-SPI provider
+- **无障碍（E05）**：完整键盘导航、焦点陷阱、`F10` 菜单栏、`F6`/`Shift+F6` 焦点漫游、高对比度主题；SDL3 Windows provider 已将语义树映射给 UIA，并支持常用控件交互和列表/树选择。Narrator 实机验收待做，AT-SPI 与 NSAccessibility 尚未实现
 
 ### 4.2 缺的功能 / 短板
-- **Dock 浮动面板 / 跨窗口拖动（B 第一步已落地 2026-11-14，C 仍缺）**：**B——面板拖出为真 OS 窗口——已由后端库化组件 `vgui_dock_windows.h` 的 `dock_floater_host` 承载**（tear-off 入队 → 无边框窗口 + 占位/重建页 → live drag 跟随 → 内容区回主窗口自动合并，core 零改动，见 `docs/dock_multiwindow_assessment.md` §12；`vgui_dock_floater_demo` 22 断言自测，`vgui_game_editor` 已接入 v9 布局持久化——启动按保存的 id/矩形恢复浮动窗口，退出保存全部浮动窗口坐标）。窗口内 `VGUI_DOCK_FLOATING` 自绘浮层不变。**C——跨窗口 Dock 间拖放停靠——仍缺**：面板 id 是 per-dock 局部自增、页面是绑定 `vgui_context` 的裸指针，跨窗口引用会误命中或被 `vgui_dock_add()` 拒绝；「多窗口并存」（每窗口各一个 Dock）已于 2026-11-04 实现，见 §7.15 与 `docs/dock_multiwindow_assessment.md`
-- **Dock 标签图标与右键上下文菜单（已实现，2026-11-14，S11）**：核心 `vgui_dock_set_icon/set_emoji`（纹理/emoji，标签 + 浮动标题 + 拖拽 ghost 三处绘制，`tab_icon_size` 样式）与带 `e.item` 的标签鼠标事件（TabView 同款契约，宿主据此建菜单）；`editor_shell` 内置程序化标签图标、宿主覆盖接口 `vgui_editor_shell_set_panel_icon` 与默认开启的标签右键菜单（Float/Dock Panel + Close Panel，`vgui_editor_shell_set_dock_tab_menu` 可关）
-- **菜单项图标（已实现）**：`vgui_menu_set_item_icon`（图片纹理）/ `vgui_menu_set_item_emoji`（emoji/UTF-8 字形），任一菜单有图标时统一预留图标列、LTR/RTL 自动镜像；菜单内容可经 add/remove/clear/set_item_* API 运行时动态重建
 - **原生（OS）菜单**：仍缺（vgui 菜单为自绘浮层，无系统原生菜单）
 - **可编辑富文本（WYSIWYG 行内格式）**：语法高亮/行号/查找替换/只读富文本日志已由 T04（CodeEditor/RichText）完成；任意行内加粗/斜体/混合字号的可编辑富文本文档仍非核心能力
 - 颜色空间转换仅提供挂钩，预设策略需应用配置
@@ -108,15 +104,14 @@ vgui 是一套 **C 接口、保留模式 + 即时录制** 的 GUI 库，分层�
 ## 5. 跨三个领域共通的缺失
 
 1. **单一渲染/OS 后端**（SDL3 GPU）：桌面可用，缺移动端 / Web / 主机后端
-2. **无障碍**：无屏幕阅读器支持（仅键盘/手柄/高对比）
-3. **响应式/声明式数据绑定**：P0–P3 已实现——`vgui_bind`/`vgui_bind_cb`/C++ `vgui::bind` 提供双向绑定（value/text/checked/progress/visible/enabled/selection），模型变更经版本号懒 flush、用户编辑自动回写、无回声；编辑日志（`vgui_set_edit_recorder`）把用户编辑变成可撤销命令，editor kit 的 `binding_undo` 直接接到 `command_stack`（滑杆拖动合并为一步），`vgui::model_write` / `VGUI_MODEL_SET` 自动标脏，PropertyGrid 可用 `field_property` 直接绑字段，`vgui::vector_rows` 把 `std::vector<Row>` 适配成虚拟行源，`vgui_binding_add_dependency` 支持依赖驱动的 computed 值；`vgui_demo` 有绑定+撤销演示卡片，`model_test`/`editor_kit_test` 有断言。仍缺字符串表达式 DSL 与依赖自动分析，详见 `docs/data_binding_roadmap.md`
+2. **系统无障碍接入**：Windows SDL3 UIA provider 已实现，Narrator 实机验收待做；macOS Accessibility 与 Linux AT-SPI provider 仍缺
+3. **声明式界面描述**：响应式绑定、表达式 DSL、依赖声明已实现；仍缺 JSX/模板式控件树描述和依赖自动分析
 4. **无多线程 UI**，单渲染线程约束
-5. **原生文件对话框**：已实现——`vgui_file_dialog_open/save/select_folder`（异步、结果从 `vgui_update` 派发），实现走 SDL3 `SDL_ShowFileDialogWithProperties`（Windows `IFileDialog` / macOS `NSOpenPanel` / Linux XDG portal），**公共头 `vgui.h` 不含任何 SDL 类型**：接口只有 C 字符串 + 回调，后端通过 provider 桥接；`VGUI_CORE_ONLY` 下 `vgui_file_dialog_available()` 返回 0。**增强（2026-11-17）**：① 最近使用目录记忆——core 的 `vgui_recent_dirs_*`（进程内 LRU，默认开启，成功选择后自动记录父目录、下次无显式路径时自动注入，`to_json/from_json/save_file/load_file` 持久化）；② 原生对话框无缩略图预览钩子（SDL3 3.4 仅 8 个属性），改由 editor-kit 的 `vgui_editor_kit::file_selector` 提供 vgui 自有网格缩略图选择器（组合 `asset_browser` + `thumbnail_cache` + 程序化/可注入解码器，走 modal，结果经 `vgui_file_dialog_post_result` 与原生同一回调契约）。仍缺平台内嵌预览（SDL3 不支持，由自有选择器替代）与"最近使用目录"记忆均已消解
-6. **无高级富文本/排版**（核心层）
-7. **无 WebView / 多媒体 / 网络**
-8. **C API 优先**：暂无 C# / Python 等语言绑定（C 接口便于自建，但非开箱）
-9. **文档为路线图式**，无完整可浏览 API 参考；版本 0.3.0 仅源码兼容
-10. **无插件/扩展体系**
+5. **无高级富文本/排版**（核心层）
+6. **无 WebView / 多媒体 / 网络**
+7. **C API 优先**：暂无 C# / Python 等语言绑定（C 接口便于自建，但非开箱）
+8. **文档为路线图式**，无完整可浏览 API 参考；版本 0.3.0 仅源码兼容
+9. **无插件/扩展体系**
 
 ---
 
@@ -124,15 +119,23 @@ vgui 是一套 **C 接口、保留模式 + 即时录制** 的 GUI 库，分层�
 
 - **游戏编辑器 / 开发工具**：vgui 最强、最现成的选择，组件几乎齐全，可直接 dogfood，`vgui_game_editor` 已验证全流程。
 - **游戏运行时 HUD / 游戏内 UI**：能力完备且经过基准验证，但只适合"引擎拥有主循环与渲染器、vgui 负责控件树与绘制录制"的嵌入式模式；移动端 / Web / 跨引擎需额外接 `ovg_draw_data_t`。
-- **普通桌面应用**：控件、布局、主题、i18n、图表、原生文件对话框都能打，但**富文本、无障碍、移动/Web 后端**仍是明显缺口；若要替代 Qt / Flutter 需自行补齐这些配套。
+- **普通桌面应用**：控件、布局、主题、i18n、图表、原生文件对话框与 Windows UIA provider 均可用；可编辑富文本、macOS/Linux 无障碍 provider 与移动/Web 后端仍未提供。
 
-### 优先级建议（若要补齐普通应用短板）
-1. ~~暴露 SDL3 文件打开/保存对话框封装~~（已完成，见 §5 第 5 条）
-2. ~~核心层补富文本/语法高亮/行号/查找替换，或把 kit 的 CodeEditor 能力下沉~~（富文本原语已完成，见下方说明；语法高亮/行号/查找替换保留在 kit）
-   - 2026-11-17 决议：选择「核心补原语」而非搬运 CodeEditor。新增 `include/vgui/richtext.h` 的 span/run 绘制与测量 API（CORE_ONLY 可用），先把「多色/多字号片段文本」变成受支持的核心能力；词法器、高亮主题、行号栏、查找替换继续由 kit 提供（kit 已在 core-only 下可编译），WYSIWYG 可编辑行内格式另立目标。详见 `docs/richtext_roadmap.md`。
-3. 增加屏幕阅读器/ARIA 语义（无障碍合规）
-4. 评估 WebAssembly / WebGPU 与移动端后端需求（若目标平台包含 Web/移动）
-5. 提供可选的响应式数据绑定层
+### 后续实施批次（按当前能力缺口拆分）
+
+| 批次 | 优先级 / 规模 | 可交付范围与验收边界 | 状态 |
+|---|---|---|---|
+| A. Windows UIA 无障碍 provider | P1 / M | 把语义树、焦点/值/状态/公告事件映射到 UI Automation；覆盖按钮、编辑框、列表行、树选择/展开和面板遍历；提供 SDL3 Windows 示例并用 Narrator 验证。AT-SPI 与 macOS Accessibility 分开排期。 | provider 与示例已实现并通过 Windows 目标构建；Narrator 实机验收待做 |
+| B. 原生 OS 菜单适配 | P1 / M | 为现有 MenuBar/菜单模型提供可选 OS 菜单桥；同步启用/勾选/快捷键和运行时增删；保留自绘菜单回退。先完成一个桌面后端的端到端样例，再评估其它系统。 | 下一批 |
+| C. 运行时多点触控 | P2 / M | 增加可区分的触点生命周期和取消事件，接入 SDL3 touch；首批支持双指平移/缩放与触点退出/窗口失焦回滚；保留鼠标输入语义。 | 待排 |
+| D. 可编辑富文本组件 | P2 / L | 在只读 richtext 绘制原语之外建立可编辑文档模型，支持行内样式、光标/选区、IME、复制粘贴和单条撤销；作为独立 kit 组件交付，不扩张普通 `VGUI_EDIT` 的职责。 | 待排 |
+| E. 移动/Web 后端验证 | P2 / L，目标待定 | 先做平台决策与纵向 PoC：构建、窗口/表面、绘制、输入、文本输入/IME、纹理上传和生命周期跑通一个示例；PoC 通过后再把 iOS、Android、WebGPU 拆成各自后端批次。 | 待排 |
+| F. 公共 API 参考文档 | P2 / M | 从已安装公共头生成可浏览的 C/C++ API 索引，补生命周期、所有权、线程边界和最小示例；CI 检查链接与导出 API 覆盖。 | 待排 |
+| G. 语言绑定 | P3 / M，每种语言单列 | 先按实际宿主需求选择 C# 或 Python；生成绑定、所有权/回调生命周期示例和跨语言 smoke app，不同时承诺多个语言。 | 待排 |
+
+下一批建议从 B 开始：A 的 provider、宿主入口和示例已完成；剩余的 Narrator 实机验收可与后续实现并行安排。macOS Accessibility 与 AT-SPI 仍作为独立平台批次。
+
+**明确不作为待实现项**：多线程 UI、WebView、内嵌音视频/网络、通用插件系统仍是当前设计边界；只有产品需求改变后才重新立项。
 
 ---
 
@@ -156,7 +159,7 @@ vgui 是一套 **C 接口、保留模式 + 即时录制** 的 GUI 库，分层�
 | 集合/派生绑定 P3 | 数据密集界面、编辑器 | `vgui::vector_rows<Row>` 把 `std::vector<Row>` 适配成 `vgui_row_source`（attach/refresh/invalidate_rows）；`vgui_binding_add_dependency` 让 cb 绑定在依赖模型标脏时重算（computed 值）；`vgui_binding_count` / `vgui_binding_last_flush_count` 提供诊断计数 |
 
 ### 7.3 仍维持的"共通缺失"（未变）
-单一后端（SDL3 GPU，缺移动/Web/主机）、屏幕阅读器/ARIA、多线程 UI、核心层高级富文本、WebView/多媒体/网络、语言绑定、插件体系——以上均未改动，维持原结论。数据绑定（§7.2）与原生文件对话框（§7.7）已从该清单移出；数据绑定的字符串表达式 DSL、依赖自动分析仍缺（核心功能已落地，见 roadmap P3）。
+单一后端（SDL3 GPU，缺移动/Web/主机）、macOS Accessibility 与 Linux AT-SPI provider、多线程 UI、可编辑富文本、WebView/多媒体/网络、语言绑定、插件体系仍有缺口。Windows UIA provider 已实现，但 Narrator 实机验收待做。数据绑定表达式 DSL 与文件对话框已实现；尚无 JSX/模板式完整 UI 描述和依赖自动分析。
 
 ### 7.4 文档一致性修正
 - 普通应用 §2.2：删除"菜单项无图标 API"的错误表述。

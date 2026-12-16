@@ -3631,6 +3631,7 @@ int main()
 	}
 
 	form->viewport->ui = st.ui;
+	form->enable_accessibility();
 	wg->set_render_on_change(true);
 
 	// ---- 主循环 ----
@@ -3648,6 +3649,7 @@ int main()
 		// 空闲时也要推进 UI 定时器并派发异步文件对话框结果。
 		tick(&st, delta);
 		vgui_update(st.ui, delta);
+		form->refresh_accessibility();
 
 		if ((SDL_GetWindowFlags(form->window) & SDL_WINDOW_MINIMIZED) ||
 			!wg->should_render(form) || !vgpu_acquire_swapchain(wg->vgctx, fbo, 1, true))
@@ -3688,6 +3690,7 @@ int main()
 
 	// ---- 清理 ----
 	wg->wait_gpu();
+	form->disable_accessibility();
 	vgui_destroy(st.ui);
 	form->viewport->ui = nullptr;	// 已经手动销毁，避免 viewport 析构时重复释放
 	delete_font_family(familys);

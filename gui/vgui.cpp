@@ -21251,6 +21251,23 @@ extern "C" {
 		return vgui_list_row_id(list, st, index);
 	}
 
+	int vgui_list_get_item_rect(vgui_widget* list, vgui_item_id item,
+		float* x, float* y, float* w, float* h)
+	{
+		vgui_list_state* st = vgui_list_of(list);
+		if (!st || !list || !item || !x || !y || !w || !h) return 0;
+		vgui_ensure_layout(list->ctx);
+		const int index = vgui_list_row_index(list, st, item);
+		if (index < 0) return 0;
+		const auto view = vgui_scroll_content_rect(list);
+		const float row_height = vgui_list_row_height(list);
+		*x = view.x;
+		*w = view.w;
+		*y = view.y - list->scroll_y + (float)index * row_height;
+		*h = row_height;
+		return 1;
+	}
+
 	void vgui_list_set_item_text(vgui_widget* list, vgui_item_id item, const char* text)
 	{
 		vgui_list_state* st = vgui_list_of(list);
@@ -21839,6 +21856,26 @@ extern "C" {
 		return (int)st->nodes.size();
 	}
 
+	int vgui_tree_get_visible_count(vgui_widget* tree)
+	{
+		return vgui_tree_visible_count(tree);
+	}
+
+	vgui_item_id vgui_tree_get_visible_item_at(vgui_widget* tree, int index)
+	{
+		vgui_tree_state* st = vgui_tree_of(tree);
+		if (!st || index < 0 || index >= vgui_tree_row_count(tree, st)) return 0;
+		return vgui_tree_row_id_at(tree, st, index);
+	}
+
+	int vgui_tree_item_has_children(vgui_widget* tree, vgui_item_id node)
+	{
+		vgui_tree_state* st = vgui_tree_of(tree);
+		if (!st || !node) return 0;
+		const int index = vgui_tree_visible_index(tree, node);
+		return vgui_tree_row_has_children(tree, st, index) ? 1 : 0;
+	}
+
 	int vgui_tree_get_root_count(vgui_widget* tree)
 	{
 		vgui_tree_state* st = vgui_tree_of(tree);
@@ -22054,7 +22091,15 @@ extern "C" {
 	void vgui_tree_set_item_expanded(vgui_widget* tree, vgui_item_id node, int expanded)
 	{
 		vgui_tree_state* st = vgui_tree_of(tree);
-		if (!st || st->virtual_mode) return;	// 虚拟模式下展开状态归宿主所有
+		if (!st) return;
+		if (st->virtual_mode)
+		{
+			const int index = vgui_tree_visible_index(tree, node);
+			if (index >= 0 && vgui_tree_row_has_children(tree, st, index) &&
+				vgui_tree_row_expanded(tree, st, index) != (expanded != 0))
+				vgui_tree_toggle_row(tree, index);
+			return;
+		}
 		vgui_tree_node* n = vgui_tree_node_find(tree, node);
 		if (!n) return;
 		int e = expanded ? 1 : 0;
@@ -22073,7 +22118,14 @@ extern "C" {
 	int vgui_tree_expand(vgui_widget* tree, vgui_item_id node)
 	{
 		vgui_tree_state* st = vgui_tree_of(tree);
-		if (!st || st->virtual_mode) return 0;
+		if (!st) return 0;
+		if (st->virtual_mode)
+		{
+			const int index = vgui_tree_visible_index(tree, node);
+			if (index < 0 || !vgui_tree_row_has_children(tree, st, index) ||
+				vgui_tree_row_expanded(tree, st, index) || !st->source.row_toggle) return 0;
+			return vgui_tree_toggle_row(tree, index) ? 1 : 0;
+		}
 		vgui_tree_node* n = vgui_tree_node_find(tree, node);
 		if (!n || n->expanded || n->children.empty()) return 0;
 		vgui_tree_set_item_expanded(tree, node, 1);
@@ -22083,7 +22135,14 @@ extern "C" {
 	int vgui_tree_collapse(vgui_widget* tree, vgui_item_id node)
 	{
 		vgui_tree_state* st = vgui_tree_of(tree);
-		if (!st || st->virtual_mode) return 0;
+		if (!st) return 0;
+		if (st->virtual_mode)
+		{
+			const int index = vgui_tree_visible_index(tree, node);
+			if (index < 0 || !vgui_tree_row_has_children(tree, st, index) ||
+				!vgui_tree_row_expanded(tree, st, index) || !st->source.row_toggle) return 0;
+			return vgui_tree_toggle_row(tree, index) ? 1 : 0;
+		}
 		vgui_tree_node* n = vgui_tree_node_find(tree, node);
 		if (!n || !n->expanded || n->children.empty()) return 0;
 		vgui_tree_set_item_expanded(tree, node, 0);
@@ -22093,7 +22152,13 @@ extern "C" {
 	int vgui_tree_toggle(vgui_widget* tree, vgui_item_id node)
 	{
 		vgui_tree_state* st = vgui_tree_of(tree);
-		if (!st || st->virtual_mode) return 0;
+		if (!st) return 0;
+		if (st->virtual_mode)
+		{
+			const int index = vgui_tree_visible_index(tree, node);
+			return index >= 0 && vgui_tree_row_has_children(tree, st, index)
+				? (vgui_tree_toggle_row(tree, index) ? 1 : 0) : 0;
+		}
 		vgui_tree_node* n = vgui_tree_node_find(tree, node);
 		if (!n || n->children.empty()) return 0;
 		vgui_tree_set_item_expanded(tree, node, !n->expanded);

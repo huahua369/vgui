@@ -50,6 +50,13 @@ target_link_libraries(libvgui
         PkgConfig::Clipper2
         PkgConfig::Clipper2Z)
 
+if(WIN32)
+    target_sources(libvgui PRIVATE vgui_uia_win.cpp)
+    target_link_libraries(libvgui PRIVATE ole32 oleaut32 comctl32 uiautomationcore)
+else()
+    target_sources(libvgui PRIVATE vgui_uia_stub.cpp)
+endif()
+
 if(NOT VGUI_CORE_ONLY)
     target_link_libraries(libvgui PUBLIC SDL3::SDL3)
 endif()

@@ -447,14 +447,27 @@ static void test_tree_virtual(vgui_context* ui, const vgui_style& style)
 	check(vgui_tree_get_depth(tree, 100) == 0, "tree virtual: root depth");
 	check(vgui_tree_get_item_expanded(tree, 100) == 0, "tree virtual: collapsed by default");
 
-	// ---- 虚拟模式下模型修改接口无效 ------------------------------------
+	// ---- 虚拟模式下模型修改接口无效，展开接口改走宿主 row_toggle ------
 	check(vgui_tree_add_node(tree, 0, "x", nullptr) == 0, "tree virtual: add_node is a no-op");
 	check(vgui_tree_get_node_count(tree) == 1, "tree virtual: count unchanged after add");
-	check(vgui_tree_toggle(tree, 100) == 0, "tree virtual: model toggle is a no-op");
+	check(vgui_tree_toggle(tree, 100) == 1, "tree virtual: toggle drives the host row toggle");
+	check(rows.toggles == 1 && rows.expanded == 1,
+		"tree virtual: toggle flips the host expansion state");
+	check(vgui_tree_toggle(tree, 100) == 1 && rows.expanded == 0,
+		"tree virtual: toggle collapses again");
 	vgui_tree_expand_all(tree);
 	check(vgui_tree_get_node_count(tree) == 1, "tree virtual: expand_all is a no-op");
 	vgui_tree_set_item_expanded(tree, 100, 1);
-	check(vgui_tree_get_item_expanded(tree, 100) == 0,		"tree virtual: set_item_expanded is a no-op");
+	check(rows.expanded == 1 && vgui_tree_get_item_expanded(tree, 100) == 1,
+		"tree virtual: set_item_expanded drives the host state");
+	vgui_tree_set_item_expanded(tree, 100, 0);
+	check(rows.expanded == 0 && vgui_tree_get_item_expanded(tree, 100) == 0,
+		"tree virtual: set_item_expanded clears the host state");
+	check(vgui_tree_expand(tree, 100) == 1 && rows.expanded == 1,
+		"tree virtual: expand uses the host toggle");
+	check(vgui_tree_collapse(tree, 100) == 1 && rows.expanded == 0,
+		"tree virtual: collapse uses the host toggle");
+	rows.toggles = 0;
 	vgui_tree_clear(tree);
 	check(vgui_tree_get_node_count(tree) == 1, "tree virtual: clear is a no-op");
 

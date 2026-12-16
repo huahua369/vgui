@@ -23,7 +23,7 @@ UI 侧维护控件树、布局和交互状态；绘制时遍历控件树，将�
 | **高 DPI** | 统一 `ui_scale` 同步缩放字体、间距、圆角与图标；逻辑 setter + 有效像素 getter；缩放监听器；SDL3 显示器切换自动同步；布局持久化保存逻辑尺寸 |
 | **增量更新** | PropertyGrid 按 id+type 复用属性行，切换同 schema 对象不重建控件；Outliner 虚拟行源用 `scene_changed()`/`scene_row_changed()` 区分结构与单行刷新；AssetBrowser 只请求可见范围缩略图并复用内存/磁盘缓存 |
 | **国际化** | UTF-8 文案表与运行时语言切换；RTL 布局/文本/常用控件镜像；OVG 多字体回退与 bidi 文本 |
-| **无障碍** | 语义角色/名称/值/状态查询与可见控件树的预序遍历，供宿主桥接 UIA/AT-SPI/AccessKit；焦点陷阱、Tab 循环、F6 面板切换、F10 菜单、焦点/值/状态/选中/公告事件；高对比度主题 |
+| **无障碍** | Windows 后端可把可见控件树、焦点/值/状态/选择/公告事件接入 UI Automation；按钮/切换/编辑框/列表与树提供相应 pattern；核心仍提供跨平台语义查询与事件供宿主桥接 AT-SPI/AccessKit；焦点陷阱、Tab 循环、F6 面板切换、F10 菜单和高对比度主题 |
 | **视觉回归** | 11 个编辑器关键状态离屏截图基线（Dock/PropertyGrid/Outliner/AssetBrowser/Viewport），容差对比并输出差异图；CTest 可直接运行，无 Vulkan 自动 SKIP |
 | **文本** | HarfBuzz 驱动的文本测量与渲染，UTF-8 文本，多字体族回退，水平/垂直对齐 |
 | **滚动** | 面板横向/纵向滚动；滚轮、拖动滚动条、点击轨道、程序化滚动；支持嵌套滚动面板 |
@@ -479,7 +479,7 @@ grid.commit_property_value("position.x", "1.25");
 
 ### 表格视图（Table / DataGrid）
 
-`vgui_editor_kit::table_view` 是拉取式虚拟表格：宿主拥有数据，控件只保存选择、排序、列宽、滚动和临时编辑 UI。行数在每次 `refresh()` 时查询一次；绘制只为当前可见窗口调用 `cell_text`，排序也只读取当前排序列，因此十万行数据不会带来成比例的行控件或绘制开销。`row_id` 可选，但设置后选择会跟随稳定行 id 跨排序和刷新保持。
+`vgui_editor_kit::table_view` 是拉取式虚拟表格：宿主拥有数据，控件只保存选择、排序、过滤、列宽、滚动和临时编辑 UI。行数在每次 `refresh()` 时查询一次；绘制只为当前可见窗口调用 `cell_text`，排序只读取排序键。过滤可由宿主谓词逐行判断，或默认在选定列/所有列上做不区分大小写的搜索；默认搜索会读取候选行的单元格文本。`row_id` 可选，但设置后选择会跟随稳定行 id 跨排序和刷新保持。
 
 ```cpp
 vgui_editor_kit::table_view table;
@@ -527,17 +527,20 @@ const std::string state =
 - 表头点击三态循环（升序 → 降序 → 取消排序），`Shift` + 点击追加/切换次要排序列（多级稳定排序，表头按优先级显示 1/2/… 序号），拖动列边界调整列宽；支持横/纵向滚动条、滚轮滚动、点击/双击命中、方向键/Home/End/PageUp/PageDown 导航、Enter/F2 或双击开始编辑、Esc 清除选择。`set_sort_specs()` / `sort_specs()` 供宿主程序化设置与查询多列排序。
 - 区域选择：`Shift` + 点击/方向键扩展矩形选区，`Ctrl+A` 全选，`Shift+空格` 选整行、`Ctrl+空格` 选整列；单格选择是退化矩形，原 `selected_cell()` / `select_cell()` API 不变。`selection()` / `select_range()` / `set_selection_range_listener()` 可读写并监听选区。
 - 剪贴板：`Ctrl+C/X/V` 以 TSV 在显示顺序上复制/剪切/粘贴，`set_clipboard_handlers(get, set)` 由宿主提供系统剪贴板访问（editor kit 不依赖任何窗口后端；`vgui_game_editor` 已接 SDL 剪贴板）。粘贴经 `property_normalize_value()` 归一与列 `set_value` 写回，整块作为一条可撤销事务；只读列/校验失败格跳过，越界拒绝。`copy_selection()` / `cut_selection()` / `paste_text()` 也可程序化调用。**图片粘贴（S4）**：`set_clipboard_image_getter()` 让宿主返回系统剪贴板里的图片路径，`Ctrl+V` 优先走图片（有图片则不再粘贴 TSV），`paste_images_from_clipboard()` 把图片作为一条 drawing 插入请求发给宿主。
+- 过滤（S2）：`set_filter(column, text)` 过滤指定列；`column == -1` 时搜索所有列，空文本清除过滤。宿主可提供 `table_source::row_matches_filter`，在不拉取单元格文本的情况下判断每行；未提供时控件按列调用 `cell_text` 做不区分大小写的子串搜索。匹配文本以 accent 底色标出。过滤投影与排序叠加，隐藏的选中行仍保留，清除过滤后恢复；复制选区按当前过滤/排序后的显示顺序输出。C API 对应 `vgui_editor_table_set_filter()` / `filter_text()` / `clear_filter()` 及 `row_matches_filter` 回调。
+- 冻结（S3）：`set_frozen(rows, columns)` 固定当前显示顺序中的顶部行和左侧列；冻结区与滚动区分象限绘制，命中、单元格矩形和编辑弹窗沿用相同坐标映射。`table_state` 持久化冻结数量，C API 提供 `vgui_editor_table_set_frozen()` 和读取接口；不提供拖动冻结分隔线。
+- 行重排（表格 S4）：宿主提供 `table_source::move_row(from, to)` 与稳定 `row_id` 后，表格显示行号拖拽区；拖动可见插入线，松手让宿主按最终源索引移动记录。移动压成一条 `Move row` 撤销命令，按稳定 ID 和相邻记录恢复；排序或过滤期间自动禁用，以免显示顺序与源顺序冲突。C API 的 `vgui_editor_table_source` 支持 `move_row` 回调。
 - `table_column::editor` 复用 PropertyGrid 的 `property_desc`：文本、整数/浮点 Spinbox、Checkbox、枚举菜单、颜色、Vector2-4、曲线/渐变；写入前统一经 `property_normalize_value()` 校验。文本/数字/向量在提交或弹窗关闭时写入，布尔/枚举立即写入，颜色/曲线/渐变在单元格内实时预览并在关闭时提交（Esc 回滚）。每次实际变化压入一条 `Set <列>` 命令；只读列、校验失败或宿主拒绝不产生记录。
-- `table_state`（版本 2）保存列宽与多列排序数组 `sorts`；仍完整兼容版本 1（单列 `sort` 映射为单元素 `sorts`）。`table_state_to_json()` / `table_state_from_json()` 可单独持久化或校验。`editor_shell` 会把该状态放进 `editor_layout`（版本 3，不因表格升级而变）并暴露 `table()` 与 `view.table` 命令。
+- `table_state`（版本 4）保存列宽、多列排序数组 `sorts`、过滤列/文本、冻结行/列数；仍兼容版本 1–3，旧版缺少的字段默认关闭。`table_state_to_json()` / `table_state_from_json()` 可单独持久化或校验。`editor_shell` 将表格状态作为独立字符串保存，布局版本与表格状态版本分别演进，并暴露 `table()` 与 `view.table` 命令。
 - **单元格内图片**：`table_source::cell_image` 是可选的拉取式图片查询，与 `cell_text` 共用行/column-id 约定、同样只查可见格。返回非空 `vgui_texture*` 时该格按图片绘制（Excel「置于单元格中」），否则回退文字；纹理一律**宿主借用**，表格从不创建/更新/销毁。`fit` 支持 `contain`（默认）/ `cover` / `stretch` / `none`，`tint` 可染色。编辑值仍是字符串 key，沿用 text 编辑器与撤销路径，TSV 复制得到 key 文本。C API 对应 `vgui_editor_table_source::cell_image` 与 `vgui_editor_table_cell_image`。底层用 `vgui_custom_draw_texture_fit()` 绘制，四种 fit 统一裁剪到目标矩形。规划见 [table_image_roadmap](docs/table_image_roadmap.md)。
 - **浮动图片层**：`table_source::drawings` 每次绘制拉一次 `std::vector<table_drawing>`（按 `z` 升序绘制/命中），几何由双锚点 `anchor_from`/`anchor_to` 每帧重算，随滚动/列宽/排序跟随。锚定策略 `table_drawing_sizing`：`move_and_size`（双锚点矩形，随单元格缩放）、`move_only`（左上跟 from、尺寸用固定 width/height）、`fixed`（内容绝对坐标，不随列宽）。纹理同样宿主借用；点选优先命中浮动图（z 逆序），`Alt` 穿透到单元格，选区与单元格互斥。`selected_drawing()` / `select_drawing()` / `clear_drawing_selection()` / `hit_test_drawing()` / `drawing_rect()`（绝对坐标）/ `last_render_drawing_count()` / `set_drawing_selection_listener()` 供宿主读写。几何数据归宿主、不写 `table_state`。
 - **浮动图交互（S3）**：选中图画 8 个缩放柄 + 顶部旋转柄（随 rotation 旋转），`hit_test_drawing_handle()` 按角 > 边 > 旋转柄 > 本体命中。按下→预览→抬起提交的手势状态机：角点缩放默认锁宽高比、`Shift` 临时解锁并把旋转吸附到 15°，`Escape` 取消且不产生变更。表格不改宿主数据——提交/层级命令各发一次 `set_drawing_change_listener(id, before, after)`，宿主写回模型并压一条 undo；提交的矩形烘焙成 `sizing=fixed` 显式几何。`bring_drawing_to_front()` / `send_drawing_to_back()` / `move_drawing_z(id, ±1)` 调整层级。`rotation` 由核心 API `vgui_custom_draw_texture_rotated()` 用 OVG 变换绘制（CPU/native 纹理均支持）。
 - **图片插入途径（S4）**：三种入口统一为一条 `set_drawing_request_listener(const table_drawing_request&)`——表格只描述插入/删除/更新意图（`table_drawing_request_kind` + `files`/`anchor`/`id`/`drawing`/`source`），宿主在其中解码文件、分配 id/纹理、写回自己的模型并压一条 undo；表格自身绝不解码或改动宿主数据，接受后仅 `mark_dirty()` 触发下一帧重绘。入口：OS 文件拖入（表格控件已挂 drop target，落点锚定单元格，悬浮高亮整个表体）、`set_clipboard_image_getter()` 的图片粘贴、`insert_drawing()` / `remove_drawing()` / `update_drawing()` 三个宿主 API。`insert_drawings_from_files()` 可程序化触发文件插入；无 listener 时所有请求 API 返回 false。`table_drawing_request::source` 为 `"drop"` / `"paste"` / `"api"`，便于宿主生成撤销文案。
-- **辅助信息与快照（S5）**：鼠标悬停浮动图时显示其 `alt_text`（未设置则回退 `key`），由表格控件的 tooltip provider 动态提供，`drawing_tooltip_text(id)` 也可直接查询（空/unknown id 返回空）。`table_drawings_to_json()` / `table_drawings_from_json()` 是宿主持久化图纸几何的**只读快照**自由函数：序列化 id/key/双锚点/偏移/尺寸/fit/旋转/透明度/z/alt，**不含借用的 `texture`**（反序列化后置空，宿主按 key 重新绑定）。旧 JSON 缺失字段用 `table_drawing` 默认值填充、非法输入返回 error；此快照与 `table_state`（仍为 v2）完全分离，几何始终归宿主数据。
+- **辅助信息与快照（S5）**：鼠标悬停浮动图时显示其 `alt_text`（未设置则回退 `key`），由表格控件的 tooltip provider 动态提供，`drawing_tooltip_text(id)` 也可直接查询（空/unknown id 返回空）。`table_drawings_to_json()` / `table_drawings_from_json()` 是宿主持久化图纸几何的**只读快照**自由函数：序列化 id/key/双锚点/偏移/尺寸/fit/旋转/透明度/z/alt，**不含借用的 `texture`**（反序列化后置空，宿主按 key 重新绑定）。旧 JSON 缺失字段用 `table_drawing` 默认值填充、非法输入返回 error；此快照与 `table_state`（包含排序与过滤视图状态）完全分离，几何始终归宿主数据。
 - **C API 镜像（S6）**：纯 C 门面 `vgui_editor.h` 完整镜像浮动图能力。`vgui_editor_table_source` 追加 `drawings` 拉取回调（两遍法：先查总数，再填数组，遵循 struct_size 前缀兼容）；新增 `vgui_editor_table_drawing` / `vgui_editor_table_drawing_request`（各带 `_default()`，首字段 `struct_size`）及 sizing/handle/request-kind 枚举（枚举顺序与 C++ 侧有 static_assert 对齐）。listener：`set_on_drawing_selection` / `set_on_drawing_change`（before/after）/ `set_on_drawing_request`（返回非 0 接受），以及 `set_clipboard_image_getter`（NUL 分隔路径，bytes-needed）。API：`selected_drawing` / `select_drawing` / `clear_drawing_selection` / `hit_test_drawing` / `drawing_rect` / `drawing_tooltip_text` / `hit_test_drawing_handle` / `drawing_gesture_active` / 三个 z 命令 / `insert_drawing` / `remove_drawing` / `update_drawing` / `insert_drawings_from_files` / `paste_images_from_clipboard` / `last_render_drawing_count` / `last_render_cell_image_queries`。字符串结果用 bytes-needed 约定，借用指针仅在回调期间有效；C++ 的 JSON 快照保持 C++ 专属（不跨 C 边界，避免字符串所有权问题）。`vgui_editor_c_api_test` 有 33 条新增断言覆盖上述转换、拒绝与 NULL 安全。
 - `last_render_cell_queries()` / `last_render_cell_image_queries()` / `last_render_drawing_count()` 分别返回上一次绘制的文字/图片/浮动图计数，可用于断言虚拟化边界；`refresh_row()` 可在单元格变化后刷新排序投影。控件回调指回 C++ 对象，`table_view` 必须比其控件树存活更久，析构时会解除自定义回调并销毁弹出编辑器。
 
-**电子表格 demo**（`out/bin/x64d/vgui_spreadsheet_demo.exe`）：独立的 5000 行 9 列电子表格，集中演示 S0+S1+S2+S3+S4+S5 能力（多列排序、矩形选区、TSV 剪贴板、事务撤销、类型化列编辑器、拉取式虚拟化、单元格内图片、浮动图锚定层与交互、图片插入途径、alt tooltip 与只读快照）。末列 Badge 用程序化 32×20 RGBA 纹理展示四种 fit（按行轮换 contain/cover/stretch/none）；另有 3 张程序化 96×64 浮动图分别演示 `move_and_size` / `move_only` / `fixed` 三种锚定策略，点选高亮、Alt 穿透到单元格，几何随滚动/列宽/排序重算；选中后可拖动本体移动、拉角点缩放（Shift 解锁比例）、拉顶部手柄旋转，改动经 change 回调写回宿主并可撤销，工具栏另有层级命令；S4 的图片插入由宿主 request 回调统一处理（程序化插入/更新/删除、模拟文件拖入、图片剪贴板粘贴各压一条 undo）。交互操作：点表头三态排序、`Shift`+点表头叠加排序列、点格/`Shift`+点/`Shift`+方向/`Ctrl+A` 选区、`Ctrl+C/X/V` 复制/剪切/粘贴，工具栏提供撤销/重做、排序预设、选整行整列、增/删行；底部状态栏实时显示选区范围、排序优先级、可见行数与绘制查询次数（可直观看证虚拟化）。有界自检：`VGUI_SPREADSHEET_SIM=1 vgui_spreadsheet_demo.exe`（92 项断言，覆盖三态/多列排序、v2 状态往返、选区归一化、TSV 复制粘贴、粘贴单条撤销、虚拟化边界、图片列查询虚拟化、三种浮动锚定随列宽变化、浮动图点选互斥、手柄命中与 move/resize/rotate 各一次提交+undo、Escape 取消、层级命令、S4 的 API 插入/更新/删除、文件拖入与图片粘贴各一条 request+undo、拒绝非法 id、S5 的 drawings 快照往返/旧字段兼容/非法输入拒绝、alt tooltip 文本，以及真实表头点击；缺 GPU 返回 77）。
+**电子表格 demo**（`out/bin/x64d/vgui_spreadsheet_demo.exe`）：独立的 5000 行 9 列电子表格，集中演示 S0+S1+S2+S3+S4+S5 能力（多列排序、矩形选区、TSV 剪贴板、事务撤销、类型化列编辑器、拉取式虚拟化、单元格内图片、浮动图锚定层与交互、图片插入途径、alt tooltip 与只读快照）。末列 Badge 用程序化 32×20 RGBA 纹理展示四种 fit（按行轮换 contain/cover/stretch/none）；另有 3 张程序化 96×64 浮动图分别演示 `move_and_size` / `move_only` / `fixed` 三种锚定策略，点选高亮、Alt 穿透到单元格，几何随滚动/列宽/排序重算；选中后可拖动本体移动、拉角点缩放（Shift 解锁比例）、拉顶部手柄旋转，改动经 change 回调写回宿主并可撤销，工具栏另有层级命令；S4 的图片插入由宿主 request 回调统一处理（程序化插入/更新/删除、模拟文件拖入、图片剪贴板粘贴各压一条 undo）。交互操作：点表头三态排序、`Shift`+点表头叠加排序列、点格/`Shift`+点/`Shift`+方向/`Ctrl+A` 选区、`Ctrl+C/X/V` 复制/剪切/粘贴，工具栏提供撤销/重做、排序预设、选整行整列、增/删行；底部状态栏实时显示选区范围、排序优先级、可见行数与绘制查询次数（可直观看证虚拟化）。有界自检：`VGUI_SPREADSHEET_SIM=1 vgui_spreadsheet_demo.exe`（92 项断言，覆盖三态/多列排序、v4 状态往返、选区归一化、TSV 复制粘贴、粘贴单条撤销、虚拟化边界、图片列查询虚拟化、三种浮动锚定随列宽变化、浮动图点选互斥、手柄命中与 move/resize/rotate 各一次提交+undo、Escape 取消、层级命令、S4 的 API 插入/更新/删除、文件拖入与图片粘贴各一条 request+undo、拒绝非法 id、S5 的 drawings 快照往返/旧字段兼容/非法输入拒绝、alt tooltip 文本，以及真实表头点击；缺 GPU 返回 77）。
 
 ### 时间线（Timeline）
 
@@ -1627,15 +1630,30 @@ SDL3 后端把窗口点（window points）转换为渲染像素：`viewport->pix
 
 ### 无障碍
 
-vgui 暴露一棵轻量的语义树，由宿主桥接到操作系统的屏幕阅读器（Windows UIA、AT-SPI、NS Accessibility、AccessKit 等）；库本身不实现平台辅助功能提供程序。
+vgui 暴露一棵轻量的语义树。SDL3 Windows 宿主可通过内置 UI Automation provider 接入系统屏幕阅读器；其他宿主仍可把语义树桥接到 AT-SPI、NS Accessibility、AccessKit 等平台接口。
 
 - `vgui_widget_get_a11y_info()` 返回单个控件的 `vgui_a11y_info`：角色、名称、值、状态位、当前 item 和窗口绝对矩形。角色由控件类型推导（按钮/开关/单选/滑杆/进度/编辑框/列表/树/菜单/菜单栏/标签页/图片等），编辑框的名称不会取正文，而是优先使用显式名称、tooltip 或 placeholder。
 - `vgui_widget_set_a11y_name()` / `vgui_widget_set_a11y_role()` 可为任意控件覆盖推导值；属性行、向量分量和外壳面板在 editor kit 中已设置可读名称。
-- `vgui_context_a11y_walk()` 按预序访问所有可见控件，覆盖根树、打开中的菜单、模态 stage 与弹出层。列表/树/菜单的行不在树中单独成节点，宿主用 `info.item` 取当前选中行，再通过既有 item API 读取行文本。
+- `vgui_context_a11y_walk()` 按预序访问所有可见控件，覆盖根树、打开中的菜单、模态 stage 与弹出层。核心语义树不把数据行做成控件节点；Windows UIA provider 会把列表行和树当前可见行映射成 UIA 项，并同步选择、树展开状态与行屏幕位置。
 - `vgui_context_add_a11y_listener()` 注册 `vgui_a11y_fn`，在焦点、值、状态、选中变化和告警时收到通知；返回的 token 用于移除监听器。Toast 在发出 `VGUI_A11Y_EVENT_ALERT` 前自动写入公告文本；宿主也可用 `vgui_context_announce()` 推送表单校验、状态变化等自定义消息，并用 `vgui_context_get_a11y_announcement()` 读取最近的公告。
 - 焦点陷阱：`vgui_widget_set_focus_trap()` 标记后，`Tab` / `Shift+Tab` 只在当前焦点最近的已标记祖先内循环；焦点在所有陷阱之外时按整棵活动根遍历。模态、context 弹出层和浮动 Dock 页签会自动开启陷阱。
 - 键盘路径：`Tab`/`Shift+Tab` 遍历可聚焦控件，`F10` 打开首个菜单栏，`F6`/`Shift+F6` 在编辑器四个主面板间切换；编辑框只消费自己处理的按键，其余（F6、Ctrl+S 等）继续交给 context 快捷键。
 - 高对比度：`vgui_theme_high_contrast()` 提供黑底/白字/黄色强调的高对比调色板。`editor_shell::set_high_contrast()` 保存并替换当前主题、同步外壳硬编码配色，`Ctrl+Shift+H` 或 View > High Contrast 切换；`vgui_demo` 的主题按钮也提供入口。测试断言正文/背景、选中行和强调色相对亮度对比度达到 WCAG 基本可读水平，并在关闭后恢复原主题。
+
+Windows SDL3 宿主在设置 `viewport->ui` 后调用 `os_window::enable_accessibility()`。`app_mgr::get_event()` 会刷新 provider；若宿主在 `vgui_update()` 后直接改了模型，可显式调用 `refresh_accessibility()`。销毁 context 前先调用 `disable_accessibility()`。`vgui_demo` 已默认启用此桥接；代码完成 Windows 目标构建，Narrator 实机验收仍待执行。非 Windows 构建提供无操作实现，启用会返回失败。
+
+```cpp
+form->viewport->ui = ui;
+const bool screen_reader_ready = form->enable_accessibility();
+
+// 每帧更新模型后，可显式刷新 UIA 快照。
+vgui_update(ui, delta);
+form->refresh_accessibility();
+
+// 先解除 listener/provider，再销毁 context。
+form->disable_accessibility();
+vgui_destroy(ui);
+```
 
 ```c
 vgui_a11y_info info;
@@ -1651,7 +1669,7 @@ vgui_context_announce(ui, "已保存");
 ```text
 include/
   vgui/vgui.h         公共纯 C API
-  vgui/backend/       SDL3 后端公共头（窗口/输入/事件、vgpu 渲染器）
+  vgui/backend/       SDL3 后端公共头（窗口/输入/事件、vgpu 渲染器、Windows UIA）
   vgui/editor/        vgui_editor_kit 公共头（菜单/命令、布局持久化、专业编辑器视图）
   vgui/vgui_editor.h  编辑器组件纯 C 门面（与 vgui.h 同目录，句柄 + 回调 + struct_size 结构）
   vgui/chart/         vgui_chart 公共纯 C 头（图表/仪表盘/JSON 仪表板）
@@ -1664,6 +1682,7 @@ gui/
   chart/              vgui_chart 实现：数据/布局/绘制/交互/CSV/PNG/JSON 仪表板/仪表盘
 backends/
   vgui_sdl3.cpp       SDL3 窗口、输入、IME、DPI 与 GPU 视口实现
+  vgui_uia_win.cpp    Windows UI Automation provider（非 Windows 构建使用 stub）
   vgui_renderer_sdl3.cpp vgui 专用 SDL3 GPU 2D 矢量后端实现
   vgui_render_target.cpp 持久离屏渲染目标（FBO + 稳定纹理 + 录制画布）
   vgui_sdl3.h         旧路径兼容 shim
