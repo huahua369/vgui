@@ -1511,6 +1511,71 @@ namespace vgui_editor_kit {
 		return track_y(m, index) + track_height_at(index) * 0.5f;
 	}
 
+	bool timeline_view::set_track_value_range(object_id track,
+		double minimum, double maximum)
+	{
+		timeline_track* found = find_track(track);
+		if (!found || !std::isfinite(minimum) || !std::isfinite(maximum) ||
+			maximum <= minimum)
+			return false;
+		found->value_min = minimum;
+		found->value_max = maximum;
+		found->value_range_valid = true;
+		notify_change();
+		return true;
+	}
+
+	float timeline_view::value_y(const timeline_track& track, double value,
+		const metrics& m, std::size_t index) const
+	{
+		const float center = track_center_y(m, index);
+		if (!track.value_range_valid || !(track.value_max > track.value_min))
+			return center;
+		const float height = track_height_at(index);
+		const float inset = std::min(4.0f * ui_scale(), height * 0.2f);
+		const float usable = std::max(1.0f, height - 2.0f * inset);
+		const double t = std::clamp((value - track.value_min) /
+			(track.value_max - track.value_min), 0.0, 1.0);
+		return center + usable * 0.5f - (float)t * usable;
+	}
+
+	double timeline_view::value_at_y(const timeline_track& track, float content_y,
+		const metrics& m, std::size_t index) const
+	{
+		if (!track.value_range_valid || !(track.value_max > track.value_min))
+			return 0.0;
+		const float center = track_center_y(m, index);
+		const float height = track_height_at(index);
+		const float inset = std::min(4.0f * ui_scale(), height * 0.2f);
+		const float usable = std::max(1.0f, height - 2.0f * inset);
+		const double t = std::clamp(
+			(double)(center + usable * 0.5f - content_y) / (double)usable,
+			0.0, 1.0);
+		return track.value_min + t * (track.value_max - track.value_min);
+	}
+
+	float timeline_view::value_y(object_id track, double value) const
+	{
+		const metrics m = layout_metrics();
+		for (std::size_t i = 0; i < tracks_.size(); ++i)
+		{
+			if (tracks_[i].id == track)
+				return value_y(tracks_[i], value, m, i);
+		}
+		return 0.0f;
+	}
+
+	double timeline_view::value_at_y(object_id track, float content_y) const
+	{
+		const metrics m = layout_metrics();
+		for (std::size_t i = 0; i < tracks_.size(); ++i)
+		{
+			if (tracks_[i].id == track)
+				return value_at_y(tracks_[i], content_y, m, i);
+		}
+		return 0.0;
+	}
+
 	bool timeline_view::track_rect(object_id track, float* x, float* y,
 		float* width, float* height) const
 	{
@@ -1545,7 +1610,7 @@ namespace vgui_editor_kit {
 				if (current.id != keyframe)
 					continue;
 				const float cx = (float)(m.lanes_x + time_to_x(current.time));
-				const float cy = track_center_y(m, i);
+				const float cy = value_y(track, current.value, m, i);
 				if (x)
 					*x = cx - hit;
 				if (y)
@@ -1573,12 +1638,12 @@ namespace vgui_editor_kit {
 			const timeline_track& track = tracks_[i];
 			if (!track.visible || track.locked)
 				continue;
-			const float center_y = track_center_y(m, i);
-			if (std::fabs(content_y - center_y) > hit)
-				continue;
 			for (auto it = track.keyframes.rbegin();
 				it != track.keyframes.rend(); ++it)
 			{
+				const float center_y = value_y(track, it->value, m, i);
+				if (std::fabs(content_y - center_y) > hit)
+					continue;
 				const float center_x = (float)(m.lanes_x +
 					time_to_x(it->time));
 				if (std::fabs(content_x - center_x) <= hit)
@@ -1876,7 +1941,6 @@ namespace vgui_editor_kit {
 
 	void timeline_view::update_move(float content_x, float content_y)
 	{
-		(void)content_y;
 		if (gesture_start_.empty())
 			return;
 		const keyframe_ref* primary = nullptr;
@@ -1906,6 +1970,31 @@ namespace vgui_editor_kit {
 		}
 		delta = std::clamp(delta, -minimum, duration_ - maximum);
 
+		/* Vertical drag edits value when the primary track has a value range.
+		 * Use the pointer's displacement since press, converted with the same
+		 * value->y scale so each track clamps within its own range. */
+		double value_delta = 0.0;
+		bool edit_value = false;
+		if (primary)
+		{
+			timeline_track* primary_track = find_track(primary->track);
+			std::size_t primary_index = 0;
+			for (; primary_index < tracks_.size(); ++primary_index)
+				if (tracks_[primary_index].id == primary->track)
+					break;
+			if (primary_track && primary_track->value_range_valid &&
+				primary_index < tracks_.size())
+			{
+				const float height = track_height_at(primary_index);
+				const float inset = std::min(4.0f * ui_scale(), height * 0.2f);
+				const float usable = std::max(1.0f, height - 2.0f * inset);
+				const double per_pixel = (primary_track->value_max -
+					primary_track->value_min) / (double)usable;
+				value_delta = (double)(press_y_ - content_y) * per_pixel;
+				edit_value = true;
+			}
+		}
+
 		bool changed = false;
 		std::vector<object_id> touched;
 		for (const keyframe_ref& ref : gesture_start_)
@@ -1914,9 +2003,29 @@ namespace vgui_editor_kit {
 			if (!keyframe)
 				continue;
 			const double next = ref.keyframe.time + delta;
-			if (near_time(keyframe->time, next))
+			bool key_changed = false;
+			if (!near_time(keyframe->time, next))
+			{
+				keyframe->time = next;
+				key_changed = true;
+			}
+			if (edit_value)
+			{
+				timeline_track* track = find_track(ref.track);
+				if (track && track->value_range_valid)
+				{
+					const double next_value = std::clamp(
+						ref.keyframe.value + value_delta,
+						track->value_min, track->value_max);
+					if (std::fabs(keyframe->value - next_value) > 1.0e-6)
+					{
+						keyframe->value = (float)next_value;
+						key_changed = true;
+					}
+				}
+			}
+			if (!key_changed)
 				continue;
-			keyframe->time = next;
 			changed = true;
 			if (std::find(touched.begin(), touched.end(), ref.track) ==
 				touched.end())
@@ -1961,6 +2070,8 @@ namespace vgui_editor_kit {
 			if (!keyframe)
 				return true;
 			if (!near_time(keyframe->time, ref.keyframe.time))
+				return true;
+			if (std::fabs(keyframe->value - ref.keyframe.value) > 1.0e-6)
 				return true;
 		}
 		return false;
@@ -2761,13 +2872,17 @@ namespace vgui_editor_kit {
 			const uint32_t link_color = to_ovg(with_alpha(
 				track.muted ? with_alpha(track.color, 0x80)
 					: accent, 0x66));
-			const float* previous_x = nullptr;
+			bool have_last = false;
 			float last_x = 0.0f;
+			float last_y = 0.0f;
 			for (const timeline_keyframe& keyframe : track.keyframes)
 			{
 				const float px = x + m.lanes_x +
 					(float)time_to_x(keyframe.time);
-				if (previous_x && !track.locked &&
+				const float py = track.value_range_valid
+					? y + value_y(track, keyframe.value, m, i)
+					: center_y;
+				if (have_last && !track.locked &&
 					px > lane_left && last_x < lane_right)
 				{
 					/* Clip links to the lane area so a keyframe scrolled
@@ -2778,10 +2893,11 @@ namespace vgui_editor_kit {
 						std::clamp(px, lane_left, lane_right);
 					if (link_end > link_start)
 						ovg_tools::keyframe_link(cb, vg, link_start,
-							center_y, link_end, center_y, link_color);
+							last_y, link_end, py, link_color);
 				}
 				last_x = px;
-				previous_x = &last_x;
+				last_y = py;
+				have_last = true;
 				if (px < lane_left - keyframe_size ||
 					px > lane_right + keyframe_size)
 					continue;
@@ -2793,7 +2909,7 @@ namespace vgui_editor_kit {
 						: ovg_tools::kf_state::solid;
 				const uint32_t color = selected ? to_ovg(accent_hover)
 					: to_ovg(base);
-				ovg_tools::keyframe(cb, vg, px, center_y, keyframe_size,
+				ovg_tools::keyframe(cb, vg, px, py, keyframe_size,
 					state, color, to_ovg(accent_hover));
 			}
 		}

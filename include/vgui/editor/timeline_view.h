@@ -93,6 +93,13 @@ namespace vgui_editor_kit {
 		/* 0xAARRGGBB.  Drawn as a swatch in the track header. */
 		vgui_color color = 0xFF5FA8FF;
 		std::vector<timeline_keyframe> keyframes;
+		/* Optional value->vertical mapping.  When value_range_valid is true,
+		 * keyframes are drawn at y = value_min..value_max across the lane and
+		 * dragging vertically edits value.  Default false keeps keyframes on
+		 * the lane center and ignores vertical drag (legacy behaviour). */
+		bool value_range_valid = false;
+		double value_min = 0.0;
+		double value_max = 1.0;
 	};
 
 	struct timeline_view_state
@@ -299,6 +306,16 @@ namespace vgui_editor_kit {
 		void set_keyframe_edit_listener(keyframe_edit_listener listener);
 
 		/* ---- geometry / interaction ----------------------------------- */
+		/* Enables value->vertical mapping on a track.  Requires valid finite
+		 * bounds with max > min; returns false and leaves the track unchanged
+		 * for bad input.  Keyframes then render at their value height and
+		 * vertical dragging edits value (clamped to the range). */
+		bool set_track_value_range(object_id track, double minimum, double maximum);
+		/* Maps a track value to content-local y, and back.  When a track has no
+		 * valid range, value_y returns the lane center and value_at_y keeps
+		 * the value unchanged. */
+		float value_y(object_id track, double value) const;
+		double value_at_y(object_id track, float content_y) const;
 		/* Content-local rectangles (inside the 1px widget border). */
 		bool track_rect(object_id track, float* x, float* y, float* width,
 			float* height) const;
@@ -360,6 +377,10 @@ namespace vgui_editor_kit {
 		float track_y(const metrics& m, std::size_t index) const;
 		float track_height_at(std::size_t index) const;
 		float track_center_y(const metrics& m, std::size_t index) const;
+		float value_y(const timeline_track& track, double value,
+			const metrics& m, std::size_t index) const;
+		double value_at_y(const timeline_track& track, float content_y,
+			const metrics& m, std::size_t index) const;
 
 		void notify_change();
 		void notify_selection();

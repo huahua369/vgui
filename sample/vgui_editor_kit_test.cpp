@@ -11406,6 +11406,54 @@ static int test_timeline_view()
 			!close_to(timeline.find_keyframe(k1)->time, snapped))
 			return fail("t02 timeline move redo");
 
+		/* Optional value->vertical mapping: keyframes sit at their value
+		 * height, hit-testing follows, and a vertical drag edits value. */
+		if (timeline.set_track_value_range(ta, 20.0, 0.0) ||
+			timeline.set_track_value_range(ta, 5.0, 5.0) ||
+			timeline.set_track_value_range(9999, 0.0, 1.0) ||
+			!timeline.set_track_value_range(ta, 0.0, 20.0))
+			return fail("t02 timeline value range validation");
+		const float y_at_min = timeline.value_y(ta, 0.0);
+		const float y_at_max = timeline.value_y(ta, 20.0);
+		const float y_at_mid = timeline.value_y(ta, 10.0);
+		if (!(y_at_min > y_at_max) || !close_to(y_at_mid, (y_at_min + y_at_max) * 0.5, 0.01) ||
+			y_at_min - y_at_max < 8.0f)
+			return fail("t02 timeline value_y mapping");
+		if (!close_to(timeline.value_at_y(ta, y_at_min), 0.0, 1e-3) ||
+			!close_to(timeline.value_at_y(ta, y_at_max), 20.0, 1e-3) ||
+			!close_to(timeline.value_at_y(ta, y_at_mid), 10.0, 1e-3))
+			return fail("t02 timeline value_at_y roundtrip");
+		const float value_k_y = timeline.value_y(ta,
+			timeline.find_keyframe(k1)->value);
+		if (timeline.hit_test(timeline.content_x_at_time(
+				timeline.find_keyframe(k1)->time), value_k_y) != k1)
+			return fail("t02 timeline value hit test");
+
+		commands.clear();
+		timeline.set_selection({ k1 });
+		const double value_before_drag = timeline.find_keyframe(k1)->value;
+		const float k1_x = timeline.content_x_at_time(
+			timeline.find_keyframe(k1)->time);
+		move_to(k1_x, value_k_y);
+		down_at(k1_x, value_k_y);
+		move_to(k1_x, value_k_y - 9.0f);
+		up_at(k1_x, value_k_y - 9.0f);
+		if (commands.undo_count() != 1 ||
+			std::string(commands.next_undo_name()) != "Move keyframes" ||
+			!(timeline.find_keyframe(k1)->value > value_before_drag))
+			return fail("t02 timeline vertical value drag");
+		const double value_after_drag = timeline.find_keyframe(k1)->value;
+		if (!commands.undo() ||
+			!close_to(timeline.find_keyframe(k1)->value, value_before_drag, 1e-4))
+			return fail("t02 timeline value drag undo");
+		if (!commands.redo() ||
+			!close_to(timeline.find_keyframe(k1)->value, value_after_drag, 1e-4))
+			return fail("t02 timeline value drag redo");
+		timeline_keyframe restored = *timeline.find_keyframe(k1);
+		restored.value = (float)value_before_drag;
+		if (!timeline.update_keyframe(ta, restored))
+			return fail("t02 timeline value restore");
+
 		/* Esc, synthetic cancel and focus loss restore the drag snapshot. */
 		const float snapped_x = timeline.content_x_at_time(snapped);
 		move_to(snapped_x, 63.0f);
