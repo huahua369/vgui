@@ -28,6 +28,8 @@ namespace vgui_editor_kit {
 		constexpr float kMaxTrackHeight = 80.0f;
 		constexpr float kKeyframeSize = 5.0f;
 		constexpr float kKeyframeHit = 7.0f;
+		/* Keeps keyframes at the left lane edge clear of the header grip. */
+		constexpr float kKeyframeEdgeInset = kKeyframeHit;
 		constexpr float kTransportButtonWidths[5] = { 34.0f, 28.0f, 48.0f, 28.0f, 40.0f };
 		constexpr float kTransportGap = 4.0f;
 		constexpr float kTransportEdge = 6.0f;
@@ -1488,6 +1490,18 @@ namespace vgui_editor_kit {
 			x >= left && x <= right;
 	}
 
+	float timeline_view::keyframe_content_x(double time,
+		const metrics& m) const
+	{
+		const float inset = kKeyframeEdgeInset * ui_scale();
+		const double lane_x = time_to_x(time);
+		/* Only nudge keyframes at or just after the visible left edge;
+		 * keyframes panned out of view stay out of the lane. */
+		const float shifted = lane_x >= 0.0
+			? (float)std::max((double)inset, lane_x) : (float)lane_x;
+		return m.lanes_x + shifted;
+	}
+
 	float timeline_view::header_width() const noexcept
 	{
 		return header_width_override_;
@@ -1679,7 +1693,7 @@ namespace vgui_editor_kit {
 			{
 				if (current.id != keyframe)
 					continue;
-				const float cx = (float)(m.lanes_x + time_to_x(current.time));
+				const float cx = keyframe_content_x(current.time, m);
 				const float cy = value_y(track, current.value, m, i);
 				if (x)
 					*x = cx - hit;
@@ -1714,8 +1728,7 @@ namespace vgui_editor_kit {
 				const float center_y = value_y(track, it->value, m, i);
 				if (std::fabs(content_y - center_y) > hit)
 					continue;
-				const float center_x = (float)(m.lanes_x +
-					time_to_x(it->time));
+				const float center_x = keyframe_content_x(it->time, m);
 				if (std::fabs(content_x - center_x) <= hit)
 					return it->id;
 			}
@@ -1988,8 +2001,7 @@ namespace vgui_editor_kit {
 				continue;
 			for (const timeline_keyframe& keyframe : track.keyframes)
 			{
-				const float center_x = (float)(m.lanes_x +
-					time_to_x(keyframe.time));
+				const float center_x = keyframe_content_x(keyframe.time, m);
 				if (center_x >= left && center_x <= right)
 					result.push_back(keyframe.id);
 			}
@@ -3091,8 +3103,7 @@ namespace vgui_editor_kit {
 			float last_y = 0.0f;
 			for (const timeline_keyframe& keyframe : track.keyframes)
 			{
-				const float px = x + m.lanes_x +
-					(float)time_to_x(keyframe.time);
+				const float px = x + keyframe_content_x(keyframe.time, m);
 				const float py = track.value_range_valid
 					? y + value_y(track, keyframe.value, m, i)
 					: center_y;

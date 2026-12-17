@@ -403,6 +403,8 @@ namespace vgui_editor_kit {
 		float clamp_header_width(float logical_width) const;
 		/* Whether (content x, y) is over the header resize grip. */
 		bool header_grip_hit(float x, float y, const metrics& m) const;
+		/* Keyframe x, nudged right at the lane edge to clear the grip. */
+		float keyframe_content_x(double time, const metrics& m) const;
 		metrics layout_metrics() const;
 		float total_track_height() const;
 		float max_scroll_y(const metrics& m) const;

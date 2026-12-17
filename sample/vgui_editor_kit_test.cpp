@@ -11881,6 +11881,23 @@ static int test_timeline_view()
 			!close_to(timeline.zoom(), 120.0) ||
 			!close_to(timeline.view_state().scroll_y, 0.0f))
 			return fail("t02 timeline view sanitation");
+
+		/* A keyframe at time 0 must stay grabbable next to the header grip. */
+		{
+			float e0x = 0.0f, e0y = 0.0f, e0w = 0.0f, e0h = 0.0f;
+			if (!timeline.keyframe_rect(k0, &e0x, &e0y, &e0w, &e0h) ||
+				e0x < timeline.content_x_at_time(0.0) - 0.01 ||
+				timeline.hit_test(e0x + e0w * 0.5f, e0y + e0h * 0.5f) != k0)
+				return fail("t02 timeline edge keyframe stays grabbable");
+			const float grab_x = e0x + 1.0f;
+			const float grab_y = e0y + e0h * 0.5f;
+			down_at(grab_x, grab_y);
+			const bool stolen_by_grip =
+				timeline.gesture() == timeline_gesture::resize_header;
+			up_at(grab_x, grab_y);
+			if (stolen_by_grip)
+				return fail("t02 timeline edge keyframe blocked by resize grip");
+		}
 	}
 
 	vgui_destroy(ui);
