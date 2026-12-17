@@ -28,8 +28,8 @@ namespace vgui_editor_kit {
 		constexpr float kMaxTrackHeight = 80.0f;
 		constexpr float kKeyframeSize = 5.0f;
 		constexpr float kKeyframeHit = 7.0f;
-		/* Keeps keyframes at the left lane edge clear of the header grip. */
-		constexpr float kKeyframeEdgeInset = kKeyframeHit;
+		/* Keeps edge keyframes and the playhead cap clear of the header grip. */
+		constexpr float kLaneEdgeInset = kKeyframeHit;
 		constexpr float kTransportButtonWidths[5] = { 34.0f, 28.0f, 48.0f, 28.0f, 40.0f };
 		constexpr float kTransportGap = 4.0f;
 		constexpr float kTransportEdge = 6.0f;
@@ -1493,13 +1493,19 @@ namespace vgui_editor_kit {
 	float timeline_view::keyframe_content_x(double time,
 		const metrics& m) const
 	{
-		const float inset = kKeyframeEdgeInset * ui_scale();
+		const float inset = kLaneEdgeInset * ui_scale();
 		const double lane_x = time_to_x(time);
-		/* Only nudge keyframes at or just after the visible left edge;
-		 * keyframes panned out of view stay out of the lane. */
+		/* Only nudge items at or just after the visible left edge; anything
+		 * panned out of view stays out of the lane. */
 		const float shifted = lane_x >= 0.0
 			? (float)std::max((double)inset, lane_x) : (float)lane_x;
 		return m.lanes_x + shifted;
+	}
+
+	float timeline_view::playhead_content_x(double time,
+		const metrics& m) const
+	{
+		return keyframe_content_x(time, m);
 	}
 
 	float timeline_view::header_width() const noexcept
@@ -2876,8 +2882,7 @@ namespace vgui_editor_kit {
 		const float lane_clip_w = x + m.width - lane_left;
 		if (m.lanes_width > 0.0f)
 		{
-			const float px = x + m.lanes_x +
-				(float)time_to_x(playhead_);
+			const float px = x + playhead_content_x(playhead_, m);
 			if (px >= x + m.lanes_x - 8.0f * scale &&
 				px <= x + m.lanes_x + m.lanes_width + 8.0f * scale)
 			{

@@ -405,6 +405,8 @@ namespace vgui_editor_kit {
 		bool header_grip_hit(float x, float y, const metrics& m) const;
 		/* Keyframe x, nudged right at the lane edge to clear the grip. */
 		float keyframe_content_x(double time, const metrics& m) const;
+		/* Playhead x, nudged right at the lane edge so its cap stays visible. */
+		float playhead_content_x(double time, const metrics& m) const;
 		metrics layout_metrics() const;
 		float total_track_height() const;
 		float max_scroll_y(const metrics& m) const;
