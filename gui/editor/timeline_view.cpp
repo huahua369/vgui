@@ -1312,6 +1312,7 @@ namespace vgui_editor_kit {
 			timeline_keyframe keyframe = entry.keyframe;
 			keyframe.time = std::clamp(base + keyframe.time, 0.0, duration_);
 			keyframe.id = invalid_object;
+			keyframe.pasted = true;
 			const object_id id = add_keyframe(target, keyframe);
 			if (id == invalid_object)
 				continue;

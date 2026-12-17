@@ -11540,6 +11540,12 @@ static int test_timeline_view()
 			!close_to(timeline.find_keyframe(pasted_second)->time,
 				5.0 + copied_second - earliest))
 			return fail("t02 timeline paste relative times");
+		/* Pasted frames carry the marker so hosts keep copied values; originals
+		 * stay unmarked. */
+		if (!timeline.find_keyframe(pasted_first)->pasted ||
+			!timeline.find_keyframe(pasted_second)->pasted ||
+			timeline.find_keyframe(k1)->pasted)
+			return fail("t02 timeline paste marker");
 		if (!commands.undo() || timeline.keyframe_count() != 7 ||
 			timeline.find_keyframe(pasted_first) != nullptr ||
 			timeline.find_keyframe(pasted_second) != nullptr)

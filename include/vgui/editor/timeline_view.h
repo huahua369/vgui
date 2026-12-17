@@ -81,6 +81,9 @@ namespace vgui_editor_kit {
 		double value = 0.0;
 		timeline_interpolation interpolation =
 			timeline_interpolation::linear;
+		/* Set by paste_at_playhead(); lets hosts keep the copied value instead
+		 * of substituting a sampled one for a freshly inserted keyframe. */
+		bool pasted = false;
 	};
 
 	struct timeline_track
