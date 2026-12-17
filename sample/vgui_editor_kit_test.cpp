@@ -11252,7 +11252,8 @@ static int test_timeline_view()
 		});
 
 		timeline_track track_a;
-		track_a.name = "Cube Position";
+		track_a.name = "N1 pos.x";
+		track_a.full_name = "N1 transform.position.x";
 		track_a.color = 0xFF5FA8FF;
 		timeline_track track_b;
 		track_b.name = "Light";
@@ -11271,6 +11272,15 @@ static int test_timeline_view()
 			tc == invalid_object || td == invalid_object ||
 			timeline.track_count() != 4 || changes == 0)
 			return fail("t02 timeline add tracks");
+		/* Tooltip backing: full_name survives add_track, empty one falls back. */
+		{
+			const timeline_track* a = timeline.find_track(ta);
+			const timeline_track* b = timeline.find_track(tb);
+			if (!a || a->name != "N1 pos.x" ||
+				a->full_name != "N1 transform.position.x" ||
+				!b || !b->full_name.empty())
+				return fail("t02 timeline track full_name");
+		}
 		timeline_track duplicate;
 		duplicate.id = ta;
 		if (timeline.add_track(duplicate) != invalid_object ||

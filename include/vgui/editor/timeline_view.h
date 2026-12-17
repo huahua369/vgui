@@ -90,7 +90,11 @@ namespace vgui_editor_kit {
 	{
 		/* Stable per-timeline id.  add_track() allocates one when this is 0. */
 		object_id id = invalid_object;
+		/* Short label drawn in the header. */
 		std::string name;
+		/* Optional untruncated name shown in the hover tooltip.  When empty,
+		 * name is used instead. */
+		std::string full_name;
 		bool visible = true;
 		bool locked = false;
 		bool muted = false;
@@ -379,6 +383,7 @@ namespace vgui_editor_kit {
 			void* user);
 		static void on_focus_change(vgui_context* ctx, vgui_widget* old_focus,
 			vgui_widget* new_focus, void* user);
+		static const char* on_tooltip(vgui_widget* widget, void* user);
 
 		bool content_geometry(float* offset_x, float* offset_y, float* width,
 			float* height) const;
@@ -431,7 +436,7 @@ namespace vgui_editor_kit {
 		void draw(ovg_ctx_cb* cb, rvg_t* vg, vgui_widget* widget, float x,
 			float y, float width, float height, float delta_time);
 		void draw_lanes(ovg_ctx_cb* cb, rvg_t* vg, vgui_widget* widget,
-			float x, float y, const metrics& m) const;
+			float x, float y, const metrics& m, float delta_time);
 		void draw_ruler(ovg_ctx_cb* cb, rvg_t* vg, vgui_widget* widget,
 			float x, float y, const metrics& m) const;
 		void draw_transport(ovg_ctx_cb* cb, rvg_t* vg, vgui_widget* widget,
@@ -478,6 +483,13 @@ namespace vgui_editor_kit {
 		bool clipboard_shortcuts_enabled_ = true;
 		float drag_threshold_ = -1.0f;
 		float marquee_offset_ = 0.0f;
+		/* Header hover + tooltip.  hover_track_ is updated on mouse move over
+		 * the track-header strip; tooltip_text_ backs on_tooltip's c_str(). */
+		object_id hover_track_ = invalid_object;
+		std::string tooltip_text_;
+		/* Per-header marquee phase, advanced only for the track being scrolled. */
+		float name_scroll_ = 0.0f;
+		object_id name_scroll_track_ = invalid_object;
 
 		timeline_gesture gesture_ = timeline_gesture::none;
 		float press_x_ = 0.0f;

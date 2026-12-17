@@ -363,6 +363,7 @@ namespace vgui_editor_kit {
 		vgui_widget_set_focusable(widget_, 1);
 		vgui_custom_set_draw(widget_, &timeline_view::on_draw, this);
 		vgui_custom_set_event(widget_, &timeline_view::on_event, this);
+		vgui_widget_set_tooltip_provider(widget_, &timeline_view::on_tooltip, this);
 		if (context_)
 			focus_token_ = vgui_context_add_focus_listener(context_,
 				&timeline_view::on_focus_change, this);
@@ -2438,6 +2439,12 @@ namespace vgui_editor_kit {
 		}
 
 		case VGUI_EVENT_MOUSE_MOVE:
+			/* Track header hover drives the full-name tooltip.  Only the
+			 * header strip (left of lanes, below ruler) shows a tooltip. */
+			if (inside && x < m.lanes_x && y >= m.lanes_y)
+				self->hover_track_ = self->track_at(y);
+			else
+				self->hover_track_ = invalid_object;
 			if (self->gesture_ == timeline_gesture::pan)
 			{
 				self->view_.view_start = self->gesture_view_.view_start -
@@ -2662,6 +2669,21 @@ namespace vgui_editor_kit {
 			self->cancel_gesture();
 	}
 
+	const char* timeline_view::on_tooltip(vgui_widget* widget, void* user)
+	{
+		(void)widget;
+		auto* self = static_cast<timeline_view*>(user);
+		if (!self || self->hover_track_ == invalid_object)
+			return nullptr;
+		const timeline_track* track = self->find_track(self->hover_track_);
+		if (!track)
+			return nullptr;
+		self->tooltip_text_ = track->full_name.empty()
+			? track->name : track->full_name;
+		return self->tooltip_text_.empty() ? nullptr
+			: self->tooltip_text_.c_str();
+	}
+
 	/* --------------------------------------------------------------------- */
 	/* Drawing                                                               */
 	/* --------------------------------------------------------------------- */
@@ -2707,7 +2729,7 @@ namespace vgui_editor_kit {
 			to_ovg(panel_bg));
 
 		const metrics m = layout_metrics();
-		draw_lanes(cb, vg, widget, x, y, m);
+		draw_lanes(cb, vg, widget, x, y, m, delta_time);
 		draw_keyframes(cb, vg, x, y, m);
 		draw_ruler(cb, vg, widget, x, y, m);
 		if (transport_visible_)
@@ -2748,7 +2770,8 @@ namespace vgui_editor_kit {
 	}
 
 	void timeline_view::draw_lanes(ovg_ctx_cb* cb, rvg_t* vg,
-		vgui_widget* widget, float x, float y, const metrics& m) const
+		vgui_widget* widget, float x, float y, const metrics& m,
+		float delta_time)
 	{
 		if (m.lanes_width <= 0.0f || m.lanes_height <= 0.0f)
 			return;
@@ -2859,10 +2882,48 @@ namespace vgui_editor_kit {
 				label += "  M";
 			const vgui_color row_text = track.visible
 				? text : with_alpha(text, 0x80);
-			vgui_custom_draw_text(widget, cb, vg, label.c_str(),
-				x + 19.0f * scale, y + row_y,
-				std::max(1.0f, m.header_width - 26.0f * scale),
-				row_height, row_text, 0.0f, 0.5f);
+			const float text_x = x + 19.0f * scale;
+			const float avail = std::max(1.0f, m.header_width - 26.0f * scale);
+			const float label_width = vgui_widget_measure_text(widget,
+				label.c_str());
+			if (label_width <= avail)
+			{
+				vgui_custom_draw_text(widget, cb, vg, label.c_str(),
+					text_x, y + row_y, avail, row_height, row_text,
+					0.0f, 0.5f);
+			}
+			else
+			{
+				/* Too long for the header: scroll only while hovered so a
+				 * row does not animate on its own, and keep the phase per
+				 * hovered track.  A short pause at both ends keeps the text
+				 * readable before it reverses. */
+				const float overflow = label_width - avail;
+				const float span = overflow + 12.0f * scale;
+				const bool scrolling = track.id == hover_track_;
+				if (scrolling)
+				{
+					if (name_scroll_track_ != track.id)
+					{
+						name_scroll_track_ = track.id;
+						name_scroll_ = 0.0f;
+					}
+					name_scroll_ += std::max(0.0f, delta_time) * 28.0f * scale;
+					if (name_scroll_ > span * 2.0f)
+						name_scroll_ = 0.0f;
+				}
+				const float offset = scrolling
+					? (name_scroll_ <= span ? name_scroll_
+						: span * 2.0f - name_scroll_)
+					: 0.0f;
+				scoped_view_clip text_clip(cb, vg, text_x, y + row_y,
+					avail, row_height);
+				if (text_clip.visible())
+					vgui_custom_draw_text(widget, cb, vg, label.c_str(),
+						text_x - offset, y + row_y,
+						label_width + 4.0f * scale, row_height, row_text,
+						0.0f, 0.5f);
+			}
 		}
 	}
 
