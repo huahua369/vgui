@@ -11242,6 +11242,19 @@ static int test_timeline_view()
 			!close_to(timeline.snap_time(0.04), 1.0 / 30.0))
 			return fail("t02 timeline defaults");
 
+		/* Track-header resize grip changes the width and restores to auto. */
+		if (!close_to(timeline.header_width(), 0.0))
+			return fail("t02 header width defaults to auto");
+		down_at(143.0f, 100.0f);
+		move_to(207.0f, 100.0f);
+		up_at(207.0f, 100.0f);
+		if (!(timeline.header_width() > 150.0f &&
+				timeline.header_width() < 300.0f))
+			return fail("t02 header grip drag changes width");
+		timeline.set_header_width(0.0f);
+		if (!close_to(timeline.header_width(), 0.0))
+			return fail("t02 header width resets to auto");
+
 		int changes = 0;
 		std::vector<object_id> notified;
 		int selection_events = 0;
@@ -11790,7 +11803,11 @@ static int test_timeline_view()
 		timeline.set_snap_step(0.05);
 		timeline.set_loop(true);
 		timeline.set_selected_track(ta);
+		timeline.set_header_width(210.0f);
 		const timeline_state saved = timeline.capture_state();
+		if (saved.version != timeline_state::current_version ||
+			!(saved.header_width > 0.0f))
+			return fail("t02 timeline state captures header width");
 		std::string state_error;
 		timeline_state parsed_state;
 		if (!timeline_state_from_json(timeline_state_to_json(saved),
@@ -11803,13 +11820,15 @@ static int test_timeline_view()
 			!close_to(parsed_state.frame_rate, 24.0) ||
 			parsed_state.snap_enabled ||
 			!close_to(parsed_state.snap_step, 0.05) ||
-			!parsed_state.loop || parsed_state.selected_track != ta)
+			!parsed_state.loop || parsed_state.selected_track != ta ||
+			!close_to(parsed_state.header_width, saved.header_width, 1e-6))
 			return fail("t02 timeline state json");
 
 		timeline.set_playhead(0.0);
 		timeline.set_view_state({ 0.0, 120.0, 0.0f });
 		timeline.set_loop(false);
 		timeline.set_snap_enabled(true);
+		timeline.set_header_width(0.0f);
 		if (!timeline.apply_state(parsed_state, &state_error) ||
 			!close_to(timeline.playhead(), 3.5) ||
 			!close_to(timeline.zoom(), 200.0) ||
@@ -11817,7 +11836,8 @@ static int test_timeline_view()
 			!close_to(timeline.duration(), 20.0) ||
 			!close_to(timeline.frame_rate(), 24.0) ||
 			timeline.snap_enabled() || timeline.snap_to_frames() ||
-			!timeline.loop() || timeline.selected_track() != ta)
+			!timeline.loop() || timeline.selected_track() != ta ||
+			!close_to(timeline.header_width(), saved.header_width, 1e-6))
 			return fail("t02 timeline state apply");
 
 		timeline_state bad_state = saved;
@@ -11841,8 +11861,18 @@ static int test_timeline_view()
 			timeline_state_from_json(
 				R"({"version": 1, "snap": {"step": 0}})", bad) ||
 			timeline_state_from_json(
-				R"({"version": 1, "selected_track": -3})", bad))
+				R"({"version": 1, "selected_track": -3})", bad) ||
+			timeline_state_from_json(
+				R"({"version": 2, "header_width": -1})", bad))
 			return fail("t02 timeline state validation");
+
+		/* v1 states predate header_width and must still load as auto width. */
+		timeline_state legacy;
+		std::string legacy_error;
+		if (!timeline_state_from_json(R"({"version": 1, "duration": 10})",
+				legacy, &legacy_error) ||
+			legacy.version != 1 || !close_to(legacy.header_width, 0.0f))
+			return fail("t02 timeline v1 state stays loadable");
 
 		/* View-state sanitation keeps invalid inputs finite and clamped. */
 		timeline.set_view_state({ std::numeric_limits<double>::quiet_NaN(),

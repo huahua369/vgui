@@ -21,6 +21,9 @@ namespace vgui_editor_kit {
 		constexpr float kTransportHeight = 26.0f;
 		constexpr float kRulerHeight = 24.0f;
 		constexpr float kHeaderWidth = 150.0f;
+		constexpr float kHeaderMinWidth = 60.0f;
+		constexpr float kHeaderGripHit = 7.0f;
+		constexpr float kMinLanesWidth = 180.0f;
 		constexpr float kMinTrackHeight = 18.0f;
 		constexpr float kMaxTrackHeight = 80.0f;
 		constexpr float kKeyframeSize = 5.0f;
@@ -140,6 +143,8 @@ namespace vgui_editor_kit {
 				return fail("timeline frame_rate must be positive");
 			if (!std::isfinite(state.snap_step) || state.snap_step <= 0.0)
 				return fail("timeline snap_step must be positive");
+			if (!std::isfinite(state.header_width) || state.header_width < 0.0f)
+				return fail("timeline header_width must be non-negative");
 			return true;
 		}
 
@@ -211,6 +216,7 @@ namespace vgui_editor_kit {
 		};
 		root["loop"] = state.loop;
 		root["selected_track"] = state.selected_track;
+		root["header_width"] = state.header_width;
 		return root.dump();
 	}
 
@@ -301,6 +307,10 @@ namespace vgui_editor_kit {
 						"timeline selected_track is invalid");
 				parsed.selected_track = (object_id)value;
 			}
+
+			/* Optional field: absent in v1 states -> automatic width. */
+			parsed.header_width = (float)number(root, "header_width",
+				(double)parsed.header_width);
 
 			std::string reason;
 			if (!validate_timeline_state(parsed, &reason))
@@ -1448,6 +1458,56 @@ namespace vgui_editor_kit {
 		return ww > kBorderInset * 2.0f && wh > kBorderInset * 2.0f;
 	}
 
+	float timeline_view::clamp_header_width(float logical_width) const
+	{
+		const float scale = ui_scale();
+		float content_width = 0.0f;
+		content_geometry(nullptr, nullptr, &content_width, nullptr);
+		/* Leave room for a usable lane area plus a wider upper bound when the
+		 * widget itself is large.  The minimum keeps track labels readable. */
+		const float max_by_content = std::max(0.0f,
+			content_width - kMinLanesWidth * scale);
+		const float upper = std::max(kHeaderMinWidth * scale,
+			std::max(max_by_content, kHeaderWidth * scale * 2.0f));
+		const float lower = std::min(kHeaderMinWidth * scale,
+			std::max(0.0f, content_width * 0.5f));
+		if (!std::isfinite(logical_width) || logical_width <= 0.0f)
+			return std::clamp(content_width * 0.28f, lower, upper);
+		return std::clamp(logical_width * scale, lower, upper);
+	}
+
+	bool timeline_view::header_grip_hit(float x, float y,
+		const metrics& m) const
+	{
+		const float scale = ui_scale();
+		/* Grip sits just inside the header column's right edge, so the lane
+		 * area (starting exactly at header_width) keeps its own gestures. */
+		const float left = m.header_width - (kHeaderGripHit + 4.0f) * scale;
+		const float right = m.header_width - 1.0f * scale;
+		return y >= m.ruler_y && y <= m.height &&
+			x >= left && x <= right;
+	}
+
+	float timeline_view::header_width() const noexcept
+	{
+		return header_width_override_;
+	}
+
+	void timeline_view::set_header_width(float logical_width)
+	{
+		if (!std::isfinite(logical_width) || logical_width <= 0.0f)
+		{
+			header_width_override_ = 0.0f;
+		}
+		else
+		{
+			const float scale = ui_scale();
+			header_width_override_ = clamp_header_width(logical_width) / scale;
+		}
+		vgui_widget_mark_dirty(widget_);
+		notify_change();
+	}
+
 	timeline_view::metrics timeline_view::layout_metrics() const
 	{
 		metrics m;
@@ -1463,8 +1523,11 @@ namespace vgui_editor_kit {
 		m.ruler_y = m.transport_height;
 		m.ruler_height = std::min(kRulerHeight * scale,
 			std::max(0.0f, height - m.ruler_y));
-		m.header_width = std::clamp(width * 0.28f, 92.0f * scale,
-			kHeaderWidth * scale);
+		if (header_width_override_ > 0.0f)
+			m.header_width = clamp_header_width(header_width_override_);
+		else
+			m.header_width = std::clamp(width * 0.28f, 92.0f * scale,
+				kHeaderWidth * scale);
 		m.lanes_x = m.header_width;
 		m.lanes_y = m.ruler_y + m.ruler_height;
 		m.lanes_width = std::max(0.0f, width - m.lanes_x);
@@ -1734,6 +1797,7 @@ namespace vgui_editor_kit {
 		state.snap_step = snap_step_;
 		state.loop = loop_;
 		state.selected_track = selected_track_;
+		state.header_width = header_width_override_;
 		return state;
 	}
 
@@ -1765,6 +1829,8 @@ namespace vgui_editor_kit {
 		loop_ = state.loop;
 		selected_track_ = find_track(state.selected_track) != nullptr
 			? state.selected_track : invalid_object;
+		header_width_override_ = state.header_width > 0.0f
+			? clamp_header_width(state.header_width) / ui_scale() : 0.0f;
 		clamp_scroll();
 		if (!near_time(old_playhead, playhead_))
 			notify_playhead();
@@ -2334,6 +2400,16 @@ namespace vgui_editor_kit {
 				}
 			}
 
+			/* Header resize grip: grab before ruler/keyframe/lane handling. */
+			if (self->header_grip_hit(x, y, m))
+			{
+				self->gesture_ = timeline_gesture::resize_header;
+				self->header_grip_press_x_ = x;
+				self->header_grip_start_width_ = m.header_width;
+				self->request_focus();
+				return 1;
+			}
+
 			if (y >= m.ruler_y && y < m.lanes_y)
 			{
 				if (x >= m.lanes_x)
@@ -2439,12 +2515,33 @@ namespace vgui_editor_kit {
 		}
 
 		case VGUI_EVENT_MOUSE_MOVE:
+			/* Header resize grip: show a horizontal-resize cursor and suppress
+			 * the track tooltip while hovering the divider. */
+			self->hover_header_grip_ = inside &&
+				self->header_grip_hit(x, y, m) &&
+				self->gesture_ == timeline_gesture::none;
+			if (self->widget_)
+				vgui_widget_set_cursor(self->widget_,
+					(self->hover_header_grip_ ||
+						self->gesture_ == timeline_gesture::resize_header)
+						? VGUI_CURSOR_SIZE_H : VGUI_CURSOR_ARROW);
 			/* Track header hover drives the full-name tooltip.  Only the
 			 * header strip (left of lanes, below ruler) shows a tooltip. */
-			if (inside && x < m.lanes_x && y >= m.lanes_y)
+			if (inside && !self->hover_header_grip_ &&
+				x < m.lanes_x && y >= m.lanes_y)
 				self->hover_track_ = self->track_at(y);
 			else
 				self->hover_track_ = invalid_object;
+			if (self->gesture_ == timeline_gesture::resize_header)
+			{
+				const float delta = x - self->header_grip_press_x_;
+				const float scale = self->ui_scale();
+				self->header_width_override_ = self->clamp_header_width(
+					self->header_grip_start_width_ + delta) / scale;
+				vgui_widget_mark_dirty(widget);
+				self->notify_change();
+				return 1;
+			}
 			if (self->gesture_ == timeline_gesture::pan)
 			{
 				self->view_.view_start = self->gesture_view_.view_start -
@@ -2498,6 +2595,11 @@ namespace vgui_editor_kit {
 			}
 			if (event->button != 1)
 				return 0;
+			if (self->gesture_ == timeline_gesture::resize_header)
+			{
+				self->reset_gesture();
+				return 1;
+			}
 			if (self->gesture_ == timeline_gesture::pending_move)
 			{
 				self->reset_gesture();
@@ -2736,6 +2838,28 @@ namespace vgui_editor_kit {
 			draw_transport(cb, vg, widget, x, y, m);
 
 		const float scale = ui_scale();
+
+		/* Header resize grip: a thin divider with a small grab handle at the
+		 * top, highlighted on hover.  Dragging it changes header_width. */
+		{
+			const float gx = x + m.header_width;
+			const bool active = gesture_ == timeline_gesture::resize_header;
+			const bool hot = active || hover_header_grip_;
+			const vgui_color divider = hot
+				? accent : theme_color(theme.panel_border, 0xFF3A424E);
+			ovg_tools::line(cb, vg, gx, y + m.ruler_y, gx, y + m.height,
+				to_ovg(divider), (hot ? 2.0f : 1.0f) * scale,
+				VG_LINE_CAP_BUTT);
+			const float handle_w = 4.0f * scale;
+			const float handle_h = 22.0f * scale;
+			const float hy = y + m.lanes_y + 6.0f * scale;
+			const float hx = gx - (kHeaderGripHit + 2.5f) * scale;
+			ovg_tools::fill_rect(cb, vg,
+				hx - handle_w * 0.5f, hy, handle_w, handle_h,
+				to_ovg(hot ? accent_hover
+					: with_alpha(divider, 0xD0)));
+		}
+
 		const float lane_left = std::ceil(x + m.lanes_x);
 		const float lane_clip_w = x + m.width - lane_left;
 		if (m.lanes_width > 0.0f)

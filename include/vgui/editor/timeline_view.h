@@ -124,7 +124,7 @@ namespace vgui_editor_kit {
 
 	struct timeline_state
 	{
-		static constexpr int current_version = 1;
+		static constexpr int current_version = 2;
 
 		int version = current_version;
 		timeline_view_state view{};
@@ -135,6 +135,8 @@ namespace vgui_editor_kit {
 		double snap_step = 1.0 / 30.0;
 		bool loop = false;
 		object_id selected_track = invalid_object;
+		/* Track-header width in logical pixels; 0 means automatic. */
+		float header_width = 0.0f;
 	};
 
 	std::string timeline_state_to_json(const timeline_state& state);
@@ -149,7 +151,8 @@ namespace vgui_editor_kit {
 		pending_marquee,
 		marquee,
 		pan,
-		scrub
+		scrub,
+		resize_header
 	};
 
 	class timeline_view
@@ -243,6 +246,12 @@ namespace vgui_editor_kit {
 		/* Cancels an in-flight gesture so the view never changes underneath a
 		 * drag snapshot. */
 		void set_view_state(const timeline_view_state& state);
+		/* Left track-header width in logical pixels.  0 means auto (a
+		 * fraction of the content width); a positive value is user-set and
+		 * clamped to a sane range that always leaves room for the lanes. */
+		float header_width() const noexcept;
+		void set_header_width(float logical_width);
+
 		/* Pixels per second. */
 		double zoom() const noexcept;
 		void set_zoom_limits(double minimum, double maximum);
@@ -390,6 +399,10 @@ namespace vgui_editor_kit {
 		float effective_drag_threshold() const;
 		/* E01: chrome metrics are logical and converted to render pixels. */
 		float ui_scale() const;
+		/* Clamps a user-requested header width to the usable content width. */
+		float clamp_header_width(float logical_width) const;
+		/* Whether (content x, y) is over the header resize grip. */
+		bool header_grip_hit(float x, float y, const metrics& m) const;
 		metrics layout_metrics() const;
 		float total_track_height() const;
 		float max_scroll_y(const metrics& m) const;
@@ -486,7 +499,10 @@ namespace vgui_editor_kit {
 		/* Header hover + tooltip.  hover_track_ is updated on mouse move over
 		 * the track-header strip; tooltip_text_ backs on_tooltip's c_str(). */
 		object_id hover_track_ = invalid_object;
+		bool hover_header_grip_ = false;
 		std::string tooltip_text_;
+		/* User-set header width in logical pixels; 0 means auto. */
+		float header_width_override_ = 0.0f;
 		/* Per-header marquee phase, advanced only for the track being scrolled. */
 		float name_scroll_ = 0.0f;
 		object_id name_scroll_track_ = invalid_object;
@@ -494,6 +510,9 @@ namespace vgui_editor_kit {
 		timeline_gesture gesture_ = timeline_gesture::none;
 		float press_x_ = 0.0f;
 		float press_y_ = 0.0f;
+		/* Header-width drag: content-x at press and the width at press (px). */
+		float header_grip_press_x_ = 0.0f;
+		float header_grip_start_width_ = 0.0f;
 		float marquee_x_ = 0.0f;
 		float marquee_y_ = 0.0f;
 		timeline_view_state gesture_view_{};
