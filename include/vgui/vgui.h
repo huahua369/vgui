@@ -1587,6 +1587,9 @@ extern "C" {
 	VGUI_API int vgui_tab_get_rect(vgui_widget* tabs, vgui_item_id item, float* x, float* y, float* width, float* height);
 	VGUI_API void vgui_tab_set_tab_height(vgui_widget* tabs, float height);
 	VGUI_API float vgui_tab_get_tab_height(vgui_widget* tabs);
+	// 标签栏右端保留宽度：滚动范围与绘制裁剪会避开这段，供宿主叠放折叠按钮。
+	VGUI_API void vgui_tab_set_bar_reserve_right(vgui_widget* tabs, float reserve);
+	VGUI_API float vgui_tab_get_bar_reserve_right(vgui_widget* tabs);
 	VGUI_API void vgui_tab_on_select(vgui_widget* tabs, vgui_item_fn fn, void* user);
 	VGUI_API void vgui_tab_on_close(vgui_widget* tabs, vgui_item_fn fn, void* user);
 

@@ -574,6 +574,9 @@ struct vgui_tab_state
 	float tab_padding = 12.0f;
 	float tab_gap = 2.0f;
 	float close_size = 16.0f;
+	// 标签栏右端保留宽度：滚动 / 裁剪时把这段让出来，供宿主叠放折叠按钮等控件，
+	// 避免最后一个标签被遮挡、滚到底也看不全。默认 0 不影响其他 TABVIEW。
+	float tab_bar_reserve_right = 0.0f;
 	vgui_item_fn select_fn = nullptr;
 	void* select_user = nullptr;
 	vgui_item_fn close_fn = nullptr;
@@ -2558,6 +2561,12 @@ static float vgui_tab_bar_width(vgui_widget* w)
 	return width;
 }
 
+// 标签栏实际可滚 / 可画宽度：从内容宽度里扣掉右端保留区，供宿主叠放折叠按钮。
+static float vgui_tab_bar_view_width(vgui_widget* w, float content_width)
+{
+	return std::max(0.0f, content_width - (vgui_tabs_of(w) ? vgui_tabs_of(w)->tab_bar_reserve_right : 0.0f));
+}
+
 struct vgui_content_rect
 {
 	float x, y, w, h;
@@ -2589,7 +2598,8 @@ static bool vgui_tab_bar_hit(vgui_widget* w, float x, float y)
 	vgui_tab_state* st = vgui_tabs_of(w);
 	if (!st) return false;
 	const auto view = vgui_scroll_content_rect(w);
-	const float ix = view.x, iy = view.y, iw = view.w, ih = view.h;
+	const float ix = view.x, iy = view.y, ih = view.h;
+	const float iw = vgui_tab_bar_view_width(w, view.w);
 	float th = std::min(st->tab_height, ih);
 	return iw > 0 && th > 0 && x >= ix && x < ix + iw && y >= iy && y < iy + th;
 }
@@ -6461,7 +6471,7 @@ static void vgui_tab_ensure_visible(vgui_widget* w, vgui_item_id item)
 	int index = vgui_tab_find_index(w, item);
 	if (!st || index < 0 || w->abs_w <= 0.0f) return;
 	const auto view = vgui_scroll_content_rect(w);
-	const float ix = view.x, iw = view.w;
+	const float ix = view.x, iw = vgui_tab_bar_view_width(w, view.w);
 	float tx = 0, ty = 0, tw = 0, th = 0;
 	if (!vgui_tab_rect(w, index, &tx, &ty, &tw, &th)) return;
 	float max_scroll = std::max(0.0f, vgui_tab_bar_width(w) - iw);
@@ -6529,7 +6539,8 @@ static void vgui_layout_tabview(vgui_widget* w, vgui_context* ctx)
 	float tab_h = std::min(st->tab_height, ih);
 	float content_h = std::max(0.0f, ih - tab_h);
 	float tab_w = vgui_tab_bar_width(w);
-	float max_scroll = std::max(0.0f, tab_w - iw);
+	float bar_view_w = vgui_tab_bar_view_width(w, iw);
+	float max_scroll = std::max(0.0f, tab_w - bar_view_w);
 	w->scroll_x = vgui_clampf(w->scroll_x, 0.0f, max_scroll);
 	w->content_w = std::max(tab_w, iw);
 	w->content_h = content_h + tab_h;
@@ -12866,7 +12877,7 @@ static int vgui_mouse_wheel_impl(vgui_context* ctx, float wx, float wy)
 			}
 			if (p->kind != VGUI_TABVIEW || !vgui_tab_bar_hit(p, ctx->mouse_x, ctx->mouse_y))
 				continue;
-			const float iw = vgui_scroll_content_rect(p).w;
+			const float iw = vgui_tab_bar_view_width(p, vgui_scroll_content_rect(p).w);
 			float max_scroll = std::max(0.0f, vgui_tab_bar_width(p) - iw);
 			float delta = wx != 0.0f ? wx : wy;
 			p->scroll_x = vgui_clampf(p->scroll_x - delta * 40.0f, 0.0f, max_scroll);
@@ -16103,7 +16114,8 @@ static void vgui_draw_tabview(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_cl
 			vgui_widget_color(w, border));
 
 	cb->save(vg);
-	vgui_clip_push(clips, cb, vg, ix, iy, iw, tab_h);
+	// 标签项裁剪到保留区左边界，避免滚到底时最后一个标签被宿主叠放的控件遮挡。
+	vgui_clip_push(clips, cb, vg, ix, iy, vgui_tab_bar_view_width(w, iw), tab_h);
 	const int count = vgui_clip_visible(clips) ? (int)st->tabs.size() : 0;
 	for (int i = 0; i < count; ++i)
 	{
@@ -20156,6 +20168,21 @@ extern "C" {
 	{
 		vgui_tab_state* st = vgui_tabs_of(tabs);
 		return st ? st->tab_height : 0.0f;
+	}
+
+	void vgui_tab_set_bar_reserve_right(vgui_widget* tabs, float reserve)
+	{
+		vgui_tab_state* st = vgui_tabs_of(tabs);
+		if (!st) return;
+		const float scale = tabs->ctx ? tabs->ctx->ui_scale : 1.0f;
+		st->tab_bar_reserve_right = std::max(0.0f, reserve * scale);
+		vgui_mark_dirty(tabs);
+	}
+
+	float vgui_tab_get_bar_reserve_right(vgui_widget* tabs)
+	{
+		vgui_tab_state* st = vgui_tabs_of(tabs);
+		return st ? st->tab_bar_reserve_right : 0.0f;
 	}
 
 	void vgui_tab_on_select(vgui_widget* tabs, vgui_item_fn fn, void* user)
