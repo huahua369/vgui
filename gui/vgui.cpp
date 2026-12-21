@@ -8989,7 +8989,15 @@ static bool vgui_edit_key(vgui_widget* w, int key, int down, int mods)
 		vgui_edit_move(w, size, shift);
 		return true;
 	case VGUI_KEY_ENTER:
-		if (w->multiline && !w->readonly)
+		if (w->multiline && !w->readonly && (mods & VGUI_MOD_CTRL) != 0)
+		{
+			// 多行编辑框内 Ctrl+Enter 确认提交（Enter 本身插入换行）。
+			vgui_event e = {};
+			e.type = VGUI_EVENT_SUBMIT;
+			e.key = VGUI_KEY_ENTER;
+			vgui_emit_full(w, e);
+		}
+		else if (w->multiline && !w->readonly)
 		{
 			vgui_edit_insert(w, "\n");
 		}

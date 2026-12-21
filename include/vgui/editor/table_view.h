@@ -568,6 +568,14 @@ namespace vgui_editor_kit {
 
 		void set_row_height(float height);
 		float row_height() const noexcept;
+		/* Show the row-number gutter even when rows cannot be reordered
+		 * (e.g. while filtered or sorted, where numbers keep the source-row
+		 * coordinates and leave gaps). Off by default; reorder-enabled
+		 * sources always show it. Width follows the largest row number. */
+		void set_show_row_header(bool visible);
+		bool show_row_header() const noexcept { return show_row_header_; }
+		/* 横向滚动到指定列可见（键盘左右导航与程序化跳转用）。 */
+		void scroll_to_column(std::size_t column);
 		float header_height() const noexcept;
 
 		/* ---- editing --------------------------------------------------- */
@@ -749,6 +757,10 @@ namespace vgui_editor_kit {
 		vgui_context* context_ = nullptr;
 		table_source source_;
 		std::vector<table_column> columns_;
+		/* 列宽前缀和缓存（column_offset O(1)）；列变更/宽度变更时置脏，scale 变化时重建。 */
+		mutable std::vector<float> column_prefix_;
+		mutable float column_prefix_scale_ = 0.0f;
+		mutable bool column_prefix_dirty_ = true;
 		std::size_t row_count_ = 0;
 
 		/* Sorted display order.  Empty means the natural source order. */
@@ -802,6 +814,7 @@ namespace vgui_editor_kit {
 		bool gesture_lock_aspect_ = true;
 
 		float row_height_ = 24.0f;
+		bool show_row_header_ = false;
 		float scroll_x_ = 0.0f;
 		float scroll_y_ = 0.0f;
 		std::size_t hover_row_ = static_cast<std::size_t>(-1);
@@ -817,6 +830,7 @@ namespace vgui_editor_kit {
 		bool dragging_vbar_ = false;
 		bool dragging_hbar_ = false;
 		float drag_thumb_offset_ = 0.0f;
+		float drag_start_scroll_x_ = 0.0f; // 横向滚动条拖动起始 scroll_x（Ctrl 细粒度换算基准）
 		bool row_drag_active_ = false;
 		std::size_t row_drag_from_ = 0;
 		std::size_t row_drag_to_ = 0;

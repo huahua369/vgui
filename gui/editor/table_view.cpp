@@ -11,6 +11,7 @@
 #include "view_clip.h"
 
 #include <algorithm>
+#include <unordered_set>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -198,6 +199,21 @@ namespace vgui_editor_kit {
 		{
 			if (text.empty() || width <= 0.0f || height <= 0.0f)
 				return;
+			// 多行单元格：固定行高只能放下首行，追加换行标记提示后续内容
+			// （与 Excel 未启用换行时一致：完整内容在编辑器/公式栏可见）。
+			if (text.find('\n') != std::string::npos)
+			{
+				const float padding = kCellPaddingX * ui_scale_of(widget);
+				const float avail = std::max(1.0f, width - padding * 2.0f);
+				std::string shown = text.substr(0, text.find('\n')) + " \xE2\x86\xB5"; // ↵
+				shown = elide_text_to_width(widget, shown, avail);
+				vgui_custom_draw_text(widget, cb, vg, shown.c_str(),
+					x + padding, y, avail, height, color,
+					alignment == table_alignment::center ? 0.5f
+						: alignment == table_alignment::right ? 1.0f : 0.0f,
+					0.5f);
+				return;
+			}
 			float align = 0.0f;
 			if (alignment == table_alignment::center)
 				align = 0.5f;
@@ -782,6 +798,7 @@ namespace vgui_editor_kit {
 		if (column.label.empty())
 			column.label = column.id;
 		columns_.push_back(std::move(column));
+		column_prefix_dirty_ = true;
 		clamp_scroll();
 		return true;
 	}
@@ -790,19 +807,20 @@ namespace vgui_editor_kit {
 	{
 		columns_.clear();
 		columns_.reserve(columns.size());
+		column_prefix_dirty_ = true;
+		std::unordered_set<std::string> seen_ids;
+		seen_ids.reserve(columns.size() * 2);
 		for (table_column& column : columns)
 		{
 			if (column.id.empty())
 				column.id = "column_" + std::to_string(columns_.size());
 			std::string base = column.id;
 			int suffix = 1;
-			while (std::any_of(columns_.begin(), columns_.end(),
-				[&](const table_column& existing) {
-					return existing.id == column.id;
-				}))
+			while (seen_ids.count(column.id))
 			{
 				column.id = base + "_" + std::to_string(suffix++);
 			}
+			seen_ids.insert(column.id);
 			if (column.width <= 0.0f || !std::isfinite(column.width))
 				column.width = 120.0f;
 			if (column.min_width < 1.0f || !std::isfinite(column.min_width))
@@ -833,6 +851,7 @@ namespace vgui_editor_kit {
 	void table_view::clear_columns()
 	{
 		columns_.clear();
+		column_prefix_dirty_ = true;
 		frozen_columns_ = 0;
 		frozen_rows_ = 0;
 		clear_filter();
@@ -857,6 +876,7 @@ namespace vgui_editor_kit {
 		if (index >= columns_.size() || !std::isfinite(width))
 			return false;
 		columns_[index].width = std::max(width, columns_[index].min_width);
+		column_prefix_dirty_ = true;
 		clamp_scroll();
 		return true;
 	}
@@ -2221,8 +2241,19 @@ namespace vgui_editor_kit {
 			return m;
 
 		m.row_header_x = m.x;
-		m.row_header_width = can_reorder_rows()
-			? std::min(28.0f * scale, m.width * 0.25f) : 0.0f;
+		if (can_reorder_rows() || show_row_header_)
+		{
+			// 自适应宽度：按最大行号文本的实测宽度 + 两侧内边距定宽，
+			// 行数跨越位数边界（9→10→100…）或字号缩放变化时自动跟随。
+			// 下限容纳单位数行号，上限为控件宽度的 1/4，窄控件不被行头挤占。
+			const std::string widest = std::to_string(std::max<std::size_t>(row_count_, 1));
+			const float text_w = vgui_widget_measure_text(widget_, widest.c_str());
+			const float want = std::max(30.0f * scale,
+				text_w + 2.0f * kCellPaddingX * scale + 2.0f * scale);
+			m.row_header_width = std::min(want, m.width * 0.25f);
+		}
+		else
+			m.row_header_width = 0.0f;
 		m.header_x = m.x + m.row_header_width;
 		m.header_y = m.y;
 		m.header_width = m.width - m.row_header_width;
@@ -2286,11 +2317,18 @@ namespace vgui_editor_kit {
 
 	float table_view::column_offset(std::size_t column) const
 	{
-		float offset = 0.0f;
-		const std::size_t count = std::min(column, columns_.size());
-		for (std::size_t i = 0; i < count; ++i)
-			offset += column_width_px(i);
-		return offset;
+		// 前缀和缓存：全量列（如 Excel 16384 列）下逐次求和是 O(n²) 热点。
+		const float scale = ui_scale();
+		if (column_prefix_dirty_ || column_prefix_scale_ != scale ||
+			column_prefix_.size() != columns_.size() + 1)
+		{
+			column_prefix_.assign(columns_.size() + 1, 0.0f);
+			for (std::size_t i = 0; i < columns_.size(); ++i)
+				column_prefix_[i + 1] = column_prefix_[i] + column_width_px(i);
+			column_prefix_scale_ = scale;
+			column_prefix_dirty_ = false;
+		}
+		return column_prefix_[std::min(column, columns_.size())];
 	}
 
 	int table_view::column_at(float content_x) const
@@ -2429,6 +2467,21 @@ namespace vgui_editor_kit {
 		clamp_scroll();
 	}
 
+	void table_view::scroll_to_column(std::size_t column)
+	{
+		if (column >= columns_.size() || column < frozen_columns_)
+			return;
+		const layout_metrics m = metrics();
+		const float fw = frozen_width_px();
+		const float left = column_offset(column) - scroll_x_;
+		const float width = column_width_px(column);
+		if (left < fw)
+			scroll_x_ = column_offset(column) - fw;
+		else if (left + width > m.body_width)
+			scroll_x_ = column_offset(column) + width - m.body_width;
+		clamp_scroll();
+	}
+
 	void table_view::set_row_height(float height)
 	{
 		if (height <= 0.0f || !std::isfinite(height))
@@ -2440,6 +2493,16 @@ namespace vgui_editor_kit {
 	float table_view::row_height() const noexcept
 	{
 		return row_height_;
+	}
+
+	void table_view::set_show_row_header(bool visible)
+	{
+		if (show_row_header_ == visible)
+			return;
+		show_row_header_ = visible;
+		clamp_scroll();
+		if (widget_)
+			vgui_widget_mark_dirty(widget_);
 	}
 
 	float table_view::header_height() const noexcept
@@ -2470,6 +2533,7 @@ namespace vgui_editor_kit {
 
 		select_cell(source_row, column);
 		scroll_to_row(source_row);
+		scroll_to_column((std::size_t)column);
 
 		float cx = 0.0f, cy = 0.0f, cw = 0.0f, ch = 0.0f;
 		if (!cell_rect(source_row, column, &cx, &cy, &cw, &ch))
@@ -2500,7 +2564,7 @@ namespace vgui_editor_kit {
 			edit_kind_ = edit_kind::number;
 			popup_content_ = edit_number_panel_;
 			if (!begin_popup_edit(popup_content_, edit_cell_, cx,
-				cy + ch + 2.0f))
+				cy))
 			{
 				editing_ = false;
 				edit_kind_ = edit_kind::none;
@@ -2523,7 +2587,7 @@ namespace vgui_editor_kit {
 			edit_kind_ = edit_kind::boolean;
 			popup_content_ = edit_bool_;
 			if (!begin_popup_edit(popup_content_, edit_cell_, cx,
-				cy + ch + 2.0f))
+				cy))
 			{
 				editing_ = false;
 				edit_kind_ = edit_kind::none;
@@ -2574,7 +2638,7 @@ namespace vgui_editor_kit {
 			edit_kind_ = edit_kind::color;
 			popup_content_ = edit_color_->widget();
 			if (!begin_popup_edit(popup_content_, edit_cell_, cx,
-				cy + ch + 2.0f))
+				cy))
 			{
 				editing_ = false;
 				edit_kind_ = edit_kind::none;
@@ -2591,7 +2655,7 @@ namespace vgui_editor_kit {
 			edit_kind_ = edit_kind::curve;
 			popup_content_ = edit_curve_->widget();
 			if (!begin_popup_edit(popup_content_, edit_cell_, cx,
-				cy + ch + 2.0f))
+				cy))
 			{
 				editing_ = false;
 				edit_kind_ = edit_kind::none;
@@ -2608,7 +2672,7 @@ namespace vgui_editor_kit {
 			edit_kind_ = edit_kind::gradient;
 			popup_content_ = edit_gradient_->widget();
 			if (!begin_popup_edit(popup_content_, edit_cell_, cx,
-				cy + ch + 2.0f))
+				cy))
 			{
 				editing_ = false;
 				edit_kind_ = edit_kind::none;
@@ -2629,7 +2693,7 @@ namespace vgui_editor_kit {
 			edit_kind_ = edit_kind::vector;
 			popup_content_ = edit_vector_panels_[slot];
 			if (!begin_popup_edit(popup_content_, edit_cell_, cx,
-				cy + ch + 2.0f))
+				cy))
 			{
 				editing_ = false;
 				edit_kind_ = edit_kind::none;
@@ -2649,11 +2713,21 @@ namespace vgui_editor_kit {
 			edit_kind_ = edit_kind::text;
 			vgui_edit_set_text(edit_text_, edit_original_.c_str());
 			vgui_edit_set_readonly(edit_text_, 0);
-			vgui_widget_set_size(edit_text_,
-				std::max(140.0f, to_logical(widget_, cw)), 28.0f);
+			{
+				// 编辑器高度随内容行数增长（原位覆盖单元格，含换行与折行估算）。
+				std::size_t lines = 1;
+				for (char c : edit_original_)
+					if (c == '\n') ++lines;
+				const float logical_w = std::max(140.0f, to_logical(widget_, cw));
+				const std::size_t per_line = std::max<std::size_t>(10,
+					static_cast<std::size_t>(logical_w / 8.0f));
+				lines = std::max(lines, (edit_original_.size() + per_line - 1) / per_line);
+				const float height = std::min(140.0f, 28.0f + static_cast<float>(lines - 1) * 17.0f);
+				vgui_widget_set_size(edit_text_, logical_w, height);
+			}
 			popup_content_ = edit_text_;
 			if (!begin_popup_edit(popup_content_, edit_cell_, cx,
-				cy + ch + 2.0f))
+				cy))
 			{
 				editing_ = false;
 				edit_kind_ = edit_kind::none;
@@ -2971,6 +3045,8 @@ namespace vgui_editor_kit {
 		vgui_widget_set_id(edit_text_, "table_view.cell_text");
 		vgui_widget_set_size(edit_text_, 160, 28);
 		vgui_widget_set_font_size(edit_text_, 12);
+		// 单元格文本编辑支持多行：Enter 插入换行，Ctrl+Enter 提交（见 vgui_edit_key）。
+		vgui_edit_set_multiline(edit_text_, 1);
 		vgui_widget_on_event(edit_text_, &table_view::on_text_event, this);
 	}
 
@@ -3621,8 +3697,12 @@ namespace vgui_editor_kit {
 		}
 		const std::size_t count = std::min(state.column_widths.size(),
 			columns_.size());
+		// 批量直接赋值（逐列 set_column_width 各自 clamp_scroll 全量扫描，
+		// 大列数下是 O(n²)）；末尾已有统一 clamp_scroll。
 		for (std::size_t i = 0; i < count; ++i)
-			set_column_width(i, state.column_widths[i]);
+			columns_[i].width = std::max(state.column_widths[i], columns_[i].min_width);
+		if (count > 0)
+			column_prefix_dirty_ = true;
 
 		if (!state.sorts.empty())
 		{
@@ -3888,8 +3968,9 @@ namespace vgui_editor_kit {
 					if (!row_clip.visible() || top + row_height <= clip_y ||
 						top >= clip_y + clip_height)
 						continue;
-					const bool selected = selected_.valid() &&
-						selected_.row == row;
+					// 行头高亮覆盖整个选区行范围（Excel 式），不只是焦点行。
+					const bool selected = selection_.valid() &&
+						row >= selection_.first_row() && row <= selection_.last_row();
 					const bool hovered = hover_row_ == row;
 					if (selected)
 						ovg_tools::fill_rect(cb, vg, m.row_header_x, top,
@@ -3898,7 +3979,8 @@ namespace vgui_editor_kit {
 						ovg_tools::fill_rect(cb, vg, m.row_header_x, top,
 							m.row_header_width, row_height,
 							to_ovg(with_alpha(row_hover, 0x66)));
-					const std::string label = std::to_string(display + 1);
+					// 行号为源行坐标（过滤/排序后保持 Excel 式断号），而非显示序号。
+					const std::string label = std::to_string(row + 1);
 					draw_cell_text(widget, cb, vg, label, m.row_header_x, top,
 						m.row_header_width, row_height,
 						selected ? selection_text : row_text,
@@ -3983,9 +4065,10 @@ namespace vgui_editor_kit {
 				const float column_width = column_width_px(column_index);
 				const float cell_x = m.body_x +
 					column_screen_offset(column_index);
-				if (cell_x + column_width <= column_clip_x ||
-					cell_x >= column_clip_x + column_clip_width)
+				if (cell_x + column_width <= column_clip_x)
 					continue;
+				if (cell_x >= column_clip_x + column_clip_width)
+					break; // 本 pass 列的画面偏移单调递增，越界即可停
 
 				std::string text;
 				const bool is_edit_cell = editing_ &&
@@ -4468,6 +4551,7 @@ namespace vgui_editor_kit {
 					self->drag_thumb_offset_ = thumb_w * 0.5f;
 				self->dragging_hbar_ = true;
 				self->dragging_vbar_ = false;
+				self->drag_start_scroll_x_ = self->scroll_x_;
 				const float track_w = m.hbar_width - inset * 2.0f;
 				const float travel = std::max(0.0f, track_w - thumb_w);
 				if (travel > 0.0f)
@@ -4666,8 +4750,30 @@ namespace vgui_editor_kit {
 						const float pos = std::clamp(x - hbar_x -
 							inset - self->drag_thumb_offset_,
 							0.0f, travel);
-						self->set_scroll(pos / travel * self->max_scroll_x(),
-							self->scroll_y_);
+						float target_x = pos / travel * self->max_scroll_x();
+						if ((event->mods & VGUI_MOD_CTRL) != 0)
+						{
+							// Ctrl 细粒度：相对拖动起点的位移放慢 16 倍，
+							// 并吸附到列边界，使全量列下也能逐列停靠。
+							target_x = self->drag_start_scroll_x_ +
+								(target_x - self->drag_start_scroll_x_) * 0.0625f;
+							(void)self->column_offset(0); // 确保前缀缓存已建
+							const auto& pre = self->column_prefix_;
+							if (!pre.empty())
+							{
+								const auto it = std::upper_bound(pre.begin(), pre.end(), target_x);
+								if (it == pre.begin())
+									target_x = pre.front();
+								else if (it == pre.end())
+									target_x = pre.back();
+								else
+								{
+									const float hi = *it, lo = *(it - 1);
+									target_x = (target_x - lo <= hi - target_x) ? lo : hi;
+								}
+							}
+						}
+						self->set_scroll(target_x, self->scroll_y_);
 					}
 				}
 				return 1;
@@ -5002,7 +5108,10 @@ namespace vgui_editor_kit {
 				? self->extend_selection(target)
 				: self->select_cell(row, column);
 			if (ok)
+			{
 				self->scroll_to_row(row);
+				self->scroll_to_column((std::size_t)column);
+			}
 			return 1;
 		}
 
