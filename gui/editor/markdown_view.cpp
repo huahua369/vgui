@@ -314,6 +314,9 @@ namespace vgui_editor_kit {
 			float media_h = 0.0f;
 			float caption_y = 0.0f;
 			std::vector<float> column_widths;
+			/* Table layout: logical rows as (top relative to the block, height).
+			 * A row is taller than one line when a cell wraps within its column. */
+			std::vector<std::pair<float, float>> row_layout;
 		};
 
 		struct md_segment
@@ -1561,7 +1564,8 @@ namespace vgui_editor_kit {
 		md_line_box text_box(float logical, const md_style& style) const;
 		float line_height(float logical) const { return text_box(logical, {}).height(); }
 		std::vector<std::pair<int, int>> wrap(const md_block& block,
-			float max_width, const md_style& base) const;
+			int range_begin, int range_end, float max_width,
+			const md_style& base) const;
 		float segment_x(const md_block& block, const md_segment& segment,
 			int offset) const;
 
@@ -1676,10 +1680,12 @@ namespace vgui_editor_kit {
 	}
 
 	std::vector<std::pair<int, int>> markdown_view::impl::wrap(
-		const md_block& block, float max_width, const md_style& base) const
+		const md_block& block, int range_begin, int range_end, float max_width,
+		const md_style& base) const
 	{
 		const std::string& text = block.text;
-		const int length = (int)text.size();
+		range_begin = std::clamp(range_begin, 0, (int)text.size());
+		range_end = std::clamp(range_end, range_begin, (int)text.size());
 		max_width = std::max(1.0f, max_width);
 		auto range_width = [&](int start, int end)
 			{
@@ -1687,7 +1693,7 @@ namespace vgui_editor_kit {
 			};
 
 		std::vector<std::pair<int, int>> units;
-		for (int pos = 0; pos < length;)
+		for (int pos = range_begin; pos < range_end;)
 		{
 			int end = 0;
 			const uint32_t cp = utf8_decode(text, pos, &end);
@@ -1699,7 +1705,7 @@ namespace vgui_editor_kit {
 			const int next = end;
 			if (!is_wide_codepoint(cp))
 			{
-				while (end < length && !is_space_char(text[(std::size_t)end]))
+				while (end < range_end && !is_space_char(text[(std::size_t)end]))
 				{
 					int after = 0;
 					if (is_wide_codepoint(utf8_decode(text, end, &after)))
@@ -1751,7 +1757,7 @@ namespace vgui_editor_kit {
 			first = last + 1;
 		}
 		if (result.empty())
-			result.emplace_back(0, 0);
+			result.emplace_back(range_begin, range_begin);
 		return result;
 	}
 
@@ -1899,6 +1905,7 @@ namespace vgui_editor_kit {
 			block.media_w = block.media_h = 0.0f;
 			block.caption_y = 0.0f;
 			block.column_widths.clear();
+			block.row_layout.clear();
 
 			if (block.kind == md_block_kind::paragraph ||
 				block.kind == md_block_kind::heading ||
@@ -1935,7 +1942,7 @@ namespace vgui_editor_kit {
 					base.color = code_token_kind::text;
 
 				const float wrap_width = std::max(1.0f, width - text_indent);
-				const auto wrapped = wrap(block, wrap_width, base);
+				const auto wrapped = wrap(block, 0, (int)block.text.size(), wrap_width, base);
 				float line_y = 0.0f;
 				for (const auto& range : wrapped)
 				{
@@ -2023,40 +2030,69 @@ namespace vgui_editor_kit {
 				float row_y = 0.0f;
 				for (const md_table_row& row : block.rows)
 				{
-					md_line line;
-					line.block = index;
-					line.source_line = row.source_line;
-					line.y = row_y;
 					md_style base;
 					base.bold = row.header;
-					line.width = total;
-					float cell_x = 0.0f;
+					/* Wrap each cell inside its column: a cell narrower than its
+					 * text continues on the next visual line, cells stay top
+					 * aligned, and the logical row grows to the tallest cell. */
+					std::vector<std::vector<std::pair<int, int>>> wrapped_cells(columns);
+					std::size_t visual = 1;
 					for (std::size_t col = 0; col < columns; ++col)
 					{
-						const float col_w = block.column_widths[col];
-						if (col < row.cells.size())
+						if (col >= row.cells.size())
 						{
-							const md_cell& cell = row.cells[col];
-							const float text_w = measure(cell.text, cell.runs, 0,
-								(int)cell.text.size(), block.text_font, base);
-							const float inner = std::max(0.0f,
-								col_w - 2.0f * pad_x);
-							float tx = cell_x + std::min(pad_x, col_w);
-							const int align = col < block.column_align.size() ?
-								block.column_align[col] : 0;
-							if (align == 1)
-								tx += std::max(0.0f,
-									(inner - text_w) * 0.5f);
-							else if (align == 2)
-								tx += std::max(0.0f, inner - text_w);
-							append_runs(block, line, cell.offset,
-								cell.offset + (int)cell.text.size(),
-								tx, cell_x + col_w, base);
+							wrapped_cells[col].emplace_back(0, 0);
+							continue;
 						}
-						cell_x += col_w;
+						const md_cell& cell = row.cells[col];
+						const float inner = std::max(1.0f,
+							block.column_widths[col] - 2.0f * pad_x);
+						wrapped_cells[col] = wrap(block, cell.offset,
+							cell.offset + (int)cell.text.size(), inner, base);
+						visual = std::max(visual, wrapped_cells[col].size());
 					}
-					finish_line(line, block, base, pad_y);
-					row_y += lines.back().height;
+					const float row_top = row_y;
+					float sub_y = row_y + pad_y;
+					for (std::size_t sub = 0; sub < visual; ++sub)
+					{
+						md_line line;
+						line.block = index;
+						line.source_line = row.source_line;
+						line.y = sub_y;
+						line.width = total;
+						float cell_x = 0.0f;
+						for (std::size_t col = 0; col < columns; ++col)
+						{
+							const float col_w = block.column_widths[col];
+							if (sub < wrapped_cells[col].size())
+							{
+								const auto& range = wrapped_cells[col][sub];
+								if (range.first < range.second)
+								{
+									const float text_w = measure(block.text,
+										block.runs, range.first, range.second,
+										block.text_font, base);
+									const float inner = std::max(0.0f,
+										col_w - 2.0f * pad_x);
+									float tx = cell_x + std::min(pad_x, col_w);
+									const int align = col < block.column_align.size() ?
+										block.column_align[col] : 0;
+									if (align == 1)
+										tx += std::max(0.0f,
+											(inner - text_w) * 0.5f);
+									else if (align == 2)
+										tx += std::max(0.0f, inner - text_w);
+									append_runs(block, line, range.first,
+										range.second, tx, cell_x + col_w, base);
+								}
+							}
+							cell_x += col_w;
+						}
+						finish_line(line, block, base);
+						sub_y += lines.back().height;
+					}
+					row_y = sub_y + pad_y;
+					block.row_layout.emplace_back(row_top, row_y - row_top);
 				}
 				block.height = row_y;
 			}
@@ -2097,7 +2133,8 @@ namespace vgui_editor_kit {
 					md_style base;
 					base.color = code_token_kind::comment;
 					const float wrap_width = std::max(1.0f, width - block.media_x);
-					for (const auto& range : wrap(block, wrap_width, base))
+					for (const auto& range : wrap(block, 0, (int)block.text.size(),
+							 wrap_width, base))
 					{
 						md_line line;
 						line.block = index;
@@ -2480,14 +2517,16 @@ namespace vgui_editor_kit {
 			for (float col_w : block.column_widths)
 				table_w += col_w;
 			table_w = std::min(width, table_w);
-			if (block.line_count > 0)
-				ovg_tools::fill_rect(cb, vg, ox, top, table_w,
-					lines[(std::size_t)block.line_begin].height,
+			/* Shade/separators follow logical rows, which may span several
+			 * visual lines when a cell wraps. */
+			if (!block.row_layout.empty())
+				ovg_tools::fill_rect(cb, vg, ox, top + block.row_layout.front().first,
+					table_w, block.row_layout.front().second,
 					to_ovg(mix_color(bg, color_of(code_token_kind::text),
 						0.08f)));
-			for (int r = 1; r < block.line_count; ++r)
+			for (std::size_t r = 1; r < block.row_layout.size(); ++r)
 			{
-				const float row_y = top + lines[(std::size_t)(block.line_begin + r)].y;
+				const float row_y = top + block.row_layout[r].first;
 				ovg_tools::line(cb, vg, ox, row_y, ox + table_w, row_y,
 					to_ovg(with_alpha(border, 0x88)), std::max(1.0f, s));
 			}
@@ -3410,7 +3449,41 @@ namespace vgui_editor_kit {
 			if (from >= to)
 				continue;
 			std::string piece;
-			if (block.line_count > 0)
+			if (block.kind == md_block_kind::table)
+			{
+				/* Copy by logical row/cell, not by visual line: a wrapped cell
+				 * stays one tab-separated field however many lines it spans. */
+				bool first_row = true;
+				for (const md_table_row& row : block.rows)
+				{
+					std::string row_piece;
+					bool first_cell = true;
+					for (const md_cell& cell : row.cells)
+					{
+						const int cell_begin = cell.offset;
+						const int cell_end = cell.offset + (int)cell.text.size();
+						const int a = std::max(from, cell_begin);
+						const int b = std::min(to, cell_end);
+						const bool empty_cell = cell_begin == cell_end &&
+							cell_begin >= from && cell_begin < to;
+						if (a >= b && !empty_cell)
+							continue;
+						if (!first_cell)
+							row_piece.push_back('\t');
+						first_cell = false;
+						if (a < b)
+							row_piece.append(block.text, (std::size_t)a,
+								(std::size_t)(b - a));
+					}
+					if (first_cell)
+						continue;
+					if (!first_row)
+						piece.push_back('\n');
+					first_row = false;
+					piece += row_piece;
+				}
+			}
+			else if (block.line_count > 0)
 			{
 				int previous_end = -1;
 				bool first_piece = true;
