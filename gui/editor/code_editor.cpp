@@ -1332,11 +1332,13 @@ namespace vgui_editor_kit {
 		vgui_custom_set_event(editor_, &code_editor::on_event, this);
 		vgui_custom_set_clip_content(editor_, 1);
 
-		/* Hidden single-line editor used as the system-clipboard bridge. */
+		/* Hidden multiline editor used as the system-clipboard bridge: a
+		 * single-line sink would turn pasted line breaks and tabs into spaces. */
 		clipboard_sink_ = vgui_widget_add(root_, VGUI_EDIT, nullptr);
 		vgui_widget_set_id(clipboard_sink_, "code_editor_clipboard");
 		vgui_widget_set_size(clipboard_sink_, 1, 1);
 		vgui_widget_set_visible(clipboard_sink_, 0);
+		vgui_edit_set_multiline(clipboard_sink_, 1);
 
 		search_.set_text(find_query_);
 		update_find_visibility();

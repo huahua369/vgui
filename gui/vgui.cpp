@@ -8452,15 +8452,24 @@ static int vgui_edit_cut_impl(vgui_widget* w)
 }
 
 // Single line editors keep the text on one line: line breaks pasted from the
-// clipboard become spaces.  CR is always dropped so Windows clipboard text
-// (CRLF) does not leave stray characters in the editor.
+// clipboard become spaces (a CRLF pair collapses to one space via its LF).
+// Multiline editors keep the breaks: CR and CRLF are normalized to LF.
 static std::string vgui_edit_sanitize_paste(vgui_widget* w, const std::string& s)
 {
 	std::string out;
 	out.reserve(s.size());
-	for (char c : s)
+	for (std::size_t i = 0; i < s.size(); ++i)
 	{
-		if (c == '\r') continue;
+		const char c = s[i];
+		if (c == '\r')
+		{
+			if (w->multiline)
+			{
+				out.push_back('\n');
+				if (i + 1 < s.size() && s[i + 1] == '\n') ++i;
+			}
+			continue;
+		}
 		if (!w->multiline && (c == '\n' || c == '\t'))
 		{
 			out.push_back(' ');
