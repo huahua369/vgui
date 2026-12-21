@@ -2482,6 +2482,85 @@ namespace vgui_editor_kit {
 		clamp_scroll();
 	}
 
+	void table_view::set_boundary_expand_listener(boundary_expand_listener listener)
+	{
+		boundary_expand_listener_ = std::move(listener);
+	}
+
+	bool table_view::scroll_step_by(int drow, int dcol)
+	{
+		if (!widget_ || columns_.empty() || display_row_count() == 0)
+			return false;
+		const float old_x = scroll_x_;
+		const float old_y = scroll_y_;
+		float new_x = scroll_x_;
+		float new_y = scroll_y_;
+		if (dcol > 0)
+		{
+			int left = column_at_view(frozen_width_px());
+			if (left < 0)
+				left = (int)columns_.size() - 1;
+			const std::size_t target = (std::size_t)left + 1;
+			// 目标列偏移超过最大滚动值（已生成区右缘）时先请宿主扩容，直到可达。
+			while (true)
+			{
+				if (target >= columns_.size())
+				{
+					if (!boundary_expand_listener_ ||
+						!boundary_expand_listener_(boundary_direction::right))
+						return false;
+					continue;
+				}
+				new_x = column_offset(target) - frozen_width_px();
+				if (new_x <= max_scroll_x() + 0.5f)
+					break;
+				if (!boundary_expand_listener_ ||
+					!boundary_expand_listener_(boundary_direction::right))
+					break; // 扩不动了：钳制到最大滚动值（仍算移动）
+			}
+		}
+		else if (dcol < 0)
+		{
+			const int left = column_at_view(frozen_width_px());
+			if (left <= 0)
+				return false;
+			new_x = column_offset((std::size_t)left - 1) - frozen_width_px();
+		}
+		if (drow > 0)
+		{
+			const std::size_t head = row_at_view(frozen_height_px());
+			const std::size_t target = head == kNoRow ? display_row_count() - 1 : head + 1;
+			while (true)
+			{
+				if (target >= display_row_count())
+				{
+					if (!boundary_expand_listener_ ||
+						!boundary_expand_listener_(boundary_direction::down))
+						return false;
+					continue;
+				}
+				new_y = (float)target * row_height_px() - frozen_height_px();
+				if (new_y <= max_scroll_y() + 0.5f)
+					break;
+				if (!boundary_expand_listener_ ||
+					!boundary_expand_listener_(boundary_direction::down))
+					break;
+			}
+		}
+		else if (drow < 0)
+		{
+			const std::size_t head = row_at_view(frozen_height_px());
+			if (head == kNoRow || head == 0)
+				return false;
+			new_y = (float)(head - 1) * row_height_px() - frozen_height_px();
+		}
+		set_scroll(new_x, new_y);
+		const bool moved = scroll_x_ != old_x || scroll_y_ != old_y;
+		if (moved && widget_)
+			vgui_widget_mark_dirty(widget_);
+		return moved;
+	}
+
 	void table_view::set_row_height(float height)
 	{
 		if (height <= 0.0f || !std::isfinite(height))
@@ -4383,56 +4462,89 @@ namespace vgui_editor_kit {
 		const float radius = 3.0f * scale;
 		const float min_thumb = kScrollbarMinThumb * scale;
 
+		const float arrow_v = m.vertical_scrollbar && m.vbar_height > 0.0f
+			? std::min(std::max(m.vbar_width, 14.0f * scale), m.vbar_height * 0.25f) : 0.0f;
+		const float arrow_h = m.horizontal_scrollbar && m.hbar_width > 0.0f
+			? std::min(std::max(m.hbar_height, 14.0f * scale), m.hbar_width * 0.25f) : 0.0f;
+		const vgui_color arrow_bg = theme.button_bg ? theme.button_bg : 0xFF2A3038u;
+		const vgui_color arrow_fg = theme.text ? theme.text : 0xFFD8DEE9u;
+
 		if (m.vertical_scrollbar && m.vbar_height > 0.0f)
 		{
 			ovg_tools::fill_round_rect(cb, vg, m.vbar_x + inset,
-				m.vbar_y + inset,
+				m.vbar_y + arrow_v + inset,
 				std::max(1.0f, m.vbar_width - inset * 2.0f),
-				std::max(1.0f, m.vbar_height - inset * 2.0f),
+				std::max(1.0f, m.vbar_height - arrow_v * 2.0f - inset * 2.0f),
 				radius, to_ovg(track));
 			const float range = max_scroll_y();
 			if (range > 0.0f)
 			{
-				const float track_h = m.vbar_height - inset * 2.0f;
+				const float track_h = m.vbar_height - arrow_v * 2.0f - inset * 2.0f;
 				const float ratio = std::clamp((m.body_height - m.frozen_height) /
 					std::max(1.0f, m.rows_height - m.frozen_height),
 					0.0f, 1.0f);
 				const float thumb_h = std::max(min_thumb,
 					track_h * ratio);
 				const float travel = std::max(0.0f, track_h - thumb_h);
-				const float thumb_y = m.vbar_y + inset +
+				const float thumb_y = m.vbar_y + arrow_v + inset +
 					travel * std::clamp(scroll_y_ / range, 0.0f, 1.0f);
 				ovg_tools::fill_round_rect(cb, vg,
 					m.vbar_x + inset, thumb_y,
 					std::max(1.0f, m.vbar_width - inset * 2.0f),
 					std::min(thumb_h, track_h), radius, to_ovg(thumb));
 			}
+			if (arrow_v > inset * 2.0f)
+			{
+				const float bw = std::max(1.0f, m.vbar_width - inset * 2.0f);
+				ovg_tools::fill_round_rect(cb, vg, m.vbar_x + inset, m.vbar_y + inset,
+					bw, arrow_v - inset * 2.0f, radius, to_ovg(arrow_bg));
+				ovg_tools::fill_round_rect(cb, vg, m.vbar_x + inset,
+					m.vbar_y + m.vbar_height - arrow_v + inset,
+					bw, arrow_v - inset * 2.0f, radius, to_ovg(arrow_bg));
+				ovg_tools::tri_glyph(cb, vg, m.vbar_x + m.vbar_width * 0.5f,
+					m.vbar_y + arrow_v * 0.5f, 4.5f * scale, 3, to_ovg(arrow_fg));
+				ovg_tools::tri_glyph(cb, vg, m.vbar_x + m.vbar_width * 0.5f,
+					m.vbar_y + m.vbar_height - arrow_v * 0.5f, 4.5f * scale, 1, to_ovg(arrow_fg));
+			}
 		}
 
 		if (m.horizontal_scrollbar && m.hbar_width > 0.0f)
 		{
-			ovg_tools::fill_round_rect(cb, vg, m.hbar_x + inset,
+			ovg_tools::fill_round_rect(cb, vg, m.hbar_x + arrow_h + inset,
 				m.hbar_y + inset,
-				std::max(1.0f, m.hbar_width - inset * 2.0f),
+				std::max(1.0f, m.hbar_width - arrow_h * 2.0f - inset * 2.0f),
 				std::max(1.0f, m.hbar_height - inset * 2.0f),
 				radius, to_ovg(track));
 			const float range = max_scroll_x();
 			if (range > 0.0f)
 			{
-				const float track_w = m.hbar_width - inset * 2.0f;
+				const float track_w = m.hbar_width - arrow_h * 2.0f - inset * 2.0f;
 				const float ratio = std::clamp((m.body_width - m.frozen_width) /
 					std::max(1.0f, m.columns_width - m.frozen_width),
 					0.0f, 1.0f);
 				const float thumb_w = std::max(min_thumb,
 					track_w * ratio);
 				const float travel = std::max(0.0f, track_w - thumb_w);
-				const float thumb_x = m.hbar_x + inset +
+				const float thumb_x = m.hbar_x + arrow_h + inset +
 					travel * std::clamp(scroll_x_ / range, 0.0f, 1.0f);
 				ovg_tools::fill_round_rect(cb, vg, thumb_x,
 					m.hbar_y + inset,
 					std::min(thumb_w, track_w),
 					std::max(1.0f, m.hbar_height - inset * 2.0f),
 					radius, to_ovg(thumb));
+			}
+			if (arrow_h > inset * 2.0f)
+			{
+				const float bh = std::max(1.0f, m.hbar_height - inset * 2.0f);
+				ovg_tools::fill_round_rect(cb, vg, m.hbar_x + inset, m.hbar_y + inset,
+					arrow_h - inset * 2.0f, bh, radius, to_ovg(arrow_bg));
+				ovg_tools::fill_round_rect(cb, vg,
+					m.hbar_x + m.hbar_width - arrow_h + inset, m.hbar_y + inset,
+					arrow_h - inset * 2.0f, bh, radius, to_ovg(arrow_bg));
+				ovg_tools::tri_glyph(cb, vg, m.hbar_x + arrow_h * 0.5f,
+					m.hbar_y + m.hbar_height * 0.5f, 4.5f * scale, 2, to_ovg(arrow_fg));
+				ovg_tools::tri_glyph(cb, vg, m.hbar_x + m.hbar_width - arrow_h * 0.5f,
+					m.hbar_y + m.hbar_height * 0.5f, 4.5f * scale, 0, to_ovg(arrow_fg));
 			}
 		}
 	}
@@ -4467,6 +4579,11 @@ namespace vgui_editor_kit {
 		const float vbar_y = m.vbar_y - m.y;
 		const float hbar_x = m.hbar_x - m.x;
 		const float hbar_y = m.hbar_y - m.y;
+		// 滚动条两端方向按钮尺寸（与 draw_scrollbars 同公式）。
+		const float arrow_v = m.vertical_scrollbar
+			? std::min(std::max(m.vbar_width, 14.0f * scale), m.vbar_height * 0.25f) : 0.0f;
+		const float arrow_h = m.horizontal_scrollbar
+			? std::min(std::max(m.hbar_height, 14.0f * scale), m.hbar_width * 0.25f) : 0.0f;
 
 		auto vbar_thumb = [&](float* thumb_y, float* thumb_h) {
 			*thumb_y = vbar_y;
@@ -4476,13 +4593,13 @@ namespace vgui_editor_kit {
 			const float range = self->max_scroll_y();
 			if (range <= 0.0f)
 				return false;
-			const float track_h = m.vbar_height - inset * 2.0f;
+			const float track_h = m.vbar_height - arrow_v * 2.0f - inset * 2.0f;
 			const float ratio = std::clamp((m.body_height - m.frozen_height) /
 				std::max(1.0f, m.rows_height - m.frozen_height), 0.0f, 1.0f);
 			const float h = std::min(track_h, std::max(min_thumb,
 				track_h * ratio));
 			const float travel = std::max(0.0f, track_h - h);
-			*thumb_y = vbar_y + inset +
+			*thumb_y = vbar_y + arrow_v + inset +
 				travel * std::clamp(self->scroll_y_ / range, 0.0f, 1.0f);
 			*thumb_h = h;
 			return true;
@@ -4495,17 +4612,19 @@ namespace vgui_editor_kit {
 			const float range = self->max_scroll_x();
 			if (range <= 0.0f)
 				return false;
-			const float track_w = m.hbar_width - inset * 2.0f;
+			const float track_w = m.hbar_width - arrow_h * 2.0f - inset * 2.0f;
 			const float ratio = std::clamp((m.body_width - m.frozen_width) /
 				std::max(1.0f, m.columns_width - m.frozen_width), 0.0f, 1.0f);
 			const float w = std::min(track_w, std::max(min_thumb,
 				track_w * ratio));
 			const float travel = std::max(0.0f, track_w - w);
-			*thumb_x = hbar_x + inset +
+			*thumb_x = hbar_x + arrow_h + inset +
 				travel * std::clamp(self->scroll_x_ / range, 0.0f, 1.0f);
 			*thumb_w = w;
 			return true;
 		};
+
+		// 滚动条方向按钮：只滚动视图（不移动选区），滚出生成范围时先请宿主扩容。
 
 		switch (event->type)
 		{
@@ -4517,6 +4636,16 @@ namespace vgui_editor_kit {
 				x < vbar_x + m.vbar_width && y >= vbar_y &&
 				y < vbar_y + m.vbar_height)
 			{
+				if (arrow_v > 0.0f && y < vbar_y + arrow_v)
+				{
+					self->scroll_step_by(-1, 0);
+					return 1;
+				}
+				if (arrow_v > 0.0f && y >= vbar_y + m.vbar_height - arrow_v)
+				{
+					self->scroll_step_by(1, 0);
+					return 1;
+				}
 				float thumb_y = 0.0f, thumb_h = 0.0f;
 				if (!vbar_thumb(&thumb_y, &thumb_h))
 					return 1;
@@ -4526,11 +4655,11 @@ namespace vgui_editor_kit {
 					self->drag_thumb_offset_ = thumb_h * 0.5f;
 				self->dragging_vbar_ = true;
 				self->dragging_hbar_ = false;
-				const float track_h = m.vbar_height - inset * 2.0f;
+				const float track_h = m.vbar_height - arrow_v * 2.0f - inset * 2.0f;
 				const float travel = std::max(0.0f, track_h - thumb_h);
 				if (travel > 0.0f)
 				{
-					const float pos = std::clamp(y - vbar_y -
+					const float pos = std::clamp(y - vbar_y - arrow_v -
 						inset - self->drag_thumb_offset_,
 						0.0f, travel);
 					self->set_scroll(self->scroll_x_,
@@ -4542,6 +4671,16 @@ namespace vgui_editor_kit {
 				x < hbar_x + m.hbar_width && y >= hbar_y &&
 				y < hbar_y + m.hbar_height)
 			{
+				if (arrow_h > 0.0f && x < hbar_x + arrow_h)
+				{
+					self->scroll_step_by(0, -1);
+					return 1;
+				}
+				if (arrow_h > 0.0f && x >= hbar_x + m.hbar_width - arrow_h)
+				{
+					self->scroll_step_by(0, 1);
+					return 1;
+				}
 				float thumb_x = 0.0f, thumb_w = 0.0f;
 				if (!hbar_thumb(&thumb_x, &thumb_w))
 					return 1;
@@ -4552,11 +4691,11 @@ namespace vgui_editor_kit {
 				self->dragging_hbar_ = true;
 				self->dragging_vbar_ = false;
 				self->drag_start_scroll_x_ = self->scroll_x_;
-				const float track_w = m.hbar_width - inset * 2.0f;
+				const float track_w = m.hbar_width - arrow_h * 2.0f - inset * 2.0f;
 				const float travel = std::max(0.0f, track_w - thumb_w);
 				if (travel > 0.0f)
 				{
-					const float pos = std::clamp(x - hbar_x -
+					const float pos = std::clamp(x - hbar_x - arrow_h -
 						inset - self->drag_thumb_offset_,
 						0.0f, travel);
 					self->set_scroll(pos / travel * self->max_scroll_x(),
@@ -4723,12 +4862,12 @@ namespace vgui_editor_kit {
 				float thumb_y = 0.0f, thumb_h = 0.0f;
 				if (vbar_thumb(&thumb_y, &thumb_h))
 				{
-					const float track_h = m.vbar_height -
+					const float track_h = m.vbar_height - arrow_v * 2.0f -
 						inset * 2.0f;
 					const float travel = std::max(0.0f, track_h - thumb_h);
 					if (travel > 0.0f)
 					{
-						const float pos = std::clamp(y - vbar_y -
+						const float pos = std::clamp(y - vbar_y - arrow_v -
 							inset - self->drag_thumb_offset_,
 							0.0f, travel);
 						self->set_scroll(self->scroll_x_,
@@ -4742,12 +4881,12 @@ namespace vgui_editor_kit {
 				float thumb_x = 0.0f, thumb_w = 0.0f;
 				if (hbar_thumb(&thumb_x, &thumb_w))
 				{
-					const float track_w = m.hbar_width -
+					const float track_w = m.hbar_width - arrow_h * 2.0f -
 						inset * 2.0f;
 					const float travel = std::max(0.0f, track_w - thumb_w);
 					if (travel > 0.0f)
 					{
-						const float pos = std::clamp(x - hbar_x -
+						const float pos = std::clamp(x - hbar_x - arrow_h -
 							inset - self->drag_thumb_offset_,
 							0.0f, travel);
 						float target_x = pos / travel * self->max_scroll_x();
@@ -4969,14 +5108,32 @@ namespace vgui_editor_kit {
 			{
 				const float delta = event->wheel_x != 0.0f
 					? event->wheel_x : event->wheel_y;
-				self->set_scroll(self->scroll_x_ - delta * 48.0f * scale,
-					self->scroll_y_);
+				float target_x = self->scroll_x_ - delta * 48.0f * scale;
+				// 向右滚出已生成列时先请宿主扩容（循环直到目标可达或宿主不再扩）。
+				while (target_x > self->max_scroll_x() && delta < 0.0f &&
+					self->boundary_expand_listener_)
+				{
+					const float before_max = self->max_scroll_x();
+					if (!self->boundary_expand_listener_(boundary_direction::right) ||
+						self->max_scroll_x() <= before_max)
+						break;
+				}
+				self->set_scroll(target_x, self->scroll_y_);
 			}
 			else
 			{
-				self->set_scroll(self->scroll_x_,
-					self->scroll_y_ - event->wheel_y *
-					self->row_height_px() * 3.0f);
+				float target_y = self->scroll_y_ - event->wheel_y *
+					self->row_height_px() * 3.0f;
+				// 向下滚出已生成行时先请宿主扩容（循环直到目标可达或宿主不再扩）。
+				while (target_y > self->max_scroll_y() && event->wheel_y < 0.0f &&
+					self->boundary_expand_listener_)
+				{
+					const float before_max = self->max_scroll_y();
+					if (!self->boundary_expand_listener_(boundary_direction::down) ||
+						self->max_scroll_y() <= before_max)
+						break;
+				}
+				self->set_scroll(self->scroll_x_, target_y);
 			}
 			return 1;
 

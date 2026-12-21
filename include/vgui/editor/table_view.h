@@ -576,6 +576,13 @@ namespace vgui_editor_kit {
 		bool show_row_header() const noexcept { return show_row_header_; }
 		/* 横向滚动到指定列可见（键盘左右导航与程序化跳转用）。 */
 		void scroll_to_column(std::size_t column);
+		/* 滚动条箭头步进（只滚视图，不动选区）：drow/dcol 各取 -1/0/1。
+		 * 向右/向下滚出已生成范围时先回调边界扩展监听，宿主扩容后继续滚动；
+		 * 无监听或扩容后仍无内容时停在边缘。返回是否实际移动。 */
+		bool scroll_step_by(int drow, int dcol);
+		enum class boundary_direction { left, up, right, down };
+		using boundary_expand_listener = std::function<bool(boundary_direction)>;
+		void set_boundary_expand_listener(boundary_expand_listener listener);
 		float header_height() const noexcept;
 
 		/* ---- editing --------------------------------------------------- */
@@ -815,6 +822,7 @@ namespace vgui_editor_kit {
 
 		float row_height_ = 24.0f;
 		bool show_row_header_ = false;
+		boundary_expand_listener boundary_expand_listener_;
 		float scroll_x_ = 0.0f;
 		float scroll_y_ = 0.0f;
 		std::size_t hover_row_ = static_cast<std::size_t>(-1);
