@@ -241,6 +241,9 @@ namespace vgui_editor_kit {
 		std::function<std::string(std::size_t row, const std::string& column)>
 			cell_text;
 		std::function<object_id(std::size_t row)> row_id;
+		/* Optional per-row height in logical units (0 = widget default
+		 * row height). Variable heights use a display-row prefix cache. */
+		std::function<float(std::size_t row)> row_height_for_row;
 		/* Optional hidden-row predicate (source coordinates). Hidden rows are
 		 * excluded from the display projection like filtered rows; their
 		 * row numbers keep source coordinates (gaps). */
@@ -598,6 +601,12 @@ namespace vgui_editor_kit {
 		enum class boundary_direction { left, up, right, down };
 		using boundary_expand_listener = std::function<bool(boundary_direction)>;
 		void set_boundary_expand_listener(boundary_expand_listener listener);
+		/* Row-header bottom-edge drag commits a new logical height. */
+		using row_resize_listener = std::function<void(std::size_t source_row, float new_height)>;
+		void set_row_resize_listener(row_resize_listener listener);
+		/* Forwards an event through the widget handler (embedding hosts and
+		 * tests without a real pointer). Coords are widget-local. */
+		int dispatch_event(const vgui_event* event);
 		float header_height() const noexcept;
 
 		/* ---- editing --------------------------------------------------- */
@@ -837,6 +846,18 @@ namespace vgui_editor_kit {
 
 		float row_height_ = 24.0f;
 		bool show_row_header_ = false;
+		/* 显示行前缀和缓存（行高可变时偏移/命中/范围全走前缀）。 */
+		mutable std::vector<float> row_prefix_;
+		mutable float row_prefix_scale_ = 0.0f;
+		mutable bool row_prefix_dirty_ = true;
+		row_resize_listener row_resize_listener_;
+		bool resizing_row_ = false;
+		std::size_t resize_row_source_ = 0;
+		float resize_start_y_ = 0.0f;
+		float resize_start_height_ = 0.0f;
+		float drag_row_height_override_ = 0.0f; // 拖拽预览的逻辑行高（0 = 无）
+		void ensure_row_prefix() const;
+		float row_height_px_for_display(std::size_t display) const;
 		bool has_hidden_rows_ = false;
 		boundary_expand_listener boundary_expand_listener_;
 		float scroll_x_ = 0.0f;

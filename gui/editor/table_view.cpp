@@ -981,21 +981,25 @@ namespace vgui_editor_kit {
 	table_row_range table_view::visible_row_range() const noexcept
 	{
 		layout_metrics m = metrics();
-		const float row_height = row_height_px();
 		const std::size_t shown_rows = display_row_count();
 		const float scroll_height = std::max(0.0f,
 			m.body_height - m.frozen_height);
-		if (scroll_height <= 0.0f || row_height <= 0.0f ||
-			shown_rows <= frozen_rows_)
+		if (scroll_height <= 0.0f || shown_rows <= frozen_rows_)
 			return {};
-		const std::size_t scroll_first = (std::size_t)std::max(0.0f,
-			std::floor(scroll_y_ / row_height));
-		const std::size_t first = frozen_rows_ + scroll_first;
+		ensure_row_prefix();
+		const float content_start = scroll_y_ + m.frozen_height;
+		const auto first_it = std::upper_bound(row_prefix_.begin(), row_prefix_.end(), content_start);
+		std::size_t first = first_it == row_prefix_.begin()
+			? frozen_rows_
+			: static_cast<std::size_t>(first_it - row_prefix_.begin() - 1);
+		first = std::max(first, frozen_rows_);
 		if (first >= shown_rows)
 			return {};
-		const float visible_height = scroll_height;
-		std::size_t count = (std::size_t)std::max(1.0f,
-			std::ceil((scroll_y_ + visible_height) / row_height)) - scroll_first;
+		const float content_end = content_start + scroll_height;
+		const auto end_it = std::lower_bound(row_prefix_.begin() + (std::ptrdiff_t)first,
+			row_prefix_.end(), content_end);
+		std::size_t count = static_cast<std::size_t>(end_it - row_prefix_.begin()) - first;
+		count = std::max<std::size_t>(count, 1);
 		count = std::min(count, shown_rows - first);
 		return { first, count };
 	}
@@ -1258,6 +1262,7 @@ namespace vgui_editor_kit {
 
 	void table_view::rebuild_display()
 	{
+		row_prefix_dirty_ = true;
 		display_.clear();
 		const bool filtering = !filter_text_.empty();
 		has_hidden_rows_ = false;
@@ -1628,7 +1633,10 @@ namespace vgui_editor_kit {
 		float* x, float* y, float* width, float* height) const
 	{
 		const float scale = ui_scale();
-		const float rowh = row_height_px();
+		ensure_row_prefix();
+		auto row_top_px = [&](std::size_t display) {
+			return row_prefix_[std::min(display, display_row_count())];
+		};
 		const bool anchored = drawing.anchor_from.valid() &&
 			drawing.anchor_to.valid();
 
@@ -1644,11 +1652,11 @@ namespace vgui_editor_kit {
 				return false;
 			left = column_offset((std::size_t)drawing.anchor_from.column) +
 				drawing.from_dx * scale;
-			top = (float)from_display * rowh + drawing.from_dy * scale;
+			top = row_top_px((std::size_t)from_display) + drawing.from_dy * scale;
 			right = column_offset((std::size_t)drawing.anchor_to.column) +
 				column_width_px((std::size_t)drawing.anchor_to.column) +
 				drawing.to_dx * scale;
-			bottom = (float)(to_display + 1) * rowh + drawing.to_dy * scale;
+			bottom = row_top_px((std::size_t)to_display + 1) + drawing.to_dy * scale;
 			if (right < left) std::swap(left, right);
 			if (bottom < top) std::swap(top, bottom);
 		}
@@ -2233,6 +2241,50 @@ namespace vgui_editor_kit {
 		return std::max(1.0f, row_height_ * ui_scale());
 	}
 
+	void table_view::ensure_row_prefix() const
+	{
+		const float scale = ui_scale();
+		const std::size_t count = display_row_count();
+		if (!row_prefix_dirty_ && row_prefix_scale_ == scale &&
+			row_prefix_.size() == count + 1)
+			return;
+		row_prefix_.assign(count + 1, 0.0f);
+		for (std::size_t d = 0; d < count; ++d)
+		{
+			const std::size_t src = source_row_at(d);
+			float logical = row_height_;
+			if (resizing_row_ && src == resize_row_source_ && drag_row_height_override_ > 0.0f)
+				logical = drag_row_height_override_;
+			else if (source_.row_height_for_row)
+			{
+				const float custom = source_.row_height_for_row(src);
+				if (custom > 0.0f && std::isfinite(custom))
+					logical = custom;
+			}
+			row_prefix_[d + 1] = row_prefix_[d] + std::max(1.0f, logical * scale);
+		}
+		row_prefix_scale_ = scale;
+		row_prefix_dirty_ = false;
+	}
+
+	float table_view::row_height_px_for_display(std::size_t display) const
+	{
+		ensure_row_prefix();
+		if (display >= display_row_count())
+			return row_height_px();
+		return row_prefix_[display + 1] - row_prefix_[display];
+	}
+
+	void table_view::set_row_resize_listener(row_resize_listener listener)
+	{
+		row_resize_listener_ = std::move(listener);
+	}
+
+	int table_view::dispatch_event(const vgui_event* event)
+	{
+		return widget_ && event ? on_event(widget_, event, this) : 0;
+	}
+
 	float table_view::frozen_width_px() const
 	{
 		float width = 0.0f;
@@ -2244,8 +2296,8 @@ namespace vgui_editor_kit {
 
 	float table_view::frozen_height_px() const
 	{
-		return (float)std::min(frozen_rows_, display_row_count()) *
-			row_height_px();
+		ensure_row_prefix();
+		return row_prefix_[std::min(frozen_rows_, display_row_count())];
 	}
 
 	float table_view::column_screen_offset(std::size_t column) const
@@ -2256,7 +2308,8 @@ namespace vgui_editor_kit {
 
 	float table_view::display_row_screen_offset(std::size_t row) const
 	{
-		const float offset = (float)row * row_height_px();
+		ensure_row_prefix();
+		const float offset = row_prefix_[std::min(row, display_row_count())];
 		return row < frozen_rows_ ? offset : offset - scroll_y_;
 	}
 
@@ -2302,7 +2355,8 @@ namespace vgui_editor_kit {
 		m.columns_width = 0.0f;
 		for (std::size_t i = 0; i < columns_.size(); ++i)
 			m.columns_width += column_width_px(i);
-		m.rows_height = (float)display_row_count() * row_height_px();
+		ensure_row_prefix();
+		m.rows_height = row_prefix_.empty() ? 0.0f : row_prefix_.back();
 		m.frozen_width = std::min(frozen_width_px(), m.body_width);
 		m.frozen_height = std::min(frozen_height_px(), m.body_height);
 
@@ -2382,10 +2436,13 @@ namespace vgui_editor_kit {
 
 	std::size_t table_view::row_at(float content_y) const
 	{
-		const float row_height = row_height_px();
-		if (row_height <= 0.0f || content_y < 0.0f)
+		if (content_y < 0.0f)
 			return kNoRow;
-		const std::size_t row = (std::size_t)std::floor(content_y / row_height);
+		ensure_row_prefix();
+		const auto it = std::upper_bound(row_prefix_.begin(), row_prefix_.end(), content_y);
+		if (it == row_prefix_.begin())
+			return kNoRow;
+		const std::size_t row = static_cast<std::size_t>(it - row_prefix_.begin() - 1);
 		return row < display_row_count() ? row : kNoRow;
 	}
 
@@ -2423,7 +2480,7 @@ namespace vgui_editor_kit {
 		if (width)
 			*width = column_width_px((std::size_t)column);
 		if (height)
-			*height = row_height_px();
+			*height = row_height_px_for_display((std::size_t)display);
 		return true;
 	}
 
@@ -2491,11 +2548,12 @@ namespace vgui_editor_kit {
 		if (display < 0)
 			return;
 		const layout_metrics m = metrics();
-		const float row_height = row_height_px();
 		if ((std::size_t)display < frozen_rows_)
 			return;
-		const float top = (float)(display - (int)frozen_rows_) * row_height;
-		const float bottom = top + row_height;
+		ensure_row_prefix();
+		const float frozen_h = row_prefix_[std::min(frozen_rows_, display_row_count())];
+		const float top = row_prefix_[(std::size_t)display] - frozen_h;
+		const float bottom = top + row_height_px_for_display((std::size_t)display);
 		if (top < scroll_y_)
 			scroll_y_ = top;
 		else if (bottom > scroll_y_ + m.body_height - m.frozen_height)
@@ -2575,7 +2633,8 @@ namespace vgui_editor_kit {
 						return false;
 					continue;
 				}
-				new_y = (float)target * row_height_px() - frozen_height_px();
+				ensure_row_prefix();
+				new_y = row_prefix_[std::min(target, display_row_count())] - frozen_height_px();
 				if (new_y <= max_scroll_y() + 0.5f)
 					break;
 				if (!boundary_expand_listener_ ||
@@ -2588,7 +2647,8 @@ namespace vgui_editor_kit {
 			const std::size_t head = row_at_view(frozen_height_px());
 			if (head == kNoRow || head == 0)
 				return false;
-			new_y = (float)(head - 1) * row_height_px() - frozen_height_px();
+			ensure_row_prefix();
+			new_y = row_prefix_[std::min(head - 1, display_row_count())] - frozen_height_px();
 		}
 		set_scroll(new_x, new_y);
 		const bool moved = scroll_x_ != old_x || scroll_y_ != old_y;
@@ -2602,6 +2662,7 @@ namespace vgui_editor_kit {
 		if (height <= 0.0f || !std::isfinite(height))
 			return;
 		row_height_ = height;
+		row_prefix_dirty_ = true;
 		clamp_scroll();
 	}
 
@@ -4049,10 +4110,15 @@ namespace vgui_editor_kit {
 		const vgui_color accent = theme.accent ? theme.accent : 0xFF409EFFu;
 		const uint32_t grid_color = to_ovg(with_alpha(border, 0x55));
 		const table_row_range visible = visible_row_range();
-		const float row_height = row_height_px();
 		const float scale = ui_scale();
-		const std::size_t frozen_visible_count = std::min(frozen_rows_,
-			(std::size_t)std::ceil(m.frozen_height / row_height));
+		ensure_row_prefix();
+		std::size_t frozen_visible_count = frozen_rows_;
+		{
+			const auto it = std::upper_bound(row_prefix_.begin(), row_prefix_.end(), m.frozen_height);
+			std::size_t fitting = static_cast<std::size_t>(it - row_prefix_.begin());
+			if (fitting > 0 && row_prefix_[fitting - 1] >= m.frozen_height) --fitting;
+			frozen_visible_count = std::min(frozen_visible_count, fitting);
+		}
 		std::vector<std::size_t> visible_rows;
 		visible_rows.reserve(frozen_visible_count + visible.count);
 		for (std::size_t display = 0; display < frozen_visible_count; ++display)
@@ -4073,6 +4139,7 @@ namespace vgui_editor_kit {
 				for (std::size_t display : visible_rows)
 				{
 					const std::size_t row = source_row_at(display);
+					const float row_height = row_height_px_for_display(display);
 					const float top = m.body_y +
 						display_row_screen_offset(display);
 					const bool frozen_row = display < frozen_rows_;
@@ -4115,6 +4182,7 @@ namespace vgui_editor_kit {
 		for (std::size_t display : visible_rows)
 		{
 			const std::size_t row = source_row_at(display);
+			const float row_height = row_height_px_for_display(display);
 			const float top = m.body_y + display_row_screen_offset(display);
 			const bool frozen_row = display < frozen_rows_;
 			const float row_clip_y = m.body_y +
@@ -4379,11 +4447,12 @@ namespace vgui_editor_kit {
 				VG_LINE_CAP_BUTT);
 		if (row_drag_active_)
 		{
-			const float row_height = row_height_px();
+			ensure_row_prefix();
+			const std::size_t slot = std::min(row_drag_slot_, display_row_count());
 			const float line_y = m.body_y + (row_drag_slot_ <= frozen_rows_
-				? (float)row_drag_slot_ * row_height
-				: m.frozen_height + (float)(row_drag_slot_ - frozen_rows_) *
-					row_height - scroll_y_);
+				? row_prefix_[slot]
+				: m.frozen_height + (row_prefix_[slot] -
+					row_prefix_[std::min(frozen_rows_, display_row_count())]) - scroll_y_);
 			const float y = std::clamp(line_y, m.body_y,
 				m.body_y + m.body_height);
 			ovg_tools::line(cb, vg, m.row_header_x, y,
@@ -4807,6 +4876,39 @@ namespace vgui_editor_kit {
 			}
 			if (y < m.header_height + m.body_height)
 			{
+				/* 行头下边框拖拽改行高优先于行拖拽重排。正点边框线时
+				 * row_at_view 返回下一行，须同时检查上一行的下边。 */
+				if (m.row_header_width > 0.0f && x >= 0.0f && x < m.row_header_width)
+				{
+					const std::size_t display = self->row_at_view(
+						y - m.header_height);
+					const std::size_t candidates[2] = { display,
+						display != kNoRow && display > 0 ? display - 1 : kNoRow };
+					for (std::size_t candidate : candidates)
+					{
+						if (candidate == kNoRow)
+							continue;
+						const float bottom = self->display_row_screen_offset(candidate) +
+							self->row_height_px_for_display(candidate);
+						if (std::fabs((y - m.header_height) - bottom) > 4.0f * scale)
+							continue;
+						self->resizing_row_ = true;
+						self->resize_row_source_ = self->source_row_at(candidate);
+						self->resize_start_y_ = y;
+						float logical = self->row_height_;
+						if (self->source_.row_height_for_row)
+						{
+							const float custom = self->source_.row_height_for_row(
+								self->resize_row_source_);
+							if (custom > 0.0f && std::isfinite(custom))
+								logical = custom;
+						}
+						self->resize_start_height_ = logical;
+						self->drag_row_height_override_ = logical;
+						vgui_widget_set_cursor(widget, VGUI_CURSOR_SIZE_V);
+						return 1;
+					}
+				}
 				if (self->can_reorder_rows() && m.row_header_width > 0.0f &&
 					x >= 0.0f && x < m.row_header_width)
 				{
@@ -4899,7 +5001,7 @@ namespace vgui_editor_kit {
 					{
 						const float top = self->display_row_screen_offset(display);
 						slot = display + ((y - m.header_height - top) >=
-							self->row_height_px() * 0.5f ? 1 : 0);
+							self->row_height_px_for_display(display) * 0.5f ? 1 : 0);
 					}
 				}
 				if (count > 0)
@@ -4923,6 +5025,20 @@ namespace vgui_editor_kit {
 			{
 				const bool lock_aspect = (event->mods & VGUI_MOD_SHIFT) == 0;
 				self->update_drawing_gesture(m.x + x, m.y + y, lock_aspect);
+				return 1;
+			}
+			if (self->resizing_row_)
+			{
+				const float new_height = std::clamp(
+					self->resize_start_height_ + (y - self->resize_start_y_) / scale,
+					8.0f, 500.0f);
+				if (new_height != self->drag_row_height_override_)
+				{
+					self->drag_row_height_override_ = new_height;
+					self->row_prefix_dirty_ = true;
+					vgui_widget_mark_dirty(widget);
+				}
+				vgui_widget_set_cursor(widget, VGUI_CURSOR_SIZE_V);
 				return 1;
 			}
 			if (self->resizing_)
@@ -5042,7 +5158,24 @@ namespace vgui_editor_kit {
 					self->hover_column_ = -1;
 					vgui_widget_mark_dirty(widget);
 				}
-				vgui_widget_set_cursor(widget, VGUI_CURSOR_HAND);
+				/* 靠近行头下边框时显示竖向调整光标（与按下命中同口径）。 */
+				bool near_row_edge = false;
+				const std::size_t candidates[2] = { display,
+					display != kNoRow && display > 0 ? display - 1 : kNoRow };
+				for (std::size_t candidate : candidates)
+				{
+					if (candidate == kNoRow)
+						continue;
+					const float bottom = self->display_row_screen_offset(candidate) +
+						self->row_height_px_for_display(candidate);
+					if (std::fabs((y - m.header_height) - bottom) <= 4.0f * scale)
+					{
+						near_row_edge = true;
+						break;
+					}
+				}
+				vgui_widget_set_cursor(widget, near_row_edge
+					? VGUI_CURSOR_SIZE_V : VGUI_CURSOR_HAND);
 				return 1;
 			}
 			{
@@ -5118,6 +5251,18 @@ namespace vgui_editor_kit {
 			if (self->drawing_gesture_active_)
 			{
 				self->commit_drawing_gesture();
+				return 1;
+			}
+			if (self->resizing_row_)
+			{
+				self->resizing_row_ = false;
+				const float new_height = self->drag_row_height_override_;
+				self->drag_row_height_override_ = 0.0f;
+				self->row_prefix_dirty_ = true;
+				if (self->row_resize_listener_ && new_height > 0.0f)
+					self->row_resize_listener_(self->resize_row_source_, new_height);
+				vgui_widget_set_cursor(widget, VGUI_CURSOR_ARROW);
+				vgui_widget_mark_dirty(widget);
 				return 1;
 			}
 			if (self->resizing_)
@@ -5361,10 +5506,14 @@ namespace vgui_editor_kit {
 			return 0;
 
 		case VGUI_EVENT_CANCEL:
-			if (self->row_drag_active_ || self->resizing_ || self->dragging_vbar_ ||
+			if (self->row_drag_active_ || self->resizing_ || self->resizing_row_ ||
+				self->dragging_vbar_ ||
 				self->dragging_hbar_ || self->header_press_column_ >= 0)
 			{
 				self->row_drag_active_ = false;
+				self->resizing_row_ = false;
+				self->drag_row_height_override_ = 0.0f;
+				self->row_prefix_dirty_ = true;
 				self->resizing_ = false;
 				self->resize_column_ = -1;
 				self->dragging_vbar_ = false;
