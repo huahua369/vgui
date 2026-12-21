@@ -204,42 +204,85 @@ namespace vgui_editor_kit {
 				: alignment == table_alignment::right ? 1.0f : 0.0f;
 			const float padding = kCellPaddingX * ui_scale_of(widget);
 			const float avail = std::max(1.0f, width - padding * 2.0f);
-			std::string shown = text;
-			bool multiline = false;
+			const bool styled = font_weight != 0 || font_slant != 0 || font_size > 0.0f;
+			auto draw_line = [&](const std::string& shown, float line_y,
+				float line_height) {
+				if (shown.empty() || line_height <= 0.0f)
+					return;
+				if (styled)
+					vgui_custom_draw_text_styled(widget, cb, vg, shown.c_str(),
+						x + padding, line_y, avail, line_height, color, align,
+						0.5f, font_size, font_weight, font_slant);
+				else
+					vgui_custom_draw_text(widget, cb, vg, shown.c_str(),
+						x + padding, line_y, avail, line_height, color, align,
+						0.5f);
+				if (underline)
+				{
+					// 下划线按实测文本宽度估算（字号与控件字体不一致时近似）。
+					float text_w = vgui_widget_measure_text(widget, shown.c_str());
+					if (font_size > 0.0f)
+					{
+						const float widget_size = static_cast<float>(vgui_widget_get_font_size(widget));
+						if (widget_size > 0.0f)
+							text_w *= font_size / widget_size;
+					}
+					text_w = std::min(text_w, avail);
+					const float left = x + padding + (avail - text_w) * align;
+					const float uy = line_y + line_height - 4.0f * ui_scale_of(widget);
+					ovg_tools::line(cb, vg, left, uy, left + text_w, uy,
+						to_ovg(color), std::max(1.0f, ui_scale_of(widget)),
+						VG_LINE_CAP_BUTT);
+				}
+			};
 			if (text.find('\n') != std::string::npos)
 			{
-				// 多行单元格：固定行高只能放下首行，追加换行标记提示后续内容
-				//（与 Excel 未启用换行时一致：完整内容在编辑器/公式栏可见）。
-				multiline = true;
-				shown = text.substr(0, text.find('\n')) + " \xE2\x86\xB5"; // ↵
-			}
-			if (multiline || elide)
-				shown = elide_text_to_width(widget, shown, avail);
-			const bool styled = font_weight != 0 || font_slant != 0 || font_size > 0.0f;
-			if (styled)
-				vgui_custom_draw_text_styled(widget, cb, vg, shown.c_str(),
-					x + padding, y, avail, height, color, align, 0.5f,
-					font_size, font_weight, font_slant);
-			else
-				vgui_custom_draw_text(widget, cb, vg, shown.c_str(),
-					x + padding, y, avail, height, color, align, 0.5f);
-			if (underline)
-			{
-				// 下划线按实测文本宽度估算（字号与控件字体不一致时近似）。
-				float text_w = vgui_widget_measure_text(widget, shown.c_str());
-				if (font_size > 0.0f)
+				/* 多行单元格：行高足够时逐行显示（每行按字体行高成带自上而下
+				 * 排布）；放不下的行数只画可容纳部分，并在首个不可见行前
+				 * 用换行标记提示仍有后续内容（与 Excel 未启用换行一致，
+				 * 完整内容始终在编辑器/公式栏可见）。 */
+				std::vector<std::string> lines;
+				std::size_t begin = 0;
+				for (;;)
 				{
-					const float widget_size = static_cast<float>(vgui_widget_get_font_size(widget));
-					if (widget_size > 0.0f)
-						text_w *= font_size / widget_size;
+					const std::size_t at = text.find('\n', begin);
+					std::string line = text.substr(begin,
+						at == std::string::npos ? std::string::npos : at - begin);
+					if (!line.empty() && line.back() == '\r')
+						line.pop_back();
+					lines.push_back(std::move(line));
+					if (at == std::string::npos)
+						break;
+					begin = at + 1;
 				}
-				text_w = std::min(text_w, avail);
-				const float left = x + padding + (avail - text_w) * align;
-				const float uy = y + height - 4.0f * ui_scale_of(widget);
-				ovg_tools::line(cb, vg, left, uy, left + text_w, uy,
-					to_ovg(color), std::max(1.0f, ui_scale_of(widget)),
-					VG_LINE_CAP_BUTT);
+				float step = styled
+					? vgui_widget_get_line_height_styled(widget, font_size,
+						font_weight, font_slant)
+					: vgui_widget_get_line_height(widget);
+				if (!(step > 0.0f) || !std::isfinite(step))
+					step = height;
+				std::size_t fitted = static_cast<std::size_t>(
+					std::floor(height / step));
+				if (fitted == 0)
+					fitted = 1;
+				const bool truncated = fitted < lines.size();
+				const std::size_t count = std::min(fitted, lines.size());
+				for (std::size_t i = 0; i < count; ++i)
+				{
+					std::string line = lines[i];
+					if (truncated && i + 1 == count)
+						line += " \xE2\x86\xB5"; // ↵
+					line = elide_text_to_width(widget, line, avail);
+					const float line_y = y + static_cast<float>(i) * step;
+					const float line_height = std::min(step, y + height - line_y);
+					if (line_height <= 0.0f)
+						break;
+					draw_line(line, line_y, line_height);
+				}
+				return;
 			}
+			draw_line(elide ? elide_text_to_width(widget, text, avail) : text,
+				y, height);
 		}
 
 		void draw_filter_match(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
