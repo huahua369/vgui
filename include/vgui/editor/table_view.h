@@ -126,6 +126,15 @@ namespace vgui_editor_kit {
 	{
 		vgui_color text_color = 0;
 		vgui_color background = 0;
+		/* Presentation extras (all optional, theme defaults when unset). */
+		bool bold = false;
+		bool italic = false;
+		bool underline = false;
+		float font_size = 0.0f; /* logical points; 0 = widget font */
+		/* Border line styles per edge (top, bottom, left, right):
+		 * 0 none, 1 thin, 2 medium, 3 thick, 4 dashed. */
+		std::uint8_t border[4] = {0, 0, 0, 0};
+		int align_h = -1; /* -1 column default, else table_alignment value */
 	};
 
 	/* Result of an in-cell image query.  `texture` is BORROWED: the host owns
@@ -219,6 +228,8 @@ namespace vgui_editor_kit {
 		/* Applies an edited value to the host model.  Return false to reject.
 		 * When empty, table_view calls its edit_handler. */
 		std::function<bool(std::size_t row, const std::string& value)> set_value;
+		/* Hidden column: zero width in layout/drawing, still addressable. */
+		bool hidden = false;
 	};
 
 	/* Pull-based table model.  cell_text receives the source row index and the
@@ -230,6 +241,10 @@ namespace vgui_editor_kit {
 		std::function<std::string(std::size_t row, const std::string& column)>
 			cell_text;
 		std::function<object_id(std::size_t row)> row_id;
+		/* Optional hidden-row predicate (source coordinates). Hidden rows are
+		 * excluded from the display projection like filtered rows; their
+		 * row numbers keep source coordinates (gaps). */
+		std::function<bool(std::size_t row)> row_hidden;
 		std::function<table_cell_style(std::size_t row,
 			const std::string& column)> cell_style;
 		/* Optional in-cell image query, using the same pull model and
@@ -822,6 +837,7 @@ namespace vgui_editor_kit {
 
 		float row_height_ = 24.0f;
 		bool show_row_header_ = false;
+		bool has_hidden_rows_ = false;
 		boundary_expand_listener boundary_expand_listener_;
 		float scroll_x_ = 0.0f;
 		float scroll_y_ = 0.0f;

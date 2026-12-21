@@ -195,36 +195,51 @@ namespace vgui_editor_kit {
 		void draw_cell_text(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
 			const std::string& text, float x, float y, float width,
 			float height, vgui_color color, table_alignment alignment,
-			bool elide = false)
+			bool elide = false, int font_weight = 0, int font_slant = 0,
+			float font_size = 0.0f, bool underline = false)
 		{
 			if (text.empty() || width <= 0.0f || height <= 0.0f)
 				return;
-			// 多行单元格：固定行高只能放下首行，追加换行标记提示后续内容
-			// （与 Excel 未启用换行时一致：完整内容在编辑器/公式栏可见）。
-			if (text.find('\n') != std::string::npos)
-			{
-				const float padding = kCellPaddingX * ui_scale_of(widget);
-				const float avail = std::max(1.0f, width - padding * 2.0f);
-				std::string shown = text.substr(0, text.find('\n')) + " \xE2\x86\xB5"; // ↵
-				shown = elide_text_to_width(widget, shown, avail);
-				vgui_custom_draw_text(widget, cb, vg, shown.c_str(),
-					x + padding, y, avail, height, color,
-					alignment == table_alignment::center ? 0.5f
-						: alignment == table_alignment::right ? 1.0f : 0.0f,
-					0.5f);
-				return;
-			}
-			float align = 0.0f;
-			if (alignment == table_alignment::center)
-				align = 0.5f;
-			else if (alignment == table_alignment::right)
-				align = 1.0f;
+			const float align = alignment == table_alignment::center ? 0.5f
+				: alignment == table_alignment::right ? 1.0f : 0.0f;
 			const float padding = kCellPaddingX * ui_scale_of(widget);
 			const float avail = std::max(1.0f, width - padding * 2.0f);
-			const std::string shown = elide
-				? elide_text_to_width(widget, text, avail) : text;
-			vgui_custom_draw_text(widget, cb, vg, shown.c_str(),
-				x + padding, y, avail, height, color, align, 0.5f);
+			std::string shown = text;
+			bool multiline = false;
+			if (text.find('\n') != std::string::npos)
+			{
+				// 多行单元格：固定行高只能放下首行，追加换行标记提示后续内容
+				//（与 Excel 未启用换行时一致：完整内容在编辑器/公式栏可见）。
+				multiline = true;
+				shown = text.substr(0, text.find('\n')) + " \xE2\x86\xB5"; // ↵
+			}
+			if (multiline || elide)
+				shown = elide_text_to_width(widget, shown, avail);
+			const bool styled = font_weight != 0 || font_slant != 0 || font_size > 0.0f;
+			if (styled)
+				vgui_custom_draw_text_styled(widget, cb, vg, shown.c_str(),
+					x + padding, y, avail, height, color, align, 0.5f,
+					font_size, font_weight, font_slant);
+			else
+				vgui_custom_draw_text(widget, cb, vg, shown.c_str(),
+					x + padding, y, avail, height, color, align, 0.5f);
+			if (underline)
+			{
+				// 下划线按实测文本宽度估算（字号与控件字体不一致时近似）。
+				float text_w = vgui_widget_measure_text(widget, shown.c_str());
+				if (font_size > 0.0f)
+				{
+					const float widget_size = static_cast<float>(vgui_widget_get_font_size(widget));
+					if (widget_size > 0.0f)
+						text_w *= font_size / widget_size;
+				}
+				text_w = std::min(text_w, avail);
+				const float left = x + padding + (avail - text_w) * align;
+				const float uy = y + height - 4.0f * ui_scale_of(widget);
+				ovg_tools::line(cb, vg, left, uy, left + text_w, uy,
+					to_ovg(color), std::max(1.0f, ui_scale_of(widget)),
+					VG_LINE_CAP_BUTT);
+			}
 		}
 
 		void draw_filter_match(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
@@ -1207,7 +1222,7 @@ namespace vgui_editor_kit {
 	bool table_view::can_reorder_rows() const noexcept
 	{
 		return source_.move_row && source_.row_id && sort_specs_.empty() &&
-			filter_text_.empty();
+			filter_text_.empty() && !has_hidden_rows_;
 	}
 
 	bool table_view::move_row(std::size_t from, std::size_t to)
@@ -1245,7 +1260,19 @@ namespace vgui_editor_kit {
 	{
 		display_.clear();
 		const bool filtering = !filter_text_.empty();
-		display_active_ = filtering || !sort_specs_.empty();
+		has_hidden_rows_ = false;
+		if (source_.row_hidden)
+		{
+			for (std::size_t row = 0; row < row_count_; ++row)
+			{
+				if (source_.row_hidden(row))
+				{
+					has_hidden_rows_ = true;
+					break;
+				}
+			}
+		}
+		display_active_ = filtering || !sort_specs_.empty() || has_hidden_rows_;
 		if (!display_active_ || row_count_ == 0)
 		{
 			frozen_rows_ = std::min(frozen_rows_, display_row_count());
@@ -1304,6 +1331,8 @@ namespace vgui_editor_kit {
 		entries.reserve(row_count_);
 		for (std::size_t row = 0; row < row_count_; ++row)
 		{
+			if (has_hidden_rows_ && source_.row_hidden(row))
+				continue;
 			if (filtering && !row_matches_filter(row))
 				continue;
 			entry item;
@@ -1672,6 +1701,13 @@ namespace vgui_editor_kit {
 		bool found = false;
 		for (const table_drawing& d : drawings_)
 			if (d.id == id) { found = true; break; }
+		if (!found)
+		{
+			// 缓存仅在绘制时刷新；程序化选中时先拉一次当前模型。
+			drawings_ = pull_drawings();
+			for (const table_drawing& d : drawings_)
+				if (d.id == id) { found = true; break; }
+		}
 		if (!found)
 			return false;
 		/* Mutually exclusive with cell selection. */
@@ -2187,7 +2223,7 @@ namespace vgui_editor_kit {
 
 	float table_view::column_width_px(std::size_t column) const
 	{
-		if (column >= columns_.size())
+		if (column >= columns_.size() || columns_[column].hidden)
 			return 0.0f;
 		return std::max(0.0f, columns_[column].width * ui_scale());
 	}
@@ -3930,6 +3966,8 @@ namespace vgui_editor_kit {
 				if ((i < frozen_columns_) != frozen_pass)
 					continue;
 				const table_column& column = columns_[i];
+				if (column.hidden)
+					continue;
 				const float column_width = column_width_px(i);
 				const float column_x = m.header_x + column_screen_offset(i);
 				if (column_x + column_width < clip_x)
@@ -4141,6 +4179,8 @@ namespace vgui_editor_kit {
 				if ((column_index < frozen_columns_) != frozen_pass)
 					continue;
 				const table_column& column = columns_[column_index];
+				if (column.hidden)
+					continue;
 				const float column_width = column_width_px(column_index);
 				const float cell_x = m.body_x +
 					column_screen_offset(column_index);
@@ -4174,10 +4214,10 @@ namespace vgui_editor_kit {
 					ovg_tools::fill_rect(cb, vg, cell_x, top, column_width,
 						row_height, to_ovg(selection));
 				}
+				table_cell_style style;
 				if (source_.cell_style)
 				{
-					const table_cell_style style = source_.cell_style(row,
-						column.id);
+					style = source_.cell_style(row, column.id);
 					if (style.background)
 						cell_bg = style.background;
 					if (style.text_color)
@@ -4186,6 +4226,38 @@ namespace vgui_editor_kit {
 				if (cell_bg)
 					ovg_tools::fill_rect(cb, vg, cell_x, top, column_width,
 						row_height, to_ovg(cell_bg));
+
+				/* Cell borders (solid widths by style code, dashed segmented). */
+				{
+					const vgui_color border_color = to_ovg(border);
+					auto draw_edge = [&](float x0, float y0, float x1, float y1, std::uint8_t code) {
+						if (code == 0)
+							return;
+						const float lw = (code == 2 ? 2.0f : code == 3 ? 3.0f : 1.0f) * scale;
+						if (code == 4)
+						{
+							const float dx = x1 - x0, dy = y1 - y0;
+							const float len = std::sqrt(dx * dx + dy * dy);
+							if (len <= 0.0f)
+								return;
+							const float ux = dx / len, uy = dy / len;
+							for (float d = 0.0f; d < len; d += 10.0f * scale)
+							{
+								const float e = std::min(len, d + 6.0f * scale);
+								ovg_tools::line(cb, vg, x0 + ux * d, y0 + uy * d,
+									x0 + ux * e, y0 + uy * e, border_color, lw, VG_LINE_CAP_BUTT);
+							}
+							return;
+						}
+						ovg_tools::line(cb, vg, x0, y0, x1, y1, border_color, lw, VG_LINE_CAP_BUTT);
+					};
+					const float bx0 = cell_x, bx1 = cell_x + column_width;
+					const float by0 = top, by1 = top + row_height;
+					draw_edge(bx0, by0 + 0.5f * scale, bx1, by0 + 0.5f * scale, style.border[0]);
+					draw_edge(bx0, by1 - 0.5f * scale, bx1, by1 - 0.5f * scale, style.border[1]);
+					draw_edge(bx0 + 0.5f * scale, by0, bx0 + 0.5f * scale, by1, style.border[2]);
+					draw_edge(bx1 - 0.5f * scale, by0, bx1 - 0.5f * scale, by1, style.border[3]);
+				}
 
 				/* In-cell images take priority over text: when the host returns
 				 * a texture for this cell the image is the cell's content, just
@@ -4260,7 +4332,13 @@ namespace vgui_editor_kit {
 						column.alignment, accent);
 				draw_cell_text(widget, cb, vg, text, cell_x, top,
 					column_width, row_height, cell_text_color,
-					column.alignment);
+					style.align_h >= 0 ? static_cast<table_alignment>(style.align_h)
+						: column.alignment,
+					false,
+					style.bold ? 700 : 0,
+					style.italic ? 2 : 0,
+					style.font_size,
+					style.underline);
 				}
 			}
 
