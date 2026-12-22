@@ -1526,6 +1526,7 @@ int vgui_texture_bpp(vgui_texture_format format)
 	case VGUI_TEXTURE_FORMAT_R32F:
 		r = 4; break;
 	default:
+		break;
 	}
 	return r;
 }

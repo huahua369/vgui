@@ -20,7 +20,9 @@
 #include <string>
 #include <string.h>
 
+#ifdef _WIN32
 #include <io.h>
+#endif
 
 
 //#define MAPVIEW
@@ -38,6 +40,9 @@
 
 
 #include <stdio.h>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 #ifdef _WIN32
 #include <shlwapi.h>
 #include <sys/timeb.h>
@@ -917,6 +922,11 @@ namespace hz
 	}
 	void check_make_path(const std::wstring& filename, unsigned int mod/* = S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH*/)
 	{
+#ifndef _WIN32
+		// POSIX 无宽字符路径 API：转窄路径走既有实现。
+		check_make_path(u16_to_u8(filename), mod);
+		return;
+#else
 		wchar_t* file_name = (wchar_t*)filename.c_str();
 		wchar_t* t = file_name;
 		wchar_t chr = L'/';
@@ -954,6 +964,7 @@ namespace hz
 			if (t)
 				*t = chr;
 		}
+#endif
 	}
 	std::string genfn(std::string fn)
 	{
@@ -973,8 +984,8 @@ namespace hz
 		fn = replace(fn, L"/", L"\\");
 		fn = replace(fn, L"\\\\", L"\\");
 #else
-		fn = replace(fn, "\\", "/");
-		fn = replace(fn, "//", "/");
+		fn = replace(fn, L"\\", L"/");
+		fn = replace(fn, L"//", L"/");
 #endif // _WNI32
 		check_make_path(fn, pathdrive | pathdir);
 		return fn;
@@ -4181,33 +4192,57 @@ namespace pg
 {
 	std::string to_string(double _Val)
 	{
+#if defined(_WIN32)
 		const auto _Len = static_cast<size_t>(_scprintf("%.16g", _Val));
 		std::string _Str(_Len, '\0');
 		sprintf_s(&_Str[0], _Len + 1, "%.16g", _Val);
 		return _Str;
+#else
+		char buf[64];
+		const int len = std::snprintf(buf, sizeof(buf), "%.16g", _Val);
+		return len > 0 ? std::string(buf, static_cast<size_t>(len)) : std::string{};
+#endif
 	}
 	std::string to_string_p(uint32_t _Val)
 	{
 		uint64_t p = 0; p = _Val;
+#if defined(_WIN32)
 		const auto _Len = static_cast<size_t>(_scprintf("%p", (void*)p));
 		std::string _Str(_Len, '\0');
 		sprintf_s(&_Str[0], _Len + 1, "%p", (void*)p);
 		return _Str;
+#else
+		char buf[64];
+		const int len = std::snprintf(buf, sizeof(buf), "%p", (void*)p);
+		return len > 0 ? std::string(buf, static_cast<size_t>(len)) : std::string{};
+#endif
 	}
 	std::string to_string_p(uint64_t _Val)
 	{
 		void* p = (void*)_Val;
+#if defined(_WIN32)
 		const auto _Len = static_cast<size_t>(_scprintf("%p", p));
 		std::string _Str(_Len, '\0');
 		sprintf_s(&_Str[0], _Len + 1, "%p", p);
 		return _Str;
+#else
+		char buf[64];
+		const int len = std::snprintf(buf, sizeof(buf), "%p", p);
+		return len > 0 ? std::string(buf, static_cast<size_t>(len)) : std::string{};
+#endif
 	}
 	std::string to_string_hex(uint32_t _Val)
 	{
+#if defined(_WIN32)
 		const auto _Len = static_cast<size_t>(_scprintf("%x", _Val));
 		std::string _Str(_Len, '\0');
 		sprintf_s(&_Str[0], _Len + 1, "%x", _Val);
 		return _Str;
+#else
+		char buf[64];
+		const int len = std::snprintf(buf, sizeof(buf), "%x", _Val);
+		return len > 0 ? std::string(buf, static_cast<size_t>(len)) : std::string{};
+#endif
 	}
 	std::string to_string_hex(uint64_t _Val, int n, const char* x)
 	{
@@ -4217,25 +4252,43 @@ namespace pg
 			fmt += "0" + std::to_string(n);
 		}
 		fmt += x ? x : "x";
+#if defined(_WIN32)
 		const auto _Len = static_cast<size_t>(_scprintf(fmt.c_str(), _Val));
 		std::string _Str(_Len, '\0');
 		sprintf_s(&_Str[0], _Len + 1, fmt.c_str(), _Val);
 		return _Str;
+#else
+		char buf[64];
+		const int len = std::snprintf(buf, sizeof(buf), fmt.c_str(), _Val);
+		return len > 0 ? std::string(buf, static_cast<size_t>(len)) : std::string{};
+#endif
 	}
 	std::string to_string_hex2(uint32_t _Val)
 	{
+#if defined(_WIN32)
 		const auto _Len = static_cast<size_t>(_scprintf("%02x", _Val));
 		std::string _Str(_Len, '\0');
 		sprintf_s(&_Str[0], _Len + 1, "%02x", _Val);
 		return _Str;
+#else
+		char buf[64];
+		const int len = std::snprintf(buf, sizeof(buf), "%02x", _Val);
+		return len > 0 ? std::string(buf, static_cast<size_t>(len)) : std::string{};
+#endif
 	}
 	std::string to_string(double _Val, const char* fmt)
 	{
 		if (!fmt || !*fmt)fmt = "%.16g";
+#if defined(_WIN32)
 		const auto _Len = static_cast<size_t>(_scprintf(fmt, _Val));
 		std::string _Str(_Len, '\0');
 		sprintf_s(&_Str[0], _Len + 1, fmt, _Val);
 		return _Str;
+#else
+		char buf[64];
+		const int len = std::snprintf(buf, sizeof(buf), fmt, _Val);
+		return len > 0 ? std::string(buf, static_cast<size_t>(len)) : std::string{};
+#endif
 	}
 }
 // align val to the next multiple of alignment

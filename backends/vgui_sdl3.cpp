@@ -518,6 +518,13 @@ bool app_mgr::init_gpu(bool is_vulkan)
 bool app_mgr::init_gpu(bool is_vulkan, bool managed)
 {
 	if (device)return false;
+	// SDL3 在部分平台（Linux）把视频驱动初始化延迟到首次建窗时，而本函数要在
+	// 主窗口创建前建 GPU 设备：驱动未就绪时先建一个隐藏小窗触发初始化再销毁。
+	if (!SDL_GetCurrentVideoDriver())
+	{
+		if (SDL_Window* probe = SDL_CreateWindow("", 1, 1, SDL_WINDOW_HIDDEN))
+			SDL_DestroyWindow(probe);
+	}
 	bool debugmode = false;
 #ifdef _DEBUG
 	debugmode = true;
