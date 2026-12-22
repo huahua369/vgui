@@ -280,7 +280,7 @@ namespace vgui_editor_kit {
 		/* Edits are pushed to this stack (and host undo commands call back into
 		 * the editor).  Without a stack the editor keeps a local history. */
 		void set_command_stack(command_stack* stack);
-		command_stack* command_stack() const noexcept;
+		class command_stack* command_stack() const noexcept;
 
 		/* ---- caret / selection ---------------------------------------- */
 		code_position caret() const noexcept;

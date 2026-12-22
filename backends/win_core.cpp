@@ -3740,6 +3740,7 @@ namespace hz {
 }
 //!hz
 #endif // _WIN32
+#if defined(_WIN32)
 namespace hz {
 	void* shared_load(const void* dllpath)
 	{
@@ -3900,3 +3901,4 @@ void do_dragdrop_str(const char* str, int count)
 	auto wstr = hz::u8_to_u16(str);
 	hz::do_dragdrop_begin(wstr.c_str(), wstr.length());
 }
+#endif // _WIN32
