@@ -2323,6 +2323,160 @@ namespace vgui_editor_kit {
 		row_resize_listener_ = std::move(listener);
 	}
 
+	void table_view::set_fill_range_listener(fill_range_listener listener)
+	{
+		fill_range_listener_ = std::move(listener);
+		if (!fill_range_listener_)
+		{
+			fill_drag_active_ = false;
+			fill_handle_hover_ = false;
+		}
+	}
+
+	bool table_view::fill_handle_offset(float* x, float* y) const
+	{
+		if (!fill_range_listener_ || !selection_.valid() || columns_.empty())
+			return false;
+		const int first_display = display_index_of(selection_.first_row());
+		const int last_display = display_index_of(selection_.last_row());
+		if (first_display < 0 || last_display < 0)
+			return false;
+		const int last_column = selection_.last_column();
+		if (last_column < 0 || last_column >= (int)columns_.size())
+			return false;
+		if (x)
+			*x = column_screen_offset((std::size_t)last_column) +
+				column_width_px((std::size_t)last_column);
+		if (y)
+			*y = display_row_screen_offset((std::size_t)last_display) +
+				row_height_px_for_display((std::size_t)last_display);
+		return true;
+	}
+
+	bool table_view::fill_handle_at(float content_x, float content_y) const
+	{
+		const layout_metrics m = metrics();
+		float hx = 0.0f, hy = 0.0f;
+		if (!fill_handle_offset(&hx, &hy))
+			return false;
+		const float grab = 7.0f * ui_scale();
+		return std::fabs(content_x - m.row_header_width - hx) <= grab &&
+			std::fabs(content_y - m.header_height - hy) <= grab;
+	}
+
+	void table_view::update_fill_drag(float content_x, float content_y)
+	{
+		if (!fill_drag_active_ || !fill_source_selection_.valid())
+			return;
+		layout_metrics m = metrics();
+		float body_x = content_x - m.row_header_width;
+		float body_y = content_y - m.header_height;
+		/* 拖到边缘时自动滚动一步（无定时器，靠连续移动事件推进），随后
+		 * 在新视口里重算目标格；滚出已生成范围时先请宿主扩容。 */
+		const float edge = 24.0f * ui_scale();
+		bool scrolled = false;
+		if (body_y >= m.body_height - edge && body_y > 0.0f &&
+			scroll_y_ < max_scroll_y())
+		{
+			set_scroll(scroll_x_, scroll_y_ + row_height_px() * 3.0f);
+			scrolled = true;
+		}
+		else if (body_y <= edge && scroll_y_ > 0.0f)
+		{
+			set_scroll(scroll_x_, scroll_y_ - row_height_px() * 3.0f);
+			scrolled = true;
+		}
+		if (body_x >= m.body_width - edge && scroll_x_ < max_scroll_x())
+		{
+			set_scroll(scroll_x_ + 48.0f * ui_scale(), scroll_y_);
+			scrolled = true;
+		}
+		else if (body_x <= edge && scroll_x_ > 0.0f)
+		{
+			set_scroll(scroll_x_ - 48.0f * ui_scale(), scroll_y_);
+			scrolled = true;
+		}
+		if (scrolled)
+		{
+			m = metrics();
+			body_x = content_x - m.row_header_width;
+			body_y = content_y - m.header_height;
+		}
+		int column = column_at_view(body_x);
+		while (column < 0 && body_x >= frozen_width_px() &&
+			boundary_expand_listener_)
+		{
+			const std::size_t before = columns_.size();
+			if (!boundary_expand_listener_(boundary_direction::right) ||
+				columns_.size() <= before)
+				break;
+			column = column_at_view(body_x);
+		}
+		if (column < 0)
+			column = body_x < frozen_width_px() || columns_.empty()
+				? 0 : (int)columns_.size() - 1;
+		std::size_t display = row_at_view(body_y);
+		while (display == kNoRow && body_y >= m.body_height - 1.0f &&
+			boundary_expand_listener_)
+		{
+			const std::size_t before = display_row_count();
+			if (!boundary_expand_listener_(boundary_direction::down) ||
+				display_row_count() <= before)
+				break;
+			display = row_at_view(body_y);
+		}
+		if (display == kNoRow)
+			display = body_y < 0.0f || display_row_count() == 0
+				? 0 : display_row_count() - 1;
+		if (column < 0 || display_row_count() == 0)
+			return;
+		const table_cell target{ source_row_at(display), column };
+		const std::size_t first_row = std::min(fill_source_selection_.first_row(), target.row);
+		const std::size_t last_row = std::max(fill_source_selection_.last_row(), target.row);
+		const int first_column = std::min(fill_source_selection_.first_column(), target.column);
+		const int last_column = std::max(fill_source_selection_.last_column(), target.column);
+		const table_selection next{ { first_row, first_column }, { last_row, last_column } };
+		if (!(next == fill_target_selection_))
+		{
+			fill_target_selection_ = next;
+			if (widget_)
+				vgui_widget_mark_dirty(widget_);
+		}
+	}
+
+	bool table_view::cell_is_empty(std::size_t source_row, int column) const
+	{
+		const table_column* item = column_at_index(column);
+		if (!item)
+			return true;
+		if (source_.cell_empty)
+			return source_.cell_empty(source_row, item->id);
+		return cell_text(source_row, column).empty();
+	}
+
+	bool table_view::cell_can_overflow_text(std::size_t source_row, int column) const
+	{
+		const table_column* item = column_at_index(column);
+		if (!item)
+			return false;
+		if (source_.cell_can_overflow)
+			return source_.cell_can_overflow(source_row, item->id);
+		return !cell_text(source_row, column).empty();
+	}
+
+	table_source::cell_span table_view::cell_span_at(std::size_t source_row, int column) const
+	{
+		const table_column* item = column_at_index(column);
+		if (!item || !source_.cell_span_for)
+			return {};
+		table_source::cell_span span = source_.cell_span_for(source_row, item->id);
+		if (span.columns < 0)
+			span.columns = 0;
+		if (span.rows < 0)
+			span.rows = 0;
+		return span;
+	}
+
 	int table_view::dispatch_event(const vgui_event* event)
 	{
 		return widget_ && event ? on_event(widget_, event, this) : 0;
@@ -4237,6 +4391,20 @@ namespace vgui_editor_kit {
 			if (!row_clip.visible() || top + row_height <= row_clip_y ||
 				top >= row_clip_y + row_clip_height)
 				continue;
+			/* 文本溢出先收集、两遍绘制后再统一上层画出，避免邻格底色/边框盖住溢出字。 */
+			struct overflow_text
+			{
+				std::string text;
+				float x = 0.0f, y = 0.0f, width = 0.0f, height = 0.0f;
+				vgui_color color = 0;
+				table_alignment alignment = table_alignment::left;
+				bool frozen = false;
+				int font_weight = 0, font_slant = 0;
+				float font_size = 0.0f;
+				bool underline = false;
+				vgui_color background = 0;
+			};
+			std::vector<overflow_text> overflows;
 			const bool selected_row = selected_.valid() &&
 				selected_.row == row;
 			const bool hovered_row = hover_row_ == row && hover_column_ >= 0;
@@ -4436,20 +4604,145 @@ namespace vgui_editor_kit {
 					}
 				}
 
-				if (!filter_text_.empty() && (filter_column_ < 0 ||
-					filter_column_ == (int)column_index))
+				const table_alignment effective_alignment =
+					style.align_h >= 0 ? static_cast<table_alignment>(style.align_h)
+						: column.alignment;
+				const bool filter_hit = !filter_text_.empty() &&
+					!is_edit_cell && (filter_column_ < 0 ||
+						filter_column_ == (int)column_index);
+				/* 合并锚点：文本与底色按合并跨度在上层统一绘制（冻结边界不跨越）。 */
+				if (!filter_hit && !is_edit_cell && !text.empty() && source_.cell_span_for)
+				{
+					const table_source::cell_span span = cell_span_at(row, (int)column_index);
+					if (span.columns > 1 || span.rows > 1)
+					{
+						float span_width = column_width;
+						for (int n = 1; n < span.columns; ++n)
+						{
+							const std::size_t next = column_index + (std::size_t)n;
+							if (next >= columns_.size())
+								break;
+							if (frozen_pass && next >= frozen_columns_)
+								break;
+							span_width += column_width_px(next);
+						}
+						float span_height = row_height;
+						if (span.rows > 1)
+						{
+							for (std::size_t d = display + 1; d < display_row_count(); ++d)
+							{
+								if (source_row_at(d) >= row + (std::size_t)span.rows)
+									break;
+								span_height += row_height_px_for_display(d);
+							}
+						}
+						overflows.push_back({ text, cell_x, top, span_width,
+							span_height, cell_text_color, effective_alignment,
+							frozen_pass, style.bold ? 700 : 0, style.italic ? 2 : 0,
+							style.font_size, style.underline, cell_bg });
+						continue;
+					}
+				}
+				/* 文本溢出：左对齐文本放不下本格且右侧连续邻格为空时，
+				 * 按可用宽度跨格绘制（冻结窗格边界不跨越）。 */
+				bool want_overflow = false;
+				float spill_width = column_width;
+				if (!filter_hit && !is_edit_cell && !text.empty() &&
+					effective_alignment == table_alignment::left &&
+					cell_can_overflow_text(row, (int)column_index))
+				{
+					const float padding = kCellPaddingX * scale;
+					const float avail = std::max(1.0f, column_width - padding * 2.0f);
+					float widest = 0.0f;
+					std::size_t begin = 0;
+					for (;;)
+					{
+						const std::size_t at = text.find('\n', begin);
+						std::string line = text.substr(begin,
+							at == std::string::npos ? std::string::npos : at - begin);
+						if (!line.empty() && line.back() == '\r')
+							line.pop_back();
+						const float w = style.bold || style.italic || style.font_size > 0.0f
+							? vgui_widget_measure_text_styled(widget, line.c_str(),
+								style.font_size, style.bold ? 700 : 0,
+								style.italic ? 2 : 0)
+							: vgui_widget_measure_text(widget, line.c_str());
+						widest = std::max(widest, w);
+						if (at == std::string::npos)
+							break;
+						begin = at + 1;
+					}
+					if (widest > avail)
+					{
+						const float limit_x = column_clip_x + column_clip_width;
+						for (std::size_t next = column_index + 1;
+							next < columns_.size(); ++next)
+						{
+							if (frozen_pass && next >= frozen_columns_)
+								break;
+							const table_column& next_column = columns_[next];
+							bool empty = cell_is_empty(row, (int)next);
+							if (empty && source_.cell_image)
+							{
+								table_cell_image next_image = source_.cell_image(row, next_column.id);
+								++render_cell_image_queries_;
+								if (next_image.texture)
+									empty = false;
+							}
+							if (!empty)
+								break;
+							spill_width += column_width_px(next);
+							if (cell_x + spill_width >= limit_x ||
+								widest <= std::max(1.0f, spill_width - padding * 2.0f))
+								break;
+						}
+						want_overflow = spill_width > column_width + 0.5f;
+					}
+				}
+				if (want_overflow)
+				{
+					overflows.push_back({ text, cell_x, top, spill_width,
+						row_height, cell_text_color, effective_alignment,
+						frozen_pass, style.bold ? 700 : 0, style.italic ? 2 : 0,
+						style.font_size, style.underline });
+					continue;
+				}
+				if (filter_hit)
 					draw_filter_match(widget, cb, vg, text, filter_text_,
 						cell_x, top, column_width, row_height,
 						column.alignment, accent);
 				draw_cell_text(widget, cb, vg, text, cell_x, top,
 					column_width, row_height, cell_text_color,
-					style.align_h >= 0 ? static_cast<table_alignment>(style.align_h)
-						: column.alignment,
+					effective_alignment,
 					false,
 					style.bold ? 700 : 0,
 					style.italic ? 2 : 0,
 					style.font_size,
 					style.underline);
+				}
+			}
+
+			for (int pass = 0; pass < 2; ++pass)
+			{
+				const bool frozen_pass = pass == 1;
+				const float clip_x = m.body_x + (frozen_pass ? 0.0f : m.frozen_width);
+				const float clip_width = frozen_pass ? m.frozen_width
+					: m.body_width - m.frozen_width;
+				scoped_view_clip overflow_clip(cb, vg, clip_x, row_clip_y,
+					clip_width, row_clip_height);
+				if (!overflow_clip.visible())
+					continue;
+				for (const overflow_text& item : overflows)
+				{
+					if (item.frozen != frozen_pass)
+						continue;
+					if (item.background)
+						ovg_tools::fill_rect(cb, vg, item.x, item.y, item.width,
+							item.height, to_ovg(item.background));
+					draw_cell_text(widget, cb, vg, item.text, item.x, item.y,
+						item.width, item.height, item.color, item.alignment,
+						false, item.font_weight, item.font_slant,
+						item.font_size, item.underline);
 				}
 			}
 
@@ -4501,6 +4794,42 @@ namespace vgui_editor_kit {
 			ovg_tools::line(cb, vg, m.row_header_x, y,
 				m.body_x + m.body_width, y, to_ovg(accent),
 				2.0f * scale, VG_LINE_CAP_BUTT);
+		}
+		if (fill_drag_active_ && fill_target_selection_.valid() &&
+			!(fill_target_selection_ == fill_source_selection_))
+		{
+			const int first_display = display_index_of(fill_target_selection_.first_row());
+			const int last_display = display_index_of(fill_target_selection_.last_row());
+			const int first_column = fill_target_selection_.first_column();
+			const int last_column = fill_target_selection_.last_column();
+			if (first_display >= 0 && last_display >= 0 && first_column >= 0 &&
+				last_column >= first_column &&
+				last_column < (int)columns_.size())
+			{
+				const float x0 = m.body_x + column_screen_offset((std::size_t)first_column);
+				const float x1 = m.body_x + column_screen_offset((std::size_t)last_column) +
+					column_width_px((std::size_t)last_column);
+				const float y0 = m.body_y + display_row_screen_offset((std::size_t)first_display);
+				const float y1 = m.body_y + display_row_screen_offset((std::size_t)last_display) +
+					row_height_px_for_display((std::size_t)last_display);
+				ovg_tools::fill_rect(cb, vg, x0, y0, x1 - x0, y1 - y0,
+					to_ovg(with_alpha(accent, 0x33)));
+				ovg_tools::stroke_rect(cb, vg, x0, y0, x1 - x0, y1 - y0,
+					to_ovg(accent), 2.0f * scale);
+			}
+		}
+		{
+			float hx = 0.0f, hy = 0.0f;
+			if (!editing_ && fill_handle_offset(&hx, &hy))
+			{
+				const float hs = 7.0f * scale;
+				const vgui_color handle_color = fill_drag_active_ || fill_handle_hover_
+					? 0xFFFFFFFFu : accent;
+				ovg_tools::fill_rect(cb, vg, m.body_x + hx - hs * 0.5f,
+					m.body_y + hy - hs * 0.5f, hs, hs, to_ovg(handle_color));
+				ovg_tools::stroke_rect(cb, vg, m.body_x + hx - hs * 0.5f,
+					m.body_y + hy - hs * 0.5f, hs, hs, to_ovg(border), 1.0f);
+			}
 		}
 	}
 
@@ -4969,6 +5298,17 @@ namespace vgui_editor_kit {
 					}
 					return 1;
 				}
+				/* 填充柄优先于浮动图命中（仅角落小方块）；编辑中不进入填充。 */
+				if (!self->editing_ && self->fill_range_listener_ && self->fill_handle_at(x, y))
+				{
+					self->fill_drag_active_ = true;
+					self->fill_source_selection_ = self->selection_;
+					self->fill_target_selection_ = self->selection_;
+					self->fill_handle_hover_ = true;
+					vgui_widget_set_cursor(widget, VGUI_CURSOR_HAND);
+					vgui_widget_mark_dirty(widget);
+					return 1;
+				}
 				/* Selected drawing handles win over everything else.  Convert
 				 * the local point to absolute (event coords are content-local). */
 				const float abs_x = m.x + x;
@@ -5026,6 +5366,12 @@ namespace vgui_editor_kit {
 			return 0;
 
 		case VGUI_EVENT_MOUSE_MOVE:
+			if (self->fill_drag_active_)
+			{
+				self->update_fill_drag(x, y);
+				vgui_widget_set_cursor(widget, VGUI_CURSOR_HAND);
+				return 1;
+			}
 			if (self->row_drag_active_)
 			{
 				const std::size_t count = self->display_row_count();
@@ -5222,6 +5568,18 @@ namespace vgui_editor_kit {
 				return 1;
 			}
 			{
+				const bool on_fill_handle = !self->editing_ &&
+					self->fill_range_listener_ && self->fill_handle_at(x, y);
+				if (on_fill_handle != self->fill_handle_hover_)
+				{
+					self->fill_handle_hover_ = on_fill_handle;
+					vgui_widget_mark_dirty(widget);
+				}
+				if (on_fill_handle)
+				{
+					vgui_widget_set_cursor(widget, VGUI_CURSOR_HAND);
+					return 1;
+				}
 				/* Hovering a floating drawing / handle is visible state (outline
 				 * or highlighted handle).  Only an id or handle CHANGE marks the
 				 * window dirty; micro-movements inside the same target do not. */
@@ -5280,6 +5638,20 @@ namespace vgui_editor_kit {
 		case VGUI_EVENT_MOUSE_UP:
 			if (event->button != 1)
 				return 0;
+			if (self->fill_drag_active_)
+			{
+				self->update_fill_drag(x, y);
+				self->fill_drag_active_ = false;
+				const table_selection source = self->fill_source_selection_;
+				const table_selection target = self->fill_target_selection_;
+				vgui_widget_set_cursor(widget, VGUI_CURSOR_ARROW);
+				vgui_widget_mark_dirty(widget);
+				if (self->fill_range_listener_ && source.valid() && target.valid() &&
+					!(source == target))
+					self->fill_range_listener_(source, target,
+						(event->mods & VGUI_MOD_CTRL) != 0);
+				return 1;
+			}
 			if (self->row_drag_active_)
 			{
 				const std::size_t from = self->row_drag_from_;
@@ -5407,6 +5779,13 @@ namespace vgui_editor_kit {
 		{
 			if (!self->editing_ && event->key == VGUI_KEY_ESCAPE)
 			{
+				if (self->fill_drag_active_)
+				{
+					self->fill_drag_active_ = false;
+					self->fill_target_selection_ = self->fill_source_selection_;
+					vgui_widget_mark_dirty(widget);
+					return 1;
+				}
 				if (self->row_drag_active_)
 				{
 					self->row_drag_active_ = false;
@@ -5539,6 +5918,11 @@ namespace vgui_editor_kit {
 		}
 
 		case VGUI_EVENT_LEAVE:
+			if (self->fill_handle_hover_)
+			{
+				self->fill_handle_hover_ = false;
+				vgui_widget_mark_dirty(widget);
+			}
 			if (self->hover_row_ != kNoRow || self->hover_column_ != -1)
 			{
 				self->hover_row_ = kNoRow;
@@ -5549,10 +5933,12 @@ namespace vgui_editor_kit {
 			return 0;
 
 		case VGUI_EVENT_CANCEL:
-			if (self->row_drag_active_ || self->resizing_ || self->resizing_row_ ||
+			if (self->fill_drag_active_ || self->row_drag_active_ || self->resizing_ || self->resizing_row_ ||
 				self->dragging_vbar_ ||
 				self->dragging_hbar_ || self->header_press_column_ >= 0)
 			{
+				self->fill_drag_active_ = false;
+				self->fill_target_selection_ = self->fill_source_selection_;
 				self->row_drag_active_ = false;
 				self->resizing_row_ = false;
 				self->drag_row_height_override_ = 0.0f;

@@ -240,6 +240,25 @@ namespace vgui_editor_kit {
 		std::function<std::size_t()> row_count;
 		std::function<std::string(std::size_t row, const std::string& column)>
 			cell_text;
+		/* Optional text-overflow predicates. cell_can_overflow gates the
+		 * source cell (text that may spill into empty neighbours);
+		 * cell_empty reports whether a neighbour is truly empty.  Without
+		 * them, any non-empty left-aligned text spills over neighbours
+		 * whose cell_text is empty. */
+		std::function<bool(std::size_t row, const std::string& column)>
+			cell_can_overflow;
+		std::function<bool(std::size_t row, const std::string& column)>
+			cell_empty;
+		/* Optional merged-span query for the anchor cell: how many
+		 * columns/rows its text covers (1x1 = unmerged).  Subordinate
+		 * cells report 0 so the anchor paints across the whole span. */
+		struct cell_span
+		{
+			int columns = 1;
+			int rows = 1;
+		};
+		std::function<cell_span(std::size_t row, const std::string& column)>
+			cell_span_for;
 		std::function<object_id(std::size_t row)> row_id;
 		/* Optional per-row height in logical units (0 = widget default
 		 * row height). Variable heights use a display-row prefix cache. */
@@ -604,6 +623,12 @@ namespace vgui_editor_kit {
 		/* Row-header bottom-edge drag commits a new logical height. */
 		using row_resize_listener = std::function<void(std::size_t source_row, float new_height)>;
 		void set_row_resize_listener(row_resize_listener listener);
+		/* Fill-handle drag: source is the selection at press, target is the
+		 * union rectangle covering source and the drop cell.  The widget
+		 * only draws the handle/preview; copying values is the host's job. */
+		using fill_range_listener = std::function<void(const table_selection& source,
+			const table_selection& target, bool series)>;
+		void set_fill_range_listener(fill_range_listener listener);
 		/* Forwards an event through the widget handler (embedding hosts and
 		 * tests without a real pointer). Coords are widget-local. */
 		int dispatch_event(const vgui_event* event);
@@ -856,8 +881,21 @@ namespace vgui_editor_kit {
 		float resize_start_y_ = 0.0f;
 		float resize_start_height_ = 0.0f;
 		float drag_row_height_override_ = 0.0f; // 拖拽预览的逻辑行高（0 = 无）
+		fill_range_listener fill_range_listener_;
+		bool fill_drag_active_ = false;
+		bool fill_handle_hover_ = false;
+		table_selection fill_source_selection_{};
+		table_selection fill_target_selection_{};
 		void ensure_row_prefix() const;
 		float row_height_px_for_display(std::size_t display) const;
+		/* Fill-handle centre in body-relative pixels (origin at the body
+		 * corner, scroll/freeze already applied). */
+		bool fill_handle_offset(float* x, float* y) const;
+		bool fill_handle_at(float content_x, float content_y) const;
+		void update_fill_drag(float content_x, float content_y);
+		bool cell_is_empty(std::size_t source_row, int column) const;
+		bool cell_can_overflow_text(std::size_t source_row, int column) const;
+		table_source::cell_span cell_span_at(std::size_t source_row, int column) const;
 		bool has_hidden_rows_ = false;
 		boundary_expand_listener boundary_expand_listener_;
 		float scroll_x_ = 0.0f;
