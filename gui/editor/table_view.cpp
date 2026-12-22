@@ -5733,6 +5733,12 @@ namespace vgui_editor_kit {
 							self->set_sort(column, true);
 					}
 				}
+				else if (column >= 0 && column < (int)self->columns_.size() &&
+					(event->mods & VGUI_MOD_SHIFT) == 0)
+				{
+					// 不可排序列：单击选中整列（排序列仍走上方排序切换）。
+					self->select_column(column);
+				}
 				return 1;
 			}
 			return 0;
