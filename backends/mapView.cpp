@@ -3126,16 +3126,13 @@ namespace hz
 				//}
 				auto so = loadso("icu");
 #else
-				auto so = loadso("libicu");
-				if (!so) loadso(dlln);
+				// POSIX 上主库是 libicuuc.so；此前先试不存在的 libicu.so 且丢弃
+				// 第二次加载结果、成功后又直接 return 0，icub 永远建不起来。
+				auto so = loadso(dlln);
+				if (!so) so = loadso("libicu");
 #endif // _WIN32
 
-				if (!so) {
-					so = loadso(dlln);
-					if (!so)
-						throw std::runtime_error("-1");
-					return 0;
-				}
+				if (!so) throw std::runtime_error("-1");
 				std::string n;
 				void* uc = 0;
 
