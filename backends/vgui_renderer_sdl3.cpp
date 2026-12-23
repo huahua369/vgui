@@ -53,6 +53,15 @@
 #include "shaders/spv_c/effect_present.vert.h"
 #include "shaders/spv_c/effect_present.frag.h"
 #include "shaders/spv_c/blur.spv.h"
+// MSL 版本（同一 Slang 源经 gen_msl.py 生成）：无 Vulkan 时回落 Metal 设备时使用。
+#include "shaders/msl_c/vg_vert.msl.h"
+#include "shaders/msl_c/vg_frag.msl.h"
+#include "shaders/msl_c/a_base3d_vert.msl.h"
+#include "shaders/msl_c/a_base3d_frag.msl.h"
+#include "shaders/msl_c/a_effect_mask_frag.msl.h"
+#include "shaders/msl_c/a_effect_present_vert.msl.h"
+#include "shaders/msl_c/a_effect_present_frag.msl.h"
+#include "shaders/msl_c/a_blur_comp.msl.h"
 
 #ifdef min
 #undef min
@@ -122,26 +131,60 @@ SDL_GPUShaderFormat detect_shader_format(SDL_GPUDevice* device)
 	const SDL_GPUShaderFormat formats = SDL_GetGPUShaderFormats(device);
 	if (formats & SDL_GPU_SHADERFORMAT_SPIRV)
 		return SDL_GPU_SHADERFORMAT_SPIRV;
+	if (formats & SDL_GPU_SHADERFORMAT_MSL)
+		return SDL_GPU_SHADERFORMAT_MSL;
 	return SDL_GPU_SHADERFORMAT_INVALID;
 }
 
+// 一份着色器模块的双格式源码：SPIR-V（Vulkan）与 MSL（Metal），按设备选择。
+struct ShaderSource
+{
+	const uint32_t* spirv;
+	size_t spirv_size;
+	const char* msl;
+	const char* msl_entry;
+};
+
+// 按设备格式选出实际字节码与入口名（MSL 入口经 Slang 重命名，如 main_0）。
+bool select_shader_code(SDL_GPUDevice* device, const ShaderSource& source,
+	const Uint8*& code, size_t& code_size, const char*& entrypoint, SDL_GPUShaderFormat& format)
+{
+	format = detect_shader_format(device);
+	if (format == SDL_GPU_SHADERFORMAT_SPIRV) {
+		code = reinterpret_cast<const Uint8*>(source.spirv);
+		code_size = source.spirv_size;
+		entrypoint = "main";
+		return true;
+	}
+	if (format == SDL_GPU_SHADERFORMAT_MSL) {
+		code = reinterpret_cast<const Uint8*>(source.msl);
+		code_size = std::strlen(source.msl);
+		entrypoint = source.msl_entry;
+		return true;
+	}
+	return false;
+}
+
 SDL_GPUShader* compile_shader(SDL_GPUDevice* device, SDL_GPUShaderStage stage,
-	const uint32_t* code, size_t code_size,
+	const ShaderSource& source,
 	int samplers, int uniform_buffers, int storage_buffers, int storage_textures)
 {
-	const SDL_GPUShaderFormat format = detect_shader_format(device);
-	if (format == SDL_GPU_SHADERFORMAT_INVALID) {
+	const Uint8* code = nullptr;
+	size_t code_size = 0;
+	const char* entrypoint = nullptr;
+	SDL_GPUShaderFormat format = SDL_GPU_SHADERFORMAT_INVALID;
+	if (!select_shader_code(device, source, code, code_size, entrypoint, format)) {
 		SDL_LogError(SDL_LOG_CATEGORY_GPU,
-			"vgui sdl3 renderer requires SPIR-V shader support");
+			"vgui sdl3 renderer requires SPIR-V or MSL shader support");
 		return nullptr;
 	}
 
 	SDL_GPUShaderCreateInfo info = {};
 	info.stage = stage;
 	info.format = format;
-	info.code = reinterpret_cast<const Uint8*>(code);
+	info.code = code;
 	info.code_size = code_size;
-	info.entrypoint = "main";
+	info.entrypoint = entrypoint;
 	info.num_samplers = samplers;
 	info.num_uniform_buffers = uniform_buffers;
 	info.num_storage_buffers = storage_buffers;
@@ -1408,9 +1451,9 @@ SDL_GPUGraphicsPipeline* get_fx_present_pipeline(vgpu_ctx_t* ctx,
 
 	SDL_GPUDevice* device = ctx->device->gpu_device;
 	SDL_GPUShader* vert = compile_shader(device, SDL_GPU_SHADERSTAGE_VERTEX,
-		a_effect_present_vert, sizeof(a_effect_present_vert), 0, 0, 0, 0);
+		{a_effect_present_vert, sizeof(a_effect_present_vert), a_effect_present_vert_msl, a_effect_present_vert_msl_entry}, 0, 0, 0, 0);
 	SDL_GPUShader* frag = compile_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-		a_effect_present_frag, sizeof(a_effect_present_frag), 2, 1, 0, 0);
+		{a_effect_present_frag, sizeof(a_effect_present_frag), a_effect_present_frag_msl, a_effect_present_frag_msl_entry}, 2, 1, 0, 0);
 	SDL_GPUGraphicsPipeline* pipeline = nullptr;
 	if (vert && frag) {
 		SDL_GPUColorTargetDescription ct = {};
@@ -1495,7 +1538,7 @@ bool ensure_fx_resources(vgpu_ctx_t* ctx, bool need_blur)
 	// mask：与 a_vg 顶点布局相同，片元只输出覆盖度 alpha，单采样、无混合。
 	if (!ctx->fx_mask_pipeline) {
 		SDL_GPUShader* mask_frag = compile_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-			a_effect_mask_frag, sizeof(a_effect_mask_frag), 0, 0, 0, 0);
+			{a_effect_mask_frag, sizeof(a_effect_mask_frag), a_effect_mask_frag_msl, a_effect_mask_frag_msl_entry}, 0, 0, 0, 0);
 		if (!mask_frag)
 			return false;
 		static const SDL_GPUVertexAttribute attributes[] = {
@@ -1555,10 +1598,9 @@ bool ensure_fx_resources(vgpu_ctx_t* ctx, bool need_blur)
 	// threadcount 约定（8,8,1）。
 	if (need_blur && !ctx->fx_blur_pipeline) {
 		SDL_GPUComputePipelineCreateInfo cp = {};
-		cp.code_size = sizeof(a_blur_comp);
-		cp.code = reinterpret_cast<const Uint8*>(a_blur_comp);
-		cp.entrypoint = "main";
-		cp.format = detect_shader_format(device);
+		const ShaderSource blur_source{a_blur_comp, sizeof(a_blur_comp), a_blur_comp_msl, a_blur_comp_msl_entry};
+		if (!select_shader_code(device, blur_source, cp.code, cp.code_size, cp.entrypoint, cp.format))
+			return false;
 		cp.num_samplers = 1;
 		cp.num_uniform_buffers = 1;
 		cp.num_readwrite_storage_textures = 1;
@@ -2445,13 +2487,13 @@ vgpu_device_t* vgpu_create_device(SDL_GPUDevice* gpu_device, bool managed)
 	device->retired_color_tiles = ovg_sdl3_color_tiles::retirement::attach(gpu_device);
 
 	device->vg_vert = compile_shader(gpu_device, SDL_GPU_SHADERSTAGE_VERTEX,
-		vg_vert, sizeof(vg_vert), 0, 1, 0, 0);
+		{vg_vert, sizeof(vg_vert), vg_vert_msl, vg_vert_msl_entry}, 0, 1, 0, 0);
 	device->vg_frag = compile_shader(gpu_device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-		vg_frag, sizeof(vg_frag), 1, 1, 0, 0);
+		{vg_frag, sizeof(vg_frag), vg_frag_msl, vg_frag_msl_entry}, 1, 1, 0, 0);
 	device->geom_vert = compile_shader(gpu_device, SDL_GPU_SHADERSTAGE_VERTEX,
-		a_base3d_vert, sizeof(a_base3d_vert), 0, 1, 0, 0);
+		{a_base3d_vert, sizeof(a_base3d_vert), a_base3d_vert_msl, a_base3d_vert_msl_entry}, 0, 1, 0, 0);
 	device->geom_frag = compile_shader(gpu_device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-		a_base3d_frag, sizeof(a_base3d_frag), 1, 0, 0, 0);
+		{a_base3d_frag, sizeof(a_base3d_frag), a_base3d_frag_msl, a_base3d_frag_msl_entry}, 1, 0, 0, 0);
 
 	if (!device->vg_vert || !device->vg_frag || !device->geom_vert || !device->geom_frag) {
 		// Only CPU-side shader handles were created; no command is in flight.
