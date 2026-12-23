@@ -1771,6 +1771,12 @@ extern "C" {
 	VGUI_API void vgui_edit_set_placeholder(vgui_widget* edit, const char* text);
 	VGUI_API void vgui_edit_set_password(vgui_widget* edit, char mask);
 	VGUI_API void vgui_edit_set_multiline(vgui_widget* edit, int multiline);
+	/* Soft-wrap long logical lines at the widget's inner width (multiline
+	 * only; LTR only — RTL falls back to unwrapped logical lines). Wrapping
+	 * is a view property: the stored text is unchanged and no horizontal
+	 * scrolling occurs while it is enabled. Default off. */
+	VGUI_API void vgui_edit_set_wrap(vgui_widget* edit, int wrap);
+	VGUI_API int vgui_edit_get_wrap(vgui_widget* edit);
 	VGUI_API void vgui_edit_set_readonly(vgui_widget* edit, int readonly);
 	/* Non-zero skips the filled background so the parent panel shows through;
 	 * the border, text, selection and focus ring still draw.  Zero restores

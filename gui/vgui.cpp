@@ -773,6 +773,15 @@ struct vgui_navigation_links
 	std::array<std::weak_ptr<vgui_navigation_links>, 4> directions;
 };
 
+// One visual (soft-wrapped) segment of an edit line: byte range
+// [start, end) in edit_text, not including the logical line's '\n'.
+struct vgui_edit_visual_line
+{
+	int start = 0;
+	int end = 0;
+	int logical_end = 0;
+};
+
 struct vgui_widget
 {
 	vgui_context* ctx = nullptr;
@@ -887,10 +896,12 @@ struct vgui_widget
 	uint32_t has_drop_target : 1 = 0;	// F03 按值保存的 drop 描述符
 	uint32_t focus_trap : 1 = 0;		// E05
 	uint32_t multiline : 1 = 0;
+	uint32_t edit_wrap : 1 = 0;
 	uint32_t password : 1 = 0;
 	uint32_t readonly : 1 = 0;
 	uint32_t background_transparent : 1 = 0;	// 1 = skip the background fill
 	uint32_t edit_content_w_valid : 1 = 0;
+	uint32_t edit_visual_valid : 1 = 0;
 	uint32_t custom_clip_content : 1 = 1;	// 0 = 允许超出控件边界绘制
 	uint32_t wants_text_input : 1 = 0;
 	uint32_t text_input_rect_set : 1 = 0;
@@ -941,6 +952,10 @@ struct vgui_widget
 	float edit_content_w = 0;
 	const font_familys_t* edit_content_font = nullptr;
 	float edit_content_font_size = 0;
+	float edit_visual_iw = -1.0f;
+	const font_familys_t* edit_visual_font = nullptr;
+	float edit_visual_font_size = 0.0f;
+	std::vector<vgui_edit_visual_line> edit_visual_lines;
 	float caret_blink = 0;
 	float caret_width = 1.0f;
 	vgui_color sel_color = 0;	// 0 -> theme.edit_selection
@@ -1937,6 +1952,8 @@ static std::vector<std::string> vgui_wrap_text(vgui_context* ctx, vgui_widget* o
 	return lines;
 }
 
+static bool vgui_edit_wrap_active(const vgui_widget* w);
+
 // Widest rendered line of an edit box. Shaping is not cheap, so cache it per
 // widget/font instead of rebuilding the password mask and run on every frame
 // and scrollbar hit test.
@@ -1946,6 +1963,8 @@ static float vgui_edit_content_width(vgui_widget* w)
 	vgui_context* ctx = w->ctx;
 	font_familys_t* font = vgui_font_for(ctx, w);
 	float fs = vgui_font_size(ctx, w);
+	if (vgui_edit_wrap_active(w) && !vgui_is_rtl(ctx))
+		return std::max(0.0f, w->abs_w - w->padding[0] - w->padding[2]);
 	if (w->edit_content_w_valid &&
 		w->edit_content_font == font &&
 		w->edit_content_font_size == fs)
@@ -1971,7 +1990,93 @@ static float vgui_edit_content_width(vgui_widget* w)
 
 static void vgui_edit_invalidate_content_width(vgui_widget* w)
 {
-	if (w) w->edit_content_w_valid = 0;
+	if (w)
+	{
+		w->edit_content_w_valid = 0;
+		w->edit_visual_valid = 0;
+	}
+}
+
+// Soft-wrap segments for a multiline edit at the given inner width.
+// Cached per widget/font/width and invalidated with the content width.
+// RTL and non-wrapping edits fall back to one segment per logical line.
+static const std::vector<vgui_edit_visual_line>& vgui_edit_get_visual_lines(vgui_widget* w, float iw)
+{
+	static const std::vector<vgui_edit_visual_line> kEmpty;
+	if (!w || !w->edit_wrap || !w->multiline) return kEmpty;
+	vgui_context* ctx = w->ctx;
+	font_familys_t* font = vgui_font_for(ctx, w);
+	float fs = vgui_font_size(ctx, w);
+	if (w->edit_visual_valid && w->edit_visual_iw == iw &&
+		w->edit_visual_font == font && w->edit_visual_font_size == fs)
+		return w->edit_visual_lines;
+
+	w->edit_visual_lines.clear();
+	const std::string& text = w->edit_text;
+	const int size = (int)text.size();
+	const bool canWrap = iw > 1.0f && !vgui_is_rtl(ctx);
+	auto emitLogical = [&](int lb, int le) {
+		if (le <= lb || !canWrap)
+		{
+			w->edit_visual_lines.push_back({ lb, le, le });
+			return;
+		}
+		std::string line = text.substr((size_t)lb, (size_t)(le - lb));
+		std::string shown = vgui_edit_shown_text(w, line);
+		vgui_shaped_text shaped;
+		vgui_text_shaped(w, shown.data(), (int)shown.size(), shaped);
+		if (shaped.byte_x.empty() || shaped.width <= iw)
+		{
+			w->edit_visual_lines.push_back({ lb, le, le });
+			return;
+		}
+		auto emitSeg = [&](int sShown, int eShown) {
+			int a = lb + vgui_edit_shown_to_line_byte(line, shown, sShown);
+			int b = lb + vgui_edit_shown_to_line_byte(line, shown, eShown);
+			w->edit_visual_lines.push_back({ a, b, le });
+		};
+		int segStart = 0;
+		int lastBreak = 0;
+		int i = 0;
+		while (i < (int)shown.size())
+		{
+			int nxt = vgui_u8_next(shown, i);
+			float wd = shaped.byte_x[(size_t)nxt] - shaped.byte_x[(size_t)segStart];
+			if (wd > iw && i > segStart)
+			{
+				int brk = lastBreak > segStart ? lastBreak : i;
+				emitSeg(segStart, brk);
+				segStart = brk;
+				lastBreak = segStart;
+				continue;
+			}
+			i = nxt;
+			if (i > 0 && (shown[(size_t)i - 1] == ' ' || shown[(size_t)i - 1] == '\t'))
+				lastBreak = i;
+		}
+		emitSeg(segStart, (int)shown.size());
+	};
+	int lb = 0;
+	for (;;)
+	{
+		int le = lb;
+		while (le < size && text[(size_t)le] != '\n') ++le;
+		emitLogical(lb, le);
+		if (le >= size) break;
+		lb = le + 1;
+	}
+	if (w->edit_visual_lines.empty())
+		w->edit_visual_lines.push_back({ 0, 0, 0 });
+	w->edit_visual_valid = 1;
+	w->edit_visual_iw = iw;
+	w->edit_visual_font = font;
+	w->edit_visual_font_size = fs;
+	return w->edit_visual_lines;
+}
+
+static bool vgui_edit_wrap_active(const vgui_widget* w)
+{
+	return w && w->edit_wrap && w->multiline;
 }
 
 static int vgui_text_lines(const std::string& text)
@@ -1981,6 +2086,14 @@ static int vgui_text_lines(const std::string& text)
 	return n;
 }
 
+// Line count as displayed: visual (wrapped) segments when wrap is active.
+static int vgui_edit_display_lines(vgui_widget* w, float iw)
+{
+	if (vgui_edit_wrap_active(w))
+		return (int)vgui_edit_get_visual_lines(w, iw).size();
+	return w ? vgui_text_lines(w->edit_text) : 0;
+}
+
 static void vgui_edit_clamp_scroll(vgui_widget* w)
 {
 	if (!w) return;
@@ -1988,9 +2101,11 @@ static void vgui_edit_clamp_scroll(vgui_widget* w)
 	float iw = std::max(0.0f, w->abs_w - w->padding[0] - w->padding[2]);
 	float ih = std::max(0.0f, w->abs_h - w->padding[1] - w->padding[3]);
 	float lh = std::max(1.0f, vgui_line_height(w->ctx, w));
-	float max_sx = std::max(0.0f, vgui_edit_content_width(w) - iw + st.edit.scrollbar_extra_scroll);
+	float max_sx = vgui_edit_wrap_active(w) && !vgui_is_rtl(w->ctx)
+		? 0.0f
+		: std::max(0.0f, vgui_edit_content_width(w) - iw + st.edit.scrollbar_extra_scroll);
 	float max_sy = w->multiline
-		? std::max(0.0f, (float)vgui_text_lines(w->edit_text) * lh - ih)
+		? std::max(0.0f, (float)vgui_edit_display_lines(w, iw) * lh - ih)
 		: 0.0f;
 	w->edit_scroll_x = vgui_clampf(w->edit_scroll_x, 0.0f, max_sx);
 	w->edit_scroll_y = vgui_clampf(w->edit_scroll_y, 0.0f, max_sy);
@@ -2006,7 +2121,8 @@ static bool vgui_edit_vbar_visible(vgui_widget* w, float ih)
 {
 	if (!w || !w->multiline || ih <= w->ctx->style.edit.scrollbar_min_track) return false;
 	float lh = std::max(1.0f, vgui_line_height(w->ctx, w));
-	return (float)vgui_text_lines(w->edit_text) * lh > ih + 0.5f;
+	float iw = std::max(0.0f, w->abs_w - w->padding[0] - w->padding[2]);
+	return (float)vgui_edit_display_lines(w, iw) * lh > ih + 0.5f;
 }
 
 static void vgui_recording_invalidate_chain(vgui_widget* w, bool all_ancestors = false);
@@ -8314,6 +8430,27 @@ static void vgui_edit_ensure_visible(vgui_widget* w)
 	float lh = vgui_line_height(w->ctx, w);
 	float inner_w = std::max(0.0f, w->abs_w - w->padding[0] - w->padding[2]);
 	float inner_h = std::max(0.0f, w->abs_h - w->padding[1] - w->padding[3]);
+	if (vgui_edit_wrap_active(w) && !vgui_is_rtl(w->ctx))
+	{
+		const std::vector<vgui_edit_visual_line>& vls = vgui_edit_get_visual_lines(w, inner_w);
+		int vi = 0;
+		for (int i = 0; i < (int)vls.size(); ++i)
+		{
+			const vgui_edit_visual_line& vl = vls[(size_t)i];
+			if (w->edit_cursor >= vl.start && (w->edit_cursor < vl.end || vl.end == vl.logical_end))
+			{
+				vi = i;
+				break;
+			}
+			if (i == (int)vls.size() - 1) vi = i;
+		}
+		float cy = vi * lh;
+		w->edit_scroll_x = 0.0f;
+		if (cy - w->edit_scroll_y > inner_h - lh) w->edit_scroll_y = cy - inner_h + lh;
+		if (cy - w->edit_scroll_y < 0) w->edit_scroll_y = cy;
+		vgui_edit_clamp_scroll(w);
+		return;
+	}
 	int line = 0, col = 0;
 	vgui_edit_line_col(w->edit_text, w->edit_cursor, line, col);
 	(void)col;
@@ -8739,6 +8876,19 @@ static int vgui_edit_index_at(vgui_widget* w, float x, float y)
 	bool rtl = vgui_is_rtl(w->ctx);
 	float tx = rtl ? ix + w->edit_scroll_x : ix - w->edit_scroll_x;
 	float tx_x = x - tx;
+	if (vgui_edit_wrap_active(w) && !rtl)
+	{
+		const std::vector<vgui_edit_visual_line>& vls = vgui_edit_get_visual_lines(w, iw);
+		if (!vls.empty())
+		{
+			float lh = std::max(1.0f, vgui_line_height(w->ctx, w));
+			float ly = y - w->abs_y - w->padding[1] + w->edit_scroll_y;
+			int vi = (int)std::floor(ly / lh);
+			vi = std::clamp(vi, 0, (int)vls.size() - 1);
+			const vgui_edit_visual_line& seg = vls[(size_t)vi];
+			return vgui_edit_byte_from_x(w, seg.start, seg.end, tx_x);
+		}
+	}
 	int line = vgui_edit_line_at_y(w, y);
 	int lb = 0, le = 0;
 	vgui_edit_line_bytes(w->edit_text, line, lb, le);
@@ -9593,7 +9743,7 @@ static bool vgui_scrollbar_geom(vgui_widget* w, int axis, vgui_scrollbar_info* g
 		if (!w->multiline || iw <= 1.0f || ih <= 1.0f) return false;
 		if (!vgui_edit_vbar_visible(w, ih)) return false;
 		float lh = std::max(1.0f, vgui_line_height(w->ctx, w));
-		float ch = (float)vgui_text_lines(w->edit_text) * lh;
+		float ch = (float)vgui_edit_display_lines(w, iw) * lh;
 		float corner = st.edit.scrollbar_width + st.edit.scrollbar_inset;
 		float track_end = vgui_edit_hbar_visible(w, iw)
 			? w->abs_y + w->abs_h - corner : iy + ih;
@@ -14587,6 +14737,7 @@ static void vgui_draw_edit(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 		vgui_shaped_text shaped;
 		int line_start = 0;
 		int line_end = 0;
+		int logical_end = 0;
 		int caret_byte = 0;
 		float ty = 0;
 		float origin_x = 0;
@@ -14594,19 +14745,39 @@ static void vgui_draw_edit(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 	std::vector<vgui_edit_draw_line> draw_lines;
 	std::vector<vgui_sel_band> sel_bands;
 
-	int line_start = 0;
-	int line_index = 0;
-	while (line_start <= (int)w->edit_text.size())
+	// 绘制段：换行开启时用视觉行（逻辑行软折行），否则逐逻辑行（原行为）。
+	struct vgui_edit_seg { int start; int end; int logical_end; };
+	std::vector<vgui_edit_seg> segs;
+	if (vgui_edit_wrap_active(w) && !rtl)
 	{
-		int line_end = line_start;
-		while (line_end < (int)w->edit_text.size() && w->edit_text[(size_t)line_end] != '\n') line_end++;
+		for (const vgui_edit_visual_line& vl : vgui_edit_get_visual_lines(w, iw))
+			segs.push_back({ vl.start, vl.end, vl.logical_end });
+	}
+	else
+	{
+		int ls = 0;
+		for (;;)
+		{
+			int le = ls;
+			while (le < (int)w->edit_text.size() && w->edit_text[(size_t)le] != '\n') ++le;
+			segs.push_back({ ls, le, le });
+			if (le >= (int)w->edit_text.size() || !w->multiline) break;
+			ls = le + 1;
+		}
+	}
+
+	for (size_t seg_index = 0; seg_index < segs.size(); ++seg_index)
+	{
+		int line_start = segs[seg_index].start;
+		int line_end = segs[seg_index].end;
+		int logical_end = segs[seg_index].logical_end;
 		std::string line = w->edit_text.substr((size_t)line_start, (size_t)(line_end - line_start));
 		std::string shown = vgui_edit_shown_text(w, line);
 		vgui_shaped_text shaped;
 		vgui_text_shaped(w, shown.data(), (int)shown.size(), shaped);
 		float origin_x = vgui_edit_line_origin_x(w, ix, iw, shown.data(),
 			(int)shown.size(), shaped.width);
-		float ty = iy - w->edit_scroll_y + line_index * lh;
+		float ty = iy - w->edit_scroll_y + (float)seg_index * lh;
 
 		if (sel_b > sel_a && sel_a < line_end && sel_b > line_start)
 		{
@@ -14633,8 +14804,8 @@ static void vgui_draw_edit(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 				x1 = std::max(x1, bx);
 			}
 			if (x0 > x1) std::swap(x0, x1);
-			// 选中换行符时补一小段尾巴，让跨行选中看起来是连续的
-			if (sel_b > line_end)
+			// 选中换行符时补一小段尾巴，让跨行选中看起来是连续的（仅逻辑行末）
+			if (sel_b > line_end && line_end == logical_end)
 			{
 				float tail = std::min(st.edit.selection_tail_max_width, lh * st.edit.selection_tail_line_ratio);
 				if (xb >= xa) x1 += tail;
@@ -14660,14 +14831,10 @@ static void vgui_draw_edit(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 		dl.shown = std::move(shown);
 		dl.line_start = line_start;
 		dl.line_end = line_end;
+		dl.logical_end = logical_end;
 		dl.ty = ty;
 		dl.origin_x = origin_x;
 		draw_lines.push_back(std::move(dl));
-
-		if (line_end >= (int)w->edit_text.size()) break;
-		line_start = line_end + 1;
-		line_index++;
-		if (!w->multiline) break;
 	}
 
 	// 先一次性填充整个选区的并集，再画文字，避免逐行重叠导致半透明色块叠深。
@@ -14683,7 +14850,7 @@ static void vgui_draw_edit(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 	{
 		vgui_draw_text(ctx, cb, vg, w, dl.shown, tx, dl.ty, std::max(iw, 1.0f), lh, color, 0.0f, 0.5f);
 
-		if (w->focused && w->edit_cursor >= dl.line_start && w->edit_cursor <= dl.line_end)
+		if (w->focused && w->edit_cursor >= dl.line_start && (w->edit_cursor < dl.line_end || dl.line_end == dl.logical_end))
 		{
 			// Draw the caret only for the line containing the cursor.
 			float cx = dl.origin_x + dl.shaped.byte_x[(size_t)dl.caret_byte];
@@ -14693,7 +14860,7 @@ static void vgui_draw_edit(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 				vgui_fill_rect(cb, vg, cx, dl.ty, w->caret_width, lh, 0, color);
 		}
 
-		if (!w->ime_text.empty() && w->edit_cursor >= dl.line_start && w->edit_cursor <= dl.line_end)
+		if (!w->ime_text.empty() && w->edit_cursor >= dl.line_start && (w->edit_cursor < dl.line_end || dl.line_end == dl.logical_end))
 		{
 			float cx = dl.origin_x + dl.shaped.byte_x[(size_t)dl.caret_byte];
 			float ime_w = std::max(iw, 1.0f);
@@ -20996,6 +21163,21 @@ extern "C" {
 		vgui_edit_invalidate_content_width(edit);
 		vgui_edit_clamp_scroll(edit);
 		vgui_mark_dirty(edit);
+	}
+
+	void vgui_edit_set_wrap(vgui_widget* edit, int wrap)
+	{
+		if (!edit) return;
+		edit->edit_wrap = wrap ? 1 : 0;
+		vgui_edit_invalidate_content_width(edit);
+		if (edit->edit_wrap) edit->edit_scroll_x = 0;
+		vgui_edit_clamp_scroll(edit);
+		vgui_mark_dirty(edit);
+	}
+
+	int vgui_edit_get_wrap(vgui_widget* edit)
+	{
+		return edit && edit->edit_wrap ? 1 : 0;
 	}
 
 	void vgui_edit_set_readonly(vgui_widget* edit, int readonly)
