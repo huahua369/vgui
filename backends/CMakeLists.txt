@@ -36,8 +36,7 @@ target_include_directories(libvgui
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${VGUI_SOURCE_DIR}/gui
-        ${VGUI_SOURCE_DIR}/backends
-        ${VGUI_SOURCE_DIR}/third_party/ovg/ovg)
+        ${VGUI_SOURCE_DIR}/backends)
 
 # Text measurement and font metrics now live in libovg (ovg_fonts.cpp), so
 # libvgui no longer needs a direct HarfBuzz dependency.  libovg is part of the

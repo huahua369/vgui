@@ -64,8 +64,7 @@ target_include_directories(vgui_editor_kit
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${VGUI_SOURCE_DIR}/gui
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${VGUI_SOURCE_DIR}/third_party/ovg/ovg)
+        ${CMAKE_CURRENT_SOURCE_DIR})
 
 target_link_libraries(vgui_editor_kit
     PUBLIC vgui::vgui

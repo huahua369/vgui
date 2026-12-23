@@ -21,8 +21,7 @@ target_include_directories(vgui_chart
         $<BUILD_INTERFACE:${VGUI_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
-        ${VGUI_SOURCE_DIR}/gui
-        ${VGUI_SOURCE_DIR}/third_party/ovg/ovg)
+        ${VGUI_SOURCE_DIR}/gui)
 
 target_link_libraries(vgui_chart
     PUBLIC

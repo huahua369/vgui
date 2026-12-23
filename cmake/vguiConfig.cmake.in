@@ -3,6 +3,7 @@
 include(CMakeFindDependencyMacro)
 
 find_dependency(SDL3 CONFIG)
+find_dependency(ovg)
 find_dependency(glm CONFIG)
 find_dependency(harfbuzz CONFIG)
 find_dependency(Fontconfig)

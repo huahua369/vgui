@@ -29,7 +29,7 @@ UI 侧维护控件树、布局和交互状态；绘制时遍历控件树，将�
 | **滚动** | 面板横向/纵向滚动；滚轮、拖动滚动条、点击轨道、程序化滚动；支持嵌套滚动面板 |
 | **渲染** | 基于 OVG 的矢量路径、圆角矩形、文本和裁剪；SDL3 GPU 后端 |
 | **离屏渲染目标** | 持久离屏 FBO + 稳定 `vgui_texture`：录制原始矢量或整个 `vgui_context`，并入宿主的一次 `vgpu_render_frame()`；原地 resize 后纹理指针不变，`clear=0` 可累积绘制，创建/运行错误可查询 |
-| **工程** | CMake + vcpkg 清单，可安装的 CMake 包（`vgui::vgui` / `vgui::editor_kit` / `vgui::ovg`），附带控件演示、游戏编辑器示例、无需窗口/GPU 的模型自测与离屏截图回归（CTest） |
+| **工程** | CMake + vcpkg 清单，可安装的 CMake 包（`vgui::vgui` / `vgui::editor_kit`，及独立发布的 `ovg::ovg`），附带控件演示、游戏编辑器示例、无需窗口/GPU 的模型自测与离屏截图回归（CTest） |
 
 ### 界面截图
 
@@ -1407,14 +1407,14 @@ cmake --build out/build/x64-debug
 cmake --install out/build/x64-debug --prefix out/install/x64-debug
 ```
 
-安装后的 CMake 包导出四个目标：
+安装后的 CMake 包导出三个 vgui 目标；OVG 是独立发布的 CMake 包，随同一安装前缀装出，配置 `vgui` 时会自动 `find_dependency(ovg)`：
 
 | 目标 | 内容 |
 |---|---|
 | `vgui::vgui` | 核心 C API + SDL3 后端静态库 |
 | `vgui::editor_kit` | 编辑器组件层（`VGUI_BUILD_EDITOR_KIT=ON` 时） |
 | `vgui::chart` | 可选图表/仪表盘模块（`VGUI_BUILD_CHART=ON` 时） |
-| `vgui::ovg` | OVG 静态库与公共头（`ovg_c.h` / `ovg.h` / `ovg_fonts.h`），随 vgui 一起导出 |
+| `ovg::ovg` | OVG 静态库与公共头，由 `ovg` 包自己导出（`find_package(ovg)`）；构建树内另有 `vgui::ovg` 别名兼容既有引用 |
 
 消费者项目：
 
@@ -1446,7 +1446,7 @@ C++ 编辑器组件使用 `<vgui/editor/vgui_editor_kit.h>`；纯 C 宿主改用
 
 直接使用 SDL3 后端时包含 `<vgui/backend/vgui_sdl3.h>`（窗口、输入、DPI、`gui_viewport` 与 `vgui_render_target`）和/或 `<vgui/backend/vgui_renderer_sdl3.h>`（`vgpu_*` 渲染器、FBO 与原生纹理桥）；共享事件类型在 `<vgui/backend/vgui_backend_types.h>`。持久离屏目标也可单独包含 `<vgui/backend/vgui_render_target.h>`。
 
-Stage B 的安装树包含 SDL3 后端公共头与 OVG 公共头，`vgui::ovg` 目标带有安装后的 include 目录。OVG 的 `ovg_renderer_sdl3.h` 不安装，因为其中的 `vg_fbo_t` 与 vgui 自己的定义冲突；`backends/vgui_sdl3.h`、`backends/vgui_renderer_sdl3.h` 仅作为源码树兼容 shim 保留。vgui 自身的公共头使用英文注释；安装的 OVG 上游头仍保留其中文注释并以 UTF-8 保存，链接 `vgui::vgui` 或 `vgui::ovg` 的 MSVC 消费者会通过导出接口自动获得 `/utf-8`。OVG 的 `ovg_c.h` / `ovg_fonts.h` 沿用 OVG 的约定，使用前需先包含 `<glm/glm.hpp>`；vgui 的后端公共头已代为包含。
+Stage B 的安装树包含 SDL3 后端公共头与 OVG 公共头；`ovg::ovg` 目标带有安装后的 include 目录。OVG 的 `ovg_renderer_sdl3.h` 虽由 ovg 包安装，但其中的 `vg_fbo_t` 与 vgui 自己的定义冲突，不要在同一翻译单元同时包含它与 vgui 后端公共头；`backends/vgui_sdl3.h`、`backends/vgui_renderer_sdl3.h` 仅作为源码树兼容 shim 保留。vgui 自身的公共头使用英文注释；安装的 OVG 上游头仍保留其中文注释并以 UTF-8 保存，链接 `vgui::vgui` 或 `ovg::ovg` 的 MSVC 消费者会通过导出接口自动获得 `/utf-8`。OVG 的 `ovg_c.h` / `ovg_fonts.h` 沿用 OVG 的约定，使用前需先包含 `<glm/glm.hpp>`；vgui 的后端公共头已代为包含。
 
 包配置会通过 `find_dependency` 查找 SDL3、glm、HarfBuzz、ICU（自动断行）、Fontconfig、pkg-config（Clipper2、Clipper2Z、harfbuzz-raster），以及 editor kit 或 chart 需要的 nlohmann_json；这些依赖仍需由 vcpkg 工具链或 `CMAKE_PREFIX_PATH` 提供。可用选项：`VGUI_BUILD_SAMPLES`（默认仅顶层 ON）、`VGUI_BUILD_EDITOR_KIT`（默认 ON）、`VGUI_BUILD_CHART`（默认 ON）、`VGUI_INSTALL`（默认仅顶层 ON）。作为子目录集成时可关闭示例和安装：
 

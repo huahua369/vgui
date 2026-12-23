@@ -98,30 +98,21 @@ if(VGUI_CORE_ONLY)
 endif()
 add_subdirectory(third_party/ovg)
 
-# OVG 自己的 CMakeLists 把输出目录重置为 third_party/ovg/out/bin。完整构建与
-# core-only 构建的 libovg 源文件集合不同（core-only 关闭 SDL3 渲染器），必须
-# 分目录输出；否则先后构建两种配置会互相覆盖，下一次构建可能复用错误的静态库。
-if(VGUI_IS_TOP_LEVEL AND VGUI_CORE_ONLY)
-    set_target_properties(libovg PROPERTIES
-        ARCHIVE_OUTPUT_DIRECTORY "${VGUI_SOURCE_DIR}/out/bin/${VGUI_BIN_SUFFIX}")
-endif()
-
-# libovg 由 third_party/ovg 定义；这里补齐供 vgui 构建树和安装包使用的
-# 公开 include 目录与导出名。Stage B 起 vgui 的 SDL3 后端公共头会直接
-# 暴露 OVG 类型，因此 OVG 公共头也随 vgui 一起安装。
+# OVG 是独立发布的 CMake 包：它自己提供 ovg::ovg 目标、公开 include 目录、
+# 安装规则与包配置，vgui 只通过公开接口消费，不再代管它在 vguiTargets 中的
+# 导出与头文件安装。完整构建与 core-only 关闭 SDL3 渲染器时源码集合不同，
+# 但两者都走 vgui 顶层设置的 LIBRARY_OUTPUT_PATH（按 VGUI_BIN_SUFFIX 分目录），
+# 不再需要改写 libovg 的输出目录。保留 vgui::ovg 别名仅供构建树内既有引用
+# 使用；安装后消费方应使用 ovg::ovg（vguiConfig 会先 find_dependency(ovg)）。
 add_library(vgui::ovg ALIAS libovg)
-set_target_properties(libovg PROPERTIES EXPORT_NAME ovg)
-target_include_directories(libovg PUBLIC
-    $<BUILD_INTERFACE:${VGUI_SOURCE_DIR}/third_party/ovg/ovg>
-    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
 add_subdirectory(backends)
 
 # 公共头包含 UTF-8 中文注释；把 /utf-8 传给消费者，避免 MSVC 在非 UTF-8
-# 代码页下按本地编码解析头文件。C 和 C++ 目标都接受该选项。
+# 代码页下按本地编码解析头文件。C 和 C++ 目标都接受该选项。libovg 的 /utf-8
+# 由 ovg 自身以 PUBLIC 传递，vgui 不再代加。
 if(MSVC)
     target_compile_options(libvgui INTERFACE /utf-8)
-    target_compile_options(libovg INTERFACE /utf-8)
 endif()
 
 if(VGUI_BUILD_CHART)
@@ -138,7 +129,7 @@ if(VGUI_BUILD_SAMPLES)
 endif()
 
 if(VGUI_INSTALL)
-    install(TARGETS libvgui libovg
+    install(TARGETS libvgui
         EXPORT vguiTargets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -181,13 +172,10 @@ if(VGUI_INSTALL)
             DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/vgui)
     endif()
 
-    # vgui 的 SDL3 后端公共头暴露 OVG 类型；安装 OVG 的公共 C/C++ 头。
-    # ovg_renderer_sdl3.h 不安装：它定义了与 vgui vg_fbo_t 冲突的同名结构。
-    install(FILES
-        third_party/ovg/ovg/ovg_c.h
-        third_party/ovg/ovg/ovg.h
-        third_party/ovg/ovg/ovg_fonts.h
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    # OVG 公共头与 libovg 由 ovg 自身的安装规则随同一安装前缀装出（ovg::ovg）；
+    # vgui 包仅通过 find_dependency(ovg) 把 ovg::ovg 带入消费方构建。
+    # 注意 ovg_renderer_sdl3.h 定义了与 vgui vg_fbo_t 冲突的同名结构，
+    # 消费方不要在同一翻译单元同时包含它与 vgui 后端公共头。
 
     # 旧 include 路径的兼容 shim。editor shim 只在 editor kit 实际构建时安装。
     install(FILES include/vgui.h

@@ -121,8 +121,9 @@ add_library(vgui_sample_common INTERFACE)
 target_include_directories(vgui_sample_common INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${VGUI_SOURCE_DIR}/gui
-    ${VGUI_SOURCE_DIR}/backends
-    ${VGUI_SOURCE_DIR}/third_party/ovg/ovg)
+    ${VGUI_SOURCE_DIR}/backends)
+# OVG 头路径由 libovg 的 PUBLIC 接口传递，不再直引用子模块源码目录。
+target_link_libraries(vgui_sample_common INTERFACE libovg)
 
 # ---- 公共头文件自包含检查 ----
 # 每个安装的公共头单独生成一个翻译单元，只通过公共 include 目录解析依赖。
