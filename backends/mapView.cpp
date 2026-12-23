@@ -65,7 +65,7 @@
 
 #ifdef _WIN32
 #define fseeki64 _fseeki64
-#define ftelli64 _ftello64
+#define ftelli64 _ftelli64
 #elif defined(__APPLE__)
 // Darwin 的 off_t 原生 64 位，无 *64 后缀符号，直接映射到无后缀版本。
 #define fseeki64 fseeko
