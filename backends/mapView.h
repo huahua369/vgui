@@ -29,16 +29,6 @@ guiSetStr(_edit_cmdout, buf);
 
 #endif // !RWread
 
-#ifndef fseeki64
-#ifdef _WIN32
-#define fseeki64 _fseeki64
-#define ftelli64 _ftelli64
-#else			
-#define fseeki64 fseeko64
-#define ftelli64 ftello64
-#endif // _WIN32
-#endif
-
 #ifndef NO_MAPFILE
 #ifndef _MFILE_
 #define _MFILE_
