@@ -52,7 +52,9 @@
 #define mkdirw(a,b) _wmkdir(a)
 #else
 #include <sys/stat.h>
+#if defined(__linux__)
 #include <sys/inotify.h>
+#endif
 #endif
 #if __has_include(<glib.h>)
 #include <glib.h>
