@@ -8437,7 +8437,7 @@ static void vgui_edit_ensure_visible(vgui_widget* w)
 		for (int i = 0; i < (int)vls.size(); ++i)
 		{
 			const vgui_edit_visual_line& vl = vls[(size_t)i];
-			if (w->edit_cursor >= vl.start && (w->edit_cursor < vl.end || vl.end == vl.logical_end))
+			if (w->edit_cursor >= vl.start && (w->edit_cursor < vl.end || (w->edit_cursor == vl.end && vl.end == vl.logical_end)))
 			{
 				vi = i;
 				break;
@@ -14850,7 +14850,7 @@ static void vgui_draw_edit(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 	{
 		vgui_draw_text(ctx, cb, vg, w, dl.shown, tx, dl.ty, std::max(iw, 1.0f), lh, color, 0.0f, 0.5f);
 
-		if (w->focused && w->edit_cursor >= dl.line_start && (w->edit_cursor < dl.line_end || dl.line_end == dl.logical_end))
+		if (w->focused && w->edit_cursor >= dl.line_start && (w->edit_cursor < dl.line_end || (w->edit_cursor == dl.line_end && dl.line_end == dl.logical_end)))
 		{
 			// Draw the caret only for the line containing the cursor.
 			float cx = dl.origin_x + dl.shaped.byte_x[(size_t)dl.caret_byte];
@@ -14860,7 +14860,7 @@ static void vgui_draw_edit(vgui_widget* w, ovg_ctx_cb* cb, rvg_t* vg, vgui_clip_
 				vgui_fill_rect(cb, vg, cx, dl.ty, w->caret_width, lh, 0, color);
 		}
 
-		if (!w->ime_text.empty() && w->edit_cursor >= dl.line_start && (w->edit_cursor < dl.line_end || dl.line_end == dl.logical_end))
+		if (!w->ime_text.empty() && w->edit_cursor >= dl.line_start && (w->edit_cursor < dl.line_end || (w->edit_cursor == dl.line_end && dl.line_end == dl.logical_end)))
 		{
 			float cx = dl.origin_x + dl.shaped.byte_x[(size_t)dl.caret_byte];
 			float ime_w = std::max(iw, 1.0f);
