@@ -144,6 +144,7 @@ vgui_render_target_destroy(target);
 - 复制、剪切、粘贴、撤销、重做；支持 `Ctrl+A/C/X/V/Z/Y`（`Ctrl+Shift+Z` 也可重做），并兼容 `Ctrl+Insert`、`Shift+Insert`、`Shift+Delete`。
 - 键盘导航：方向键、Home/End、PageUp/PageDown、`Ctrl+左右` 按词移动、`Shift+方向键` 扩展选区。
 - 多行编辑框内容滚动与内部滚动条，支持滚轮和拖动；内容宽度超出时自动显示水平滚动条。
+- 自动换行：`vgui_edit_set_wrap(edit, 1)` / `vgui_edit_get_wrap(edit)` 让多行编辑框在内宽处软断行（存储文本不变，无水平滚动），绘制、光标可见性、鼠标命中、滚动钳制与竖滚动条按视觉行计算；仅多行且 LTR 时生效，RTL 回退逻辑行，关闭后恢复横向滚动。
 - IME 组合文本显示、光标位置查询和输入框矩形上报。
 - 文本光标宽度可配置，默认 1 像素；`vgui_edit_set_caret_width(edit, 2.0f)` 可加宽，设为 0 可隐藏。
 - 背景默认使用主题的 `edit_bg`；`vgui_edit_set_background_transparent(edit, 1)` 可关闭背景填充，让父面板透出，边框、文字、选区和焦点环仍正常绘制。
@@ -641,11 +642,12 @@ code.append_log(vgui_editor_kit::code_log_level::info,
 - Markdown 词法覆盖 ATX/setext 标题、块引用、有序/无序与任务列表、表格、分隔线、围栏及 info string、行内代码、`*`/`_` 强调、`~~` 删除线、链接/图片（文本与 URL 分色）和行内 HTML；列表 `[ ]`/`[x]` 复选框单独着色。围栏可标注 `cpp`/`lua`/`json`/`glsl` 等语言，围栏内按该语言着色并保持跨行状态，未知语言按普通字符串处理。Markdown 专属 token 追加在 `code_token_kind` 尾部，`code_token_kind_name()` / `code_token_kind_from_name()` 提供名称与枚举的双向映射。
 - `code_highlight_theme`（版本 1）是可序列化的完整配色：`code_highlight_theme_to_json()` / `code_highlight_theme_from_json()` 校验版本、颜色格式和未知 token 名称；`code_highlight_theme_preset()` / `code_highlight_theme_preset_names()` 提供 dark、light、solarized（护眼）、high_contrast 四套内置调色板；`set_highlight_theme()` / `set_highlight_preset()` 应用到编辑器，`highlight_theme()` 返回当前配色。JSON 形如 `{"version":1,"name":"my-theme","background":"#FFFFFF","colors":{"keyword":"#C678DD","comment":0xFF7F848E}}`，颜色接受 `#RGB`、`#RRGGBB`、`#AARRGGBB` 和整数，0 表示沿用默认。`background` 为 0 时沿用宿主主题的 `edit_bg`，设置背景后正文、行号、滚动条和光标颜色自动适配。该配置属于宿主设置（如 Host `settings.json`），不写入 `editor_layout`；`set_token_color()` 会把主题名切换为 `custom`，`reset_token_colors()` 恢复 dark 默认。
 - 编辑支持插入/删除、回车自动缩进、Tab/Shift+Tab、全选、鼠标点选/拖动/双击选词/三击选行、方向键/Home/End/PageUp/PageDown、UTF-8 边界钳制和 IME。未绑定 `set_command_stack()` 时使用本地历史；绑定后每次编辑压入可合并的单条命令（`Insert`、`Backspace`、`Delete`、`New Line`、`Indent`、`Outdent`、`Replace`）。
+- 自动换行：`set_word_wrap(true)` / `word_wrap()`（C 门面 `vgui_editor_code_editor_set_word_wrap()`）让逻辑行按视口宽软断为视觉行、关闭横向滚动，Up/Down/Home/End/PageUp/PageDown、鼠标命中、滚动与光标定位均按视觉行计算，行号只在逻辑行首个视觉行显示；该开关随 `code_editor_state` 持久化（缺失字段默认关闭，兼容旧 JSON）。
 - 复制/剪切/粘贴默认通过隐藏 `VGUI_EDIT` 使用系统剪贴板；`set_clipboard_handlers()` 可注入宿主实现，便于测试或无窗口环境。`set_read_only(true)` 只禁止修改，选择和复制仍然可用。
 - `Ctrl+F` 打开查找栏，`Ctrl+H` 打开替换栏；支持大小写切换、上一个/下一个、当前替换和全部替换。`set_find_query()` / `find_all()` / `matches()` / `active_match()` 可用于宿主搜索 UI。
 - 富文本日志使用 `append_log(level, text, timestamp)`：时间戳以弱化色绘制，消息按 trace/debug/info/warning/error 等级着色，`set_log_level_color()` 可覆盖；`set_max_lines()` 限制保留行数并累加 `dropped_lines()`，`set_auto_scroll(false)` 暂停自动跟随。`set_line_spans()` 可直接写入手工 span，适合高亮搜索结果或宿主自定义富文本。
 - `open_file()` / `begin_incremental_load()` 以流式方式打开大文件；`process_load_step()` 每次最多读取 `load_chunk_size()` 字节，`tick(delta)` 在宿主主循环推进加载和日志自动滚动，`load_progress()` / `cancel_load()` 提供进度与取消。CRLF/CR 在分块边界也会正确归一为 LF。
-- `code_editor_state`（版本 1）保存语言、只读/行号开关、Tab 宽度、光标和滚动位置；`code_editor_state_to_json()` / `code_editor_state_from_json()` 可单独持久化或校验（拒绝未知语言、负光标、非有限滚动和未知版本）。`editor_shell` 将其放入 `editor_layout`（版本 6），暴露 `code()` 与 `view.code` 命令，CODE 面板默认排在底部区最后。
+- `code_editor_state`（版本 1）保存语言、只读/行号/自动换行开关、Tab 宽度、光标和滚动位置；`code_editor_state_to_json()` / `code_editor_state_from_json()` 可单独持久化或校验（拒绝未知语言、负光标、非有限滚动和未知版本）。`editor_shell` 将其放入 `editor_layout`（版本 6），暴露 `code()` 与 `view.code` 命令，CODE 面板默认排在底部区最后。
 - `vgui_game_editor` 在 CODE 页预置 C++ 示例脚本，主循环调用 `code().tick(delta)`；`Ctrl+F`、Tab 缩进、拖动选择和 Edit > Undo/Redo 可直接验证。`vgui_demo` 在启用 editor kit 构建时也提供“代码编辑器 CodeEditor”卡片，可切换 C++/Lua/JSON/Markdown 示例、查找/替换、撤销/重做、只读日志模式和深色/浅色/护眼/高对比内置调色板。`test_code_editor` 覆盖语言识别、状态 JSON、换行归一、各语言与跨行词法、Markdown 块级/行内规则与围栏内嵌语言、主题 JSON 与调色板应用、惰性高亮、手工 span、编辑/缩进/undo/redo、UTF-8 光标与选区、剪贴板、只读、查找/替换、富文本日志颜色与保留、分块加载（含跨块 CRLF）、文件失败保留、取消加载和状态应用。
 
 ### Markdown 预览与代码编辑器联动（markdown_view）

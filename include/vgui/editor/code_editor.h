@@ -186,6 +186,7 @@ namespace vgui_editor_kit {
 		code_language language = code_language::plain;
 		bool read_only = false;
 		bool show_line_numbers = true;
+		bool word_wrap = false;
 		int tab_size = 4;
 		code_position caret{};
 		float scroll_x = 0.0f;
@@ -249,6 +250,12 @@ namespace vgui_editor_kit {
 		bool read_only() const noexcept;
 		void set_show_line_numbers(bool show);
 		bool show_line_numbers() const noexcept;
+		/* Soft word wrap at the viewport width: logical lines fold onto
+		 * visual rows, horizontal scrolling is disabled, and Up/Down,
+		 * Home/End and mouse hit-testing follow visual rows.  Line numbers
+		 * are drawn only on the first visual row of each logical line. */
+		void set_word_wrap(bool wrap);
+		bool word_wrap() const noexcept;
 		void set_tab_size(int tab_size);
 		int tab_size() const noexcept;
 		void set_font_size(float size);
@@ -383,6 +390,16 @@ namespace vgui_editor_kit {
 			int merge_serial = 0;
 		};
 
+		/* One visual row: the [start, end) byte-column span of a logical
+		 * line shown on a single display row (a whole line when wrapping
+		 * is off, or one soft-wrapped segment when it is on). */
+		struct visual_row
+		{
+			int line = 0;
+			int start = 0;
+			int end = 0;
+		};
+
 		struct geometry
 		{
 			float x = 0.0f;
@@ -403,6 +420,12 @@ namespace vgui_editor_kit {
 		friend class code_edit_command;
 
 		void notify_change();
+		/* Desired visual column/row remembered across consecutive wrapped
+		 * Up/Down moves (a soft-break boundary byte index alone cannot
+		 * tell which adjacent row the caret was aimed at).  Reset by any
+		 * non-vertical caret move. */
+		float vertical_goal_x_ = -1.0f;
+		int vertical_goal_row_ = -1;
 		void set_document_raw(std::string text);
 		void normalize_after_change(int first_line);
 		void ensure_highlight(int line);
@@ -450,7 +473,19 @@ namespace vgui_editor_kit {
 		float ui_scale() const;
 		geometry editor_geometry() const;
 		float content_width() const;
+		/* Visual rows for a text viewport width (whole logical lines when
+		 * wrapping is off).  `row_height` outputs are intentionally absent:
+		 * callers combine the rows with editor_geometry().line_height. */
+		std::vector<visual_row> visual_rows(float text_width) const;
+		int visual_row_count(float text_width) const;
+		int visual_row_for_position(const std::vector<visual_row>& rows,
+			code_position position) const;
+		float content_height(const geometry& geometry, float text_width) const;
 		float x_for_column(int line, int column) const;
+		/* Measured display width, falling back to a per-character estimate
+		 * only when the host context has no font at all (headless tests),
+		 * mirroring the gutter/content-width fallbacks. */
+		float measure_display(const std::string& text) const;
 		int column_at_x(int line, float x) const;
 		std::string display_prefix(int line, int column) const;
 		std::string display_segment(int line, int start_column,
@@ -491,6 +526,7 @@ namespace vgui_editor_kit {
 		code_language language_ = code_language::plain;
 		bool read_only_ = false;
 		bool show_line_numbers_ = true;
+		bool word_wrap_ = false;
 		int tab_size_ = 4;
 		float font_size_ = 13.0f;
 		int caret_width = 1;

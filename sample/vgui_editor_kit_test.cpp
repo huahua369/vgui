@@ -12912,6 +12912,7 @@ static int test_code_editor()
 	state.language = code_language::lua;
 	state.read_only = true;
 	state.show_line_numbers = false;
+	state.word_wrap = true;
 	state.tab_size = 3;
 	state.caret = { 2, 5 };
 	state.scroll_x = 7.5f;
@@ -12922,6 +12923,7 @@ static int test_code_editor()
 		decoded.language != state.language ||
 		decoded.read_only != state.read_only ||
 		decoded.show_line_numbers != state.show_line_numbers ||
+		decoded.word_wrap != state.word_wrap ||
 		decoded.tab_size != state.tab_size ||
 		decoded.caret != state.caret ||
 		std::fabs(decoded.scroll_x - state.scroll_x) > 1e-6f ||
@@ -13424,6 +13426,55 @@ static int test_code_editor()
 		editor.cancel_load();
 		if (editor.loading())
 			return fail("t04 cancel load");
+
+		/* Word wrap: Up/Down/Home/End follow visual rows of one long
+		 * logical line, and toggling it off restores logical navigation. */
+		{
+			std::string long_line;
+			for (int i = 0; i < 24; ++i)
+				long_line += "abcd ";
+			const int long_len = (int)long_line.size();
+			vgui_widget_set_size(editor.widget(), 200.0f, 120.0f);
+			vgui_update(ui, 1.0f / 60.0f);
+			vgui_layout(ui);
+			if (editor.word_wrap())
+				return fail("t04 word wrap default");
+			editor.set_word_wrap(true);
+			if (!editor.word_wrap())
+				return fail("t04 word wrap getter");
+			editor.set_text(long_line);
+			editor.set_caret(0, long_len);
+			editor.request_focus();
+			vgui_input_key(ui, VGUI_KEY_UP, 1, 0);
+			vgui_input_key(ui, VGUI_KEY_UP, 0, 0);
+			const int up_column = editor.caret().column;
+			if (editor.caret().line != 0 || up_column <= 0 || up_column >= long_len)
+				return fail("t04 word wrap up");
+			vgui_input_key(ui, VGUI_KEY_DOWN, 1, 0);
+			vgui_input_key(ui, VGUI_KEY_DOWN, 0, 0);
+			if (editor.caret().column <= up_column)
+				return fail("t04 word wrap down");
+			vgui_input_key(ui, VGUI_KEY_HOME, 1, 0);
+			vgui_input_key(ui, VGUI_KEY_HOME, 0, 0);
+			const int home_column = editor.caret().column;
+			if (home_column <= 0 || home_column >= long_len)
+				return fail("t04 word wrap home");
+			vgui_input_key(ui, VGUI_KEY_END, 1, 0);
+			vgui_input_key(ui, VGUI_KEY_END, 0, 0);
+			if (editor.caret().column <= home_column)
+				return fail("t04 word wrap end");
+			if (editor.scroll_x() != 0.0f)
+				return fail("t04 word wrap horizontal scroll");
+			editor.set_word_wrap(false);
+			editor.set_caret(0, long_len);
+			vgui_input_key(ui, VGUI_KEY_UP, 1, 0);
+			vgui_input_key(ui, VGUI_KEY_UP, 0, 0);
+			if (editor.caret() != code_position{ 0, long_len })
+				return fail("t04 word wrap off restores logical lines");
+			editor.set_word_wrap(true);
+			if (!editor.capture_state().word_wrap)
+				return fail("t04 word wrap capture state");
+		}
 
 		/* Apply a captured state, and reject unsupported versions without
 		 * mutating the current presentation. */

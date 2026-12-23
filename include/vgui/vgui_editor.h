@@ -3450,6 +3450,10 @@ extern "C" {
 		vgui_editor_code_editor* editor, int show);
 	VGUI_API int vgui_editor_code_editor_show_line_numbers(
 		vgui_editor_code_editor* editor);
+	VGUI_API void vgui_editor_code_editor_set_word_wrap(
+		vgui_editor_code_editor* editor, int word_wrap);
+	VGUI_API int vgui_editor_code_editor_word_wrap(
+		vgui_editor_code_editor* editor);
 	VGUI_API void vgui_editor_code_editor_set_tab_size(
 		vgui_editor_code_editor* editor, int tab_size);
 	VGUI_API int vgui_editor_code_editor_tab_size(

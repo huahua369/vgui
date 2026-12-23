@@ -233,6 +233,12 @@ void test_code_editor(probe* p)
 	vgui_editor_code_editor_set_show_line_numbers(editor, 0);
 	check(vgui_editor_code_editor_show_line_numbers(editor) == 0,
 		"line numbers can be hidden");
+	check(vgui_editor_code_editor_word_wrap(editor) == 0,
+		"word wrap defaults off");
+	vgui_editor_code_editor_set_word_wrap(editor, 1);
+	check(vgui_editor_code_editor_word_wrap(editor) == 1,
+		"word wrap round-trips");
+	vgui_editor_code_editor_set_word_wrap(editor, 0);
 	vgui_editor_code_editor_set_tab_size(editor, 3);
 	check(vgui_editor_code_editor_tab_size(editor) == 3, "tab size round-trips");
 	vgui_editor_code_editor_set_font_size(editor, 17.5f);

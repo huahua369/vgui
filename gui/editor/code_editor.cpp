@@ -1611,6 +1611,22 @@ namespace vgui_editor_kit {
 		return show_line_numbers_;
 	}
 
+	void code_editor::set_word_wrap(bool wrap)
+	{
+		word_wrap_ = wrap;
+		if (editor_)
+		{
+			scroll_x_ = 0.0f;
+			clamp_scroll();
+			update_text_input_rect();
+		}
+	}
+
+	bool code_editor::word_wrap() const noexcept
+	{
+		return word_wrap_;
+	}
+
 	void code_editor::set_tab_size(int tab_size)
 	{
 		tab_size_ = std::clamp(tab_size, 1, 16);
@@ -2398,6 +2414,8 @@ namespace vgui_editor_kit {
 	void code_editor::set_caret_internal(code_position position,
 		bool keep_selection)
 	{
+		vertical_goal_x_ = -1.0f;
+		vertical_goal_row_ = -1;
 		caret_ = clamp_position(position);
 		if (!keep_selection)
 			anchor_ = caret_;
@@ -2408,6 +2426,8 @@ namespace vgui_editor_kit {
 
 	void code_editor::move_caret(code_position position, bool extend_selection)
 	{
+		vertical_goal_x_ = -1.0f;
+		vertical_goal_row_ = -1;
 		caret_ = clamp_position(position);
 		if (!extend_selection)
 			anchor_ = caret_;
@@ -3375,7 +3395,9 @@ namespace vgui_editor_kit {
 		geometry g = editor_geometry();
 		if (g.line_height <= 0.0f)
 			return;
-		float top = (float)line * g.line_height;
+		const int row = visual_row_for_position(visual_rows(g.text_width),
+			code_position{ line, 0 });
+		float top = (float)std::max(0, row) * g.line_height;
 		float bottom = top + g.line_height;
 		if (top < scroll_y_)
 			scroll_y_ = top;
@@ -3391,13 +3413,22 @@ namespace vgui_editor_kit {
 		geometry g = editor_geometry();
 		if (g.line_height <= 0.0f || g.text_width <= 0.0f)
 			return;
-		const float top = (float)caret_.line * g.line_height;
+		const std::vector<visual_row> rows = visual_rows(g.text_width);
+		const int caret_row = visual_row_for_position(rows, caret_);
+		const float top = (float)std::max(0, caret_row) * g.line_height;
 		const float bottom = top + g.line_height;
 		if (top < scroll_y_)
 			scroll_y_ = top;
 		else if (bottom > scroll_y_ + g.text_height)
 			scroll_y_ = bottom - g.text_height;
 
+		if (word_wrap_)
+		{
+			scroll_x_ = 0.0f;
+			clamp_scroll();
+			update_text_input_rect();
+			return;
+		}
 		const float x = x_for_column(caret_.line, caret_.column);
 		const float margin = std::max(2.0f * ui_scale(), (float)caret_width);
 		if (x < scroll_x_)
@@ -3411,9 +3442,9 @@ namespace vgui_editor_kit {
 	void code_editor::clamp_scroll()
 	{
 		geometry g = editor_geometry();
-		const float content_height = (float)lines_.size() * g.line_height;
+		const float content_h = content_height(g, g.text_width);
 		const float content = content_width();
-		const float max_y = std::max(0.0f, content_height - g.text_height);
+		const float max_y = std::max(0.0f, content_h - g.text_height);
 		const float max_x = std::max(0.0f, content - g.text_width);
 		scroll_y_ = std::clamp(scroll_y_, 0.0f, max_y);
 		scroll_x_ = std::clamp(scroll_x_, 0.0f, max_x);
@@ -3466,15 +3497,35 @@ namespace vgui_editor_kit {
 		g.gutter = std::min(g.gutter, g.width * 0.4f);
 
 		const float bar = 10.0f * scale;
-		const float content_height = (float)lines_.size() * g.line_height;
-		bool vertical = content_height > g.height;
-		float text_width = g.width - g.gutter - (vertical ? bar : 0.0f);
-		bool horizontal = content_width() > text_width;
-		float text_height = g.height - (horizontal ? bar : 0.0f);
-		vertical = content_height > text_height;
-		text_width = g.width - g.gutter - (vertical ? bar : 0.0f);
-		horizontal = content_width() > text_width;
-		text_height = g.height - (horizontal ? bar : 0.0f);
+		bool vertical = false;
+		bool horizontal = false;
+		float text_width = std::max(1.0f, g.width - g.gutter);
+		float text_height = g.height;
+		if (word_wrap_)
+		{
+			/* No horizontal bar; a vertical bar narrows the viewport and
+			 * can only add rows, so two passes converge. */
+			for (int pass = 0; pass < 2; ++pass)
+			{
+				vertical = content_height(g, text_width) > text_height;
+				text_width = std::max(1.0f,
+					g.width - g.gutter - (vertical ? bar : 0.0f));
+			}
+			horizontal = false;
+			text_height = g.height;
+		}
+		else
+		{
+			const float content_h = (float)lines_.size() * g.line_height;
+			vertical = content_h > g.height;
+			text_width = g.width - g.gutter - (vertical ? bar : 0.0f);
+			horizontal = content_width() > text_width;
+			text_height = g.height - (horizontal ? bar : 0.0f);
+			vertical = content_h > text_height;
+			text_width = g.width - g.gutter - (vertical ? bar : 0.0f);
+			horizontal = content_width() > text_width;
+			text_height = g.height - (horizontal ? bar : 0.0f);
+		}
 
 		g.text_x = g.x + g.gutter;
 		g.text_width = std::max(1.0f, text_width);
@@ -3490,6 +3541,8 @@ namespace vgui_editor_kit {
 	{
 		if (!editor_)
 			return 0.0f;
+		if (word_wrap_)
+			return 0.0f;	/* wrapped rows never scroll horizontally */
 		// Leave room for the caret at the right edge of the text viewport.
 		const float end_pad = (float)caret_width;
 		float width = 0.0f;
@@ -3504,6 +3557,113 @@ namespace vgui_editor_kit {
 		const float unit = character > 0.0f ? character :
 			font_size_ * ui_scale() * 0.6f;
 		return (float)max_line_bytes_ * unit + end_pad;
+	}
+
+	std::vector<code_editor::visual_row> code_editor::visual_rows(
+		float text_width) const
+	{
+		std::vector<visual_row> rows;
+		if (lines_.empty())
+		{
+			rows.push_back(visual_row{ 0, 0, 0 });
+			return rows;
+		}
+		if (!word_wrap_ || text_width <= 1.0f)
+		{
+			for (int line = 0; line < (int)lines_.size(); ++line)
+				rows.push_back(visual_row{ line, 0, line_length(line) });
+			return rows;
+		}
+		for (int line = 0; line < (int)lines_.size(); ++line)
+		{
+			const std::string& text = lines_[(std::size_t)line].text;
+			const int length = (int)text.size();
+			if (length == 0)
+			{
+				rows.push_back(visual_row{ line, 0, 0 });
+				continue;
+			}
+			const auto width_of = [&](int end) {
+				return x_for_column(line, end);
+				};
+			int start = 0;
+			while (start < length)
+			{
+				const float base = width_of(start);
+				/* Farthest fitting boundary by binary search over byte
+				 * columns (x_for_column clamps to UTF-8 boundaries). */
+				int lo = start;
+				int hi = length;
+				while (lo < hi)
+				{
+					const int mid = lo + (hi - lo + 1) / 2;
+					const int candidate = clamp_column(line, mid);
+					if (candidate <= lo)
+						break;
+					if (width_of(candidate) - base <= text_width)
+						lo = candidate;
+					else
+						hi = candidate - 1;
+				}
+				int end = lo;
+				if (end <= start)
+					end = advance_column(text, start);	/* one cluster at least */
+				if (end < length)
+				{
+					/* Prefer breaking after the last space/tab that fits. */
+					int brk = -1;
+					for (int p = start; p < end; p = advance_column(text, p))
+						if (text[(std::size_t)p] == ' ' || text[(std::size_t)p] == '\t')
+							brk = advance_column(text, p);
+					if (brk > start)
+						end = brk;
+				}
+				rows.push_back(visual_row{ line, start, end });
+				start = end;
+			}
+		}
+		return rows;
+	}
+
+	int code_editor::visual_row_count(float text_width) const
+	{
+		return (int)visual_rows(text_width).size();
+	}
+
+	int code_editor::visual_row_for_position(
+		const std::vector<visual_row>& rows, code_position position) const
+	{
+		if (rows.empty())
+			return -1;
+		position = clamp_position(position);
+		for (int i = 0; i < (int)rows.size(); ++i)
+		{
+			const visual_row& row = rows[(std::size_t)i];
+			if (position.line != row.line)
+				continue;
+			if (position.column >= row.start && position.column < row.end)
+				return i;
+			/* A soft-break boundary belongs to the following row; a
+			 * logical line end belongs to the line's last row. */
+			if (position.column == row.end &&
+				(i + 1 >= (int)rows.size() || rows[(std::size_t)i + 1].line != row.line))
+				return i;
+		}
+		for (int i = (int)rows.size() - 1; i >= 0; --i)
+		{
+			const visual_row& row = rows[(std::size_t)i];
+			if (row.line < position.line ||
+				(row.line == position.line && position.column >= row.start))
+				return i;
+		}
+		return 0;
+	}
+
+	float code_editor::content_height(const geometry& g, float text_width) const
+	{
+		if (word_wrap_)
+			return (float)visual_row_count(text_width) * g.line_height;
+		return (float)lines_.size() * g.line_height;
 	}
 
 	std::string code_editor::display_prefix(int line, int column) const
@@ -3552,6 +3712,24 @@ namespace vgui_editor_kit {
 		return out;
 	}
 
+	float code_editor::measure_display(const std::string& text) const
+	{
+		if (!editor_ || text.empty())
+			return 0.0f;
+		const float measured = vgui_widget_measure_text(editor_, text.c_str());
+		if (measured > 0.0f)
+			return measured;
+		if (vgui_widget_measure_text(editor_, "M") > 0.0f)
+			return measured;	/* font present: zero-width text measures 0 */
+		int columns = 0;
+		for (std::size_t i = 0; i < text.size();)
+		{
+			i += utf8_char_len((unsigned char)text[i]);
+			++columns;
+		}
+		return (float)columns * font_size_ * ui_scale() * 0.6f;
+	}
+
 	float code_editor::x_for_column(int line, int column) const
 	{
 		if (!editor_)
@@ -3559,7 +3737,7 @@ namespace vgui_editor_kit {
 		const std::string prefix = display_prefix(line, column);
 		if (prefix.empty())
 			return 0.0f;
-		return vgui_widget_measure_text(editor_, prefix.c_str());
+		return measure_display(prefix);
 	}
 
 	int code_editor::column_at_x(int line, float x) const
@@ -3596,7 +3774,7 @@ namespace vgui_editor_kit {
 				next_i = i + length;
 				next_column = column + 1;
 			}
-			const float next_x = vgui_widget_measure_text(editor_, next.c_str());
+			const float next_x = measure_display(next);
 			if (next_x >= x)
 			{
 				if (x - last_x <= next_x - x)
@@ -3616,11 +3794,24 @@ namespace vgui_editor_kit {
 		if (!editor_)
 			return;
 		const geometry g = editor_geometry();
-		const float x = std::clamp(g.gutter +
-			x_for_column(caret_.line, caret_.column) - scroll_x_,
+		float caret_x = x_for_column(caret_.line, caret_.column) - scroll_x_;
+		float caret_y = (float)caret_.line * g.line_height - scroll_y_;
+		if (word_wrap_)
+		{
+			const std::vector<visual_row> rows = visual_rows(g.text_width);
+			const int row_index = visual_row_for_position(rows, caret_);
+			if (row_index >= 0 && row_index < (int)rows.size())
+			{
+				const visual_row& row = rows[(std::size_t)row_index];
+				caret_x = x_for_column(caret_.line, caret_.column) -
+					x_for_column(row.line, row.start);
+				caret_y = (float)row_index * g.line_height - scroll_y_;
+			}
+		}
+		const float x = std::clamp(g.gutter + caret_x,
 			0.0f, std::max(0.0f, g.text_width - 2.0f));
-		const float y = std::clamp((float)caret_.line * g.line_height -
-			scroll_y_, 0.0f, std::max(0.0f, g.text_height - g.line_height));
+		const float y = std::clamp(caret_y,
+			0.0f, std::max(0.0f, g.text_height - g.line_height));
 		vgui_widget_set_text_input_rect(editor_, x, y, 2.0f * ui_scale(),
 			g.line_height);
 	}
@@ -3684,13 +3875,21 @@ namespace vgui_editor_kit {
 			if (self->context_)
 				vgui_set_focus(self->context_, self->editor_);
 			const geometry g = self->editor_geometry();
-			int line = (int)std::floor((event->y + self->scroll_y_) /
+			const std::vector<code_editor::visual_row> rows =
+				self->visual_rows(g.text_width);
+			int vrow = (int)std::floor((event->y + self->scroll_y_) /
 				std::max(1.0f, g.line_height));
-			line = std::clamp(line, 0, (int)self->lines_.size() - 1);
+			vrow = std::clamp(vrow, 0, std::max(0, (int)rows.size() - 1));
+			const code_editor::visual_row& hit =
+				rows[(std::size_t)vrow];
+			int line = hit.line;
 			if (type == VGUI_EVENT_DOUBLE_CLICK)
 			{
-				const float x = event->x - g.gutter + self->scroll_x_;
-				const int column = self->column_at_x(line, x);
+				const float x = event->x - g.gutter + self->scroll_x_ +
+					self->x_for_column(hit.line, hit.start);
+				int column = self->column_at_x(line, x);
+				if (self->word_wrap_)
+					column = std::clamp(column, hit.start, hit.end);
 				self->select_word_at(code_position{ line, column });
 				self->click_mode_ = 2;
 			}
@@ -3719,7 +3918,7 @@ namespace vgui_editor_kit {
 			{
 				vgui_widget_set_cursor(self->editor_, VGUI_CURSOR_ARROW);
 				self->drag_mode_ = 2;
-				const float content = (float)self->lines_.size() * g.line_height;
+				const float content = self->content_height(g, g.text_width);
 				const float max_y = std::max(1.0f,
 					content - g.text_height);
 				self->set_scroll(self->scroll_x_,
@@ -3739,13 +3938,21 @@ namespace vgui_editor_kit {
 				return 1;
 			}
 
-			int line = (int)std::floor((local_y + self->scroll_y_) /
+			const std::vector<code_editor::visual_row> rows =
+				self->visual_rows(g.text_width);
+			int vrow = (int)std::floor((local_y + self->scroll_y_) /
 				std::max(1.0f, g.line_height));
-			line = std::clamp(line, 0, (int)self->lines_.size() - 1);
-			float text_x = local_x - g.gutter + self->scroll_x_;
+			vrow = std::clamp(vrow, 0, std::max(0, (int)rows.size() - 1));
+			const code_editor::visual_row& hit =
+				rows[(std::size_t)vrow];
+			int line = hit.line;
+			float text_x = local_x - g.gutter + self->scroll_x_ +
+				self->x_for_column(hit.line, hit.start);
 			if (local_x < g.gutter)
 				text_x = 0.0f;
-			const int column = self->column_at_x(line, text_x);
+			int column = self->column_at_x(line, text_x);
+			if (self->word_wrap_)
+				column = std::clamp(column, hit.start, hit.end);
 			const bool shift = (event->mods & VGUI_MOD_SHIFT) != 0;
 			self->click_mode_ = 1;
 			self->drag_mode_ = 1;
@@ -3763,16 +3970,23 @@ namespace vgui_editor_kit {
 			const geometry g = self->editor_geometry();
 			if (self->drag_mode_ == 1)
 			{
-				int line = (int)std::floor((event->y + self->scroll_y_) /
+				const std::vector<code_editor::visual_row> rows =
+					self->visual_rows(g.text_width);
+				int vrow = (int)std::floor((event->y + self->scroll_y_) /
 					std::max(1.0f, g.line_height));
-				line = std::clamp(line, 0, (int)self->lines_.size() - 1);
-				const float text_x = event->x - g.gutter + self->scroll_x_;
-				const int column = self->column_at_x(line, text_x);
-				self->move_caret(code_position{ line, column }, true);
+				vrow = std::clamp(vrow, 0, std::max(0, (int)rows.size() - 1));
+				const code_editor::visual_row& hit =
+					rows[(std::size_t)vrow];
+				const float text_x = event->x - g.gutter + self->scroll_x_ +
+					self->x_for_column(hit.line, hit.start);
+				int column = self->column_at_x(hit.line, text_x);
+				if (self->word_wrap_)
+					column = std::clamp(column, hit.start, hit.end);
+				self->move_caret(code_position{ hit.line, column }, true);
 			}
 			else if (self->drag_mode_ == 2)
 			{
-				const float content = (float)self->lines_.size() * g.line_height;
+				const float content = self->content_height(g, g.text_width);
 				const float max_y = std::max(1.0f, content - g.text_height);
 				self->set_scroll(self->scroll_x_,
 					std::clamp(event->y / std::max(1.0f, g.text_height),
@@ -3915,21 +4129,74 @@ namespace vgui_editor_kit {
 		case VGUI_KEY_DOWN:
 		{
 			const geometry g = self->editor_geometry();
+			if (self->word_wrap_)
+			{
+				const std::vector<code_editor::visual_row> rows =
+					self->visual_rows(g.text_width);
+				int cur = self->visual_row_for_position(rows, self->caret_);
+				float offset = 0.0f;
+				if (self->vertical_goal_row_ >= 0 &&
+					self->vertical_goal_row_ < (int)rows.size() &&
+					self->vertical_goal_x_ >= 0.0f)
+				{
+					cur = self->vertical_goal_row_;
+					offset = self->vertical_goal_x_;
+				}
+				else
+				{
+					const code_editor::visual_row& from = rows[(std::size_t)cur];
+					offset = self->x_for_column(from.line, self->caret_.column) -
+						self->x_for_column(from.line, from.start);
+				}
+				const int target = std::clamp(cur + (key == VGUI_KEY_UP ? -1 : 1),
+					0, std::max(0, (int)rows.size() - 1));
+				const code_editor::visual_row& to = rows[(std::size_t)target];
+				int column = self->column_at_x(to.line,
+					self->x_for_column(to.line, to.start) + offset);
+				column = std::clamp(column, to.start, to.end);
+				self->move_caret(code_position{ to.line, column }, shift);
+				self->vertical_goal_x_ = offset;
+				self->vertical_goal_row_ = target;
+				return 1;
+			}
 			int line = self->caret_.line + (key == VGUI_KEY_UP ? -1 : 1);
 			line = std::clamp(line, 0, (int)self->lines_.size() - 1);
 			const float x = self->x_for_column(self->caret_.line,
 				self->caret_.column);
 			const int column = self->column_at_x(line, x);
-			(void)g;
 			self->move_caret(code_position{ line, column }, shift);
 			return 1;
 		}
 		case VGUI_KEY_HOME:
-			self->move_caret(code_position{ self->caret_.line, 0 }, shift);
+			if (self->word_wrap_)
+			{
+				const geometry g = self->editor_geometry();
+				const std::vector<code_editor::visual_row> rows =
+					self->visual_rows(g.text_width);
+				const int cur = self->visual_row_for_position(rows, self->caret_);
+				self->move_caret(code_position{ rows[(std::size_t)cur].line,
+					rows[(std::size_t)cur].start }, shift);
+			}
+			else
+			{
+				self->move_caret(code_position{ self->caret_.line, 0 }, shift);
+			}
 			return 1;
 		case VGUI_KEY_END:
-			self->move_caret(code_position{ self->caret_.line,
-				self->line_length(self->caret_.line) }, shift);
+			if (self->word_wrap_)
+			{
+				const geometry g = self->editor_geometry();
+				const std::vector<code_editor::visual_row> rows =
+					self->visual_rows(g.text_width);
+				const int cur = self->visual_row_for_position(rows, self->caret_);
+				self->move_caret(code_position{ rows[(std::size_t)cur].line,
+					rows[(std::size_t)cur].end }, shift);
+			}
+			else
+			{
+				self->move_caret(code_position{ self->caret_.line,
+					self->line_length(self->caret_.line) }, shift);
+			}
 			return 1;
 		case VGUI_KEY_PAGE_UP:
 		case VGUI_KEY_PAGE_DOWN:
@@ -3937,6 +4204,36 @@ namespace vgui_editor_kit {
 			const geometry g = self->editor_geometry();
 			const int rows = std::max(1,
 				(int)std::floor(g.text_height / g.line_height) - 1);
+			if (self->word_wrap_)
+			{
+				const std::vector<code_editor::visual_row> vrows =
+					self->visual_rows(g.text_width);
+				int cur = self->visual_row_for_position(vrows, self->caret_);
+				float offset = 0.0f;
+				if (self->vertical_goal_row_ >= 0 &&
+					self->vertical_goal_row_ < (int)vrows.size() &&
+					self->vertical_goal_x_ >= 0.0f)
+				{
+					cur = self->vertical_goal_row_;
+					offset = self->vertical_goal_x_;
+				}
+				else
+				{
+					const code_editor::visual_row& from = vrows[(std::size_t)cur];
+					offset = self->x_for_column(from.line, self->caret_.column) -
+						self->x_for_column(from.line, from.start);
+				}
+				const int target = std::clamp(cur + (key == VGUI_KEY_PAGE_UP ? -rows : rows),
+					0, std::max(0, (int)vrows.size() - 1));
+				const code_editor::visual_row& to = vrows[(std::size_t)target];
+				int column = self->column_at_x(to.line,
+					self->x_for_column(to.line, to.start) + offset);
+				column = std::clamp(column, to.start, to.end);
+				self->move_caret(code_position{ to.line, column }, shift);
+				self->vertical_goal_x_ = offset;
+				self->vertical_goal_row_ = target;
+				return 1;
+			}
 			int line = self->caret_.line +
 				(key == VGUI_KEY_PAGE_UP ? -rows : rows);
 			line = std::clamp(line, 0, (int)self->lines_.size() - 1);
@@ -4005,9 +4302,11 @@ namespace vgui_editor_kit {
 			return;
 
 		const float line_height = g.line_height;
-		const int first_line = std::max(0,
+		const std::vector<visual_row> rows = self->visual_rows(g.text_width);
+		const int caret_row = self->visual_row_for_position(rows, self->caret_);
+		const int first_row = std::max(0,
 			(int)std::floor(self->scroll_y_ / std::max(1.0f, line_height)));
-		const int last_line = std::min((int)self->lines_.size() - 1,
+		const int last_row = std::min((int)rows.size() - 1,
 			(int)std::ceil((self->scroll_y_ + g.text_height) /
 				std::max(1.0f, line_height)));
 
@@ -4019,7 +4318,7 @@ namespace vgui_editor_kit {
 			/* Current-line band. */
 			if (self->focused() && !self->read_only_)
 			{
-				const float y = g.y + (float)self->caret_.line * line_height -
+				const float y = g.y + (float)std::max(0, caret_row) * line_height -
 					self->scroll_y_;
 				if (y + line_height > g.y && y < g.y + g.text_height)
 				{
@@ -4034,28 +4333,31 @@ namespace vgui_editor_kit {
 			if (self->selection_range(&sel_start, &sel_end))
 			{
 				const vgui_color selection = with_alpha(theme.edit_selection, 0x60);
-				for (int line = first_line; line <= last_line; ++line)
+				for (int r = first_row; r <= last_row; ++r)
 				{
+					const visual_row& row = rows[(std::size_t)r];
+					const int line = row.line;
 					if (line < sel_start.line || line > sel_end.line)
 						continue;
 					int start_column = line == sel_start.line ?
-						sel_start.column : 0;
+						std::max(sel_start.column, row.start) : row.start;
 					int end_column = line == sel_end.line ?
-						sel_end.column : self->line_length(line);
+						std::min(sel_end.column, row.end) : row.end;
 					if (line == sel_end.line && end_column == 0 &&
 						line > sel_start.line)
 						continue;
 					if (end_column <= start_column)
 						continue;
+					const float base = self->x_for_column(line, row.start);
 					const float x0 = g.text_x +
-						self->x_for_column(line, start_column) - self->scroll_x_;
+						self->x_for_column(line, start_column) - base - self->scroll_x_;
 					const float x1 = g.text_x +
-						self->x_for_column(line, end_column) - self->scroll_x_;
+						self->x_for_column(line, end_column) - base - self->scroll_x_;
 					const float left = std::max(x0, g.text_x);
 					const float right = std::min(x1, g.text_x + g.text_width);
 					if (right <= left)
 						continue;
-					const float y = g.y + (float)line * line_height -
+					const float y = g.y + (float)r * line_height -
 						self->scroll_y_;
 					ovg_tools::fill_rect(cb, vg, left, y, right - left,
 						line_height, to_ovg(selection));
@@ -4063,17 +4365,22 @@ namespace vgui_editor_kit {
 			}
 
 			/* Text runs. */
-			for (int line = first_line; line <= last_line; ++line)
+			for (int r = first_row; r <= last_row; ++r)
 			{
-				const float y = g.y + (float)line * line_height -
+				const visual_row& row = rows[(std::size_t)r];
+				const int line = row.line;
+				const float y = g.y + (float)r * line_height -
 					self->scroll_y_;
 				const std::string& source =
 					self->lines_[(std::size_t)line].text;
 				const int length = (int)source.size();
 				const std::vector<code_span>& spans = self->line_spans(line);
+				const float row_base = self->x_for_column(line, row.start);
 
 				auto draw_run = [&](int start, int end, vgui_color color)
 					{
+						start = std::max(start, row.start);
+						end = std::min(end, row.end);
 						if (end <= start)
 							return;
 						const std::string text =
@@ -4081,7 +4388,7 @@ namespace vgui_editor_kit {
 						if (text.empty())
 							return;
 						const float x = g.text_x +
-							self->x_for_column(line, start) - self->scroll_x_;
+							self->x_for_column(line, start) - row_base - self->scroll_x_;
 						if (x >= g.text_x + g.text_width)
 							return;
 						const float width = std::max(1.0f,
@@ -4122,10 +4429,12 @@ namespace vgui_editor_kit {
 			/* Caret. */
 			if (!self->read_only_ && self->focused() && caret_blink_on(self->tick_time_))
 			{
+				const visual_row& crow = rows[(std::size_t)std::max(0, caret_row)];
 				const float x = g.text_x +
 					self->x_for_column(self->caret_.line,
-						self->caret_.column) - self->scroll_x_;
-				const float y = g.y + (float)self->caret_.line *
+						self->caret_.column) -
+					self->x_for_column(crow.line, crow.start) - self->scroll_x_;
+				const float y = g.y + (float)std::max(0, caret_row) *
 					line_height - self->scroll_y_;
 				if (x >= g.text_x - 1.0f &&
 					x <= g.text_x + g.text_width + 1.0f &&
@@ -4153,14 +4462,18 @@ namespace vgui_editor_kit {
 				scoped_view_clip clip(cb, vg, g.x, g.y, g.gutter, g.text_height);
 				if (clip.visible())
 				{
-					for (int line = first_line; line <= last_line; ++line)
+					for (int r = first_row; r <= last_row; ++r)
 					{
+						const visual_row& row = rows[(std::size_t)r];
+						if (row.start != 0)
+							continue;	/* number only on the logical line's first row */
+						const int line = row.line;
 						const std::string number = std::to_string(line + 1);
 						const vgui_color color = line == self->caret_.line &&
 							self->focused() ? plain_text :
 							(self->highlight_bg_ ?
 								with_alpha(plain_text, 0x99) : theme.disabled);
-						const float y = g.y + (float)line * line_height -
+						const float y = g.y + (float)r * line_height -
 							self->scroll_y_;
 						vgui_custom_draw_text(self->editor_, cb, vg,
 							number.c_str(), g.x, y, g.gutter - 7.0f,
@@ -4180,7 +4493,7 @@ namespace vgui_editor_kit {
 				g.text_height, to_ovg(edit_bg));
 			ovg_tools::fill_rect(cb, vg, track_x, g.y, g.vertical_bar,
 				g.text_height, to_ovg(track_tint));
-			const float content = (float)self->lines_.size() * line_height;
+			const float content = (float)rows.size() * line_height;
 			const float thumb = std::max(20.0f, g.text_height * g.text_height /
 				std::max(1.0f, content));
 			const float max_scroll = std::max(0.0f, content - g.text_height);
@@ -4245,6 +4558,7 @@ namespace vgui_editor_kit {
 		root["language"] = code_language_name(state.language);
 		root["read_only"] = state.read_only;
 		root["show_line_numbers"] = state.show_line_numbers;
+		root["word_wrap"] = state.word_wrap;
 		root["tab_size"] = state.tab_size;
 		root["caret"] = { { "line", state.caret.line },
 			{ "column", state.caret.column } };
@@ -4273,6 +4587,7 @@ namespace vgui_editor_kit {
 			state.language = language;
 			state.read_only = root.value("read_only", false);
 			state.show_line_numbers = root.value("show_line_numbers", true);
+			state.word_wrap = root.value("word_wrap", false);
 			state.tab_size = std::clamp(root.value("tab_size", 4), 1, 16);
 
 			if (root.contains("caret"))
@@ -4317,6 +4632,7 @@ namespace vgui_editor_kit {
 		state.language = language_;
 		state.read_only = read_only_;
 		state.show_line_numbers = show_line_numbers_;
+		state.word_wrap = word_wrap_;
 		state.tab_size = tab_size_;
 		state.caret = caret_;
 		state.scroll_x = scroll_x_;
@@ -4343,6 +4659,7 @@ namespace vgui_editor_kit {
 		set_language(state.language);
 		set_read_only(state.read_only);
 		set_show_line_numbers(state.show_line_numbers);
+		set_word_wrap(state.word_wrap);
 		set_tab_size(state.tab_size);
 		caret_ = clamp_position(state.caret);
 		anchor_ = caret_;

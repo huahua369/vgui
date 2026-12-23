@@ -511,6 +511,19 @@ extern "C" {
 		return editor && editor->impl.show_line_numbers() ? 1 : 0;
 	}
 
+	void vgui_editor_code_editor_set_word_wrap(vgui_editor_code_editor* editor,
+		int word_wrap)
+	{
+		if (!editor)
+			return;
+		editor->impl.set_word_wrap(word_wrap != 0);
+	}
+
+	int vgui_editor_code_editor_word_wrap(vgui_editor_code_editor* editor)
+	{
+		return editor && editor->impl.word_wrap() ? 1 : 0;
+	}
+
 	void vgui_editor_code_editor_set_tab_size(vgui_editor_code_editor* editor,
 		int tab_size)
 	{
