@@ -585,7 +585,8 @@ bool app_mgr::init_gpu(bool is_vulkan, bool managed)
 		device = SDL_CreateGPUDeviceWithProperties(props);
 		SDL_DestroyProperties(props);
 	}
-	else {
+	if (!device) {
+		// Vulkan 不可用时回落自动驱动（macOS 无 MoltenVK 时选 Metal，其他平台同理）。
 		device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_MSL, debugmode, nullptr);
 	}
 	if (!device) {
