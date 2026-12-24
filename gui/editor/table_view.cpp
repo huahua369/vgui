@@ -538,6 +538,18 @@ namespace vgui_editor_kit {
 					const float sweep = static_cast<float>(v / total) * 6.28318530718f;
 					ovg_tools::fill_pie(cb, vg, cx, cy, radius, angle, angle + sweep,
 						series_color(i, first.color));
+					if (chart.data_labels)
+					{
+						const float mid = angle + sweep * 0.5f;
+						const float lr = radius * 0.62f;
+						char pct[16];
+						std::snprintf(pct, sizeof(pct), "%.1f%%", v / total * 100.0);
+						const float tw = 44.0f * scale;
+						draw_cell_text(widget, cb, vg, pct,
+							cx + std::cos(mid) * lr - tw * 0.5f,
+							cy + std::sin(mid) * lr - text_h * 0.5f,
+							tw, text_h, text_color, table_alignment::center, true);
+					}
 					angle += sweep;
 				}
 			}
@@ -767,6 +779,49 @@ namespace vgui_editor_kit {
 							const double xv = std::strtod(s.labels[i].c_str(), &end);
 							ovg_tools::fill_circle(cb, vg, map_sx(xv), map_y(s.values[i]),
 								std::max(1.5f, 2.5f * scale), color);
+						}
+						if (s.trendline)
+						{
+							double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+							std::size_t npts = 0;
+							for (std::size_t i = 0; i < s.values.size() && i < s.labels.size(); ++i)
+							{
+								if (!present_of(s, i)) continue;
+								char* end = nullptr;
+								const double xv = std::strtod(s.labels[i].c_str(), &end);
+								if (end == s.labels[i].c_str()) continue;
+								const double yv = s.values[i];
+								sx += xv; sy += yv; sxx += xv * xv; sxy += xv * yv;
+								++npts;
+							}
+							if (npts >= 2)
+							{
+								const double denom = static_cast<double>(npts) * sxx - sx * sx;
+								if (std::fabs(denom) >= 1e-12)
+								{
+									const double slope = (static_cast<double>(npts) * sxy - sx * sy) / denom;
+									const double intercept = (sy - slope * sx) / static_cast<double>(npts);
+									auto clamp_y = [&](double v) -> float {
+										return std::clamp(map_y(v), plot_top, plot_bottom);
+									};
+									ovg_tools::dashed_line(cb, vg, map_sx(xlo), clamp_y(intercept + slope * xlo),
+										map_sx(xhi), clamp_y(intercept + slope * xhi),
+										color, std::max(1.0f, scale), 4.0f * scale, 3.0f * scale);
+								}
+							}
+						}
+						if (chart.data_labels)
+						{
+							for (std::size_t i = 0; i < s.values.size() && i < s.labels.size(); ++i)
+							{
+								if (!present_of(s, i)) continue;
+								char* end = nullptr;
+								const double xv = std::strtod(s.labels[i].c_str(), &end);
+								const float tw = 48.0f * scale;
+								draw_cell_text(widget, cb, vg, value_label(s.values[i]),
+									map_sx(xv) - tw * 0.5f, map_y(s.values[i]) - text_h,
+									tw, text_h, text_color, table_alignment::center, true);
+							}
 						}
 					}
 				}
