@@ -178,6 +178,7 @@ namespace vgui_editor_kit {
 		std::vector<double> values;
 		std::vector<char> present;
 		vgui_color color = 0;
+		bool trendline = false;
 	};
 
 	struct table_chart
@@ -188,6 +189,7 @@ namespace vgui_editor_kit {
 		bool legend = true;
 		bool grid = true;
 		bool title_visible = false;
+		bool data_labels = false;
 		bool has_data = false;
 	};
 

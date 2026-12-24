@@ -603,6 +603,41 @@ namespace vgui_editor_kit {
 				std::snprintf(buffer, sizeof(buffer), "%g", lo);
 				draw_cell_text(widget, cb, vg, buffer, x, plot_bottom - text_h * 0.5f,
 					30.0f * scale, text_h, text_color, table_alignment::right);
+				auto draw_trendline = [&](const table_chart_series& s, std::size_t si,
+					const std::function<float(std::size_t)>& x_of) {
+					if (!s.trendline)
+						return;
+					double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+					std::size_t npts = 0;
+					for (std::size_t i = 0; i < s.values.size(); ++i)
+					{
+						if (!present_of(s, i)) continue;
+						const double xv = static_cast<double>(i);
+						const double yv = s.values[i];
+						sx += xv; sy += yv; sxx += xv * xv; sxy += xv * yv;
+						++npts;
+					}
+					if (npts < 2)
+						return;
+					const double denom = static_cast<double>(npts) * sxx - sx * sx;
+					if (std::fabs(denom) < 1e-12)
+						return;
+					const double slope = (static_cast<double>(npts) * sxy - sx * sy) / denom;
+					const double intercept = (sy - slope * sx) / static_cast<double>(npts);
+					const float x0 = x_of(0);
+					const float x1 = x_of(count - 1);
+					auto clamp_y = [&](double v) -> float {
+						return std::clamp(map_y(v), plot_top, plot_bottom);
+					};
+					ovg_tools::dashed_line(cb, vg, x0, clamp_y(intercept), x1,
+						clamp_y(intercept + slope * static_cast<double>(count - 1)),
+						series_color(si, s.color), std::max(1.0f, scale), 4.0f * scale, 3.0f * scale);
+				};
+				auto value_label = [&](double v) -> std::string {
+					char buf[32];
+					std::snprintf(buf, sizeof(buf), "%g", v);
+					return buf;
+				};
 				if (chart.kind == 0)
 				{
 					const float slot = plot_w / static_cast<float>(count);
@@ -622,6 +657,33 @@ namespace vgui_editor_kit {
 							const float bot_v = map_y(std::min(0.0, s.values[i]));
 							ovg_tools::fill_rect(cb, vg, bx, top_v, bar_w,
 								std::max(1.0f, bot_v - top_v), color);
+						}
+					}
+					for (std::size_t si = 0; si < chart.series.size(); ++si)
+					{
+						const auto& s = chart.series[si];
+						draw_trendline(s, si, [&](std::size_t i) -> float {
+							return plot_left + slot * static_cast<float>(i) + slot * 0.5f;
+						});
+					}
+					if (chart.data_labels)
+					{
+						for (std::size_t si = 0; si < chart.series.size(); ++si)
+						{
+							const auto& s = chart.series[si];
+							for (std::size_t i = 0; i < s.values.size(); ++i)
+							{
+								if (!present_of(s, i)) continue;
+								const float bx = plot_left + slot * static_cast<float>(i) +
+									(slot - group_w) * 0.5f + bar_w * static_cast<float>(si);
+								const float top_v = map_y(std::max(0.0, s.values[i]));
+								const float bot_v = map_y(std::min(0.0, s.values[i]));
+								const float label_y = s.values[i] >= 0.0
+									? top_v - text_h : bot_v + 1.0f * scale;
+								draw_cell_text(widget, cb, vg, value_label(s.values[i]),
+									bx - bar_w * 0.5f, label_y, bar_w * 2.0f, text_h,
+									text_color, table_alignment::center, true);
+							}
 						}
 					}
 					for (std::size_t i = 0; i < count; ++i)
@@ -655,6 +717,18 @@ namespace vgui_editor_kit {
 							segment.push_back({map_x(i), map_y(s.values[i])});
 						}
 						flush();
+						draw_trendline(s, si, [&](std::size_t i) -> float { return map_x(i); });
+						if (chart.data_labels)
+						{
+							for (std::size_t i = 0; i < s.values.size(); ++i)
+							{
+								if (!present_of(s, i)) continue;
+								const float slot_w = plot_w / static_cast<float>(std::max<std::size_t>(count, 1));
+								draw_cell_text(widget, cb, vg, value_label(s.values[i]),
+									map_x(i) - slot_w * 0.5f, map_y(s.values[i]) - text_h,
+									slot_w, text_h, text_color, table_alignment::center, true);
+							}
+						}
 					}
 					for (std::size_t i = 0; i < count; ++i)
 					{
@@ -5270,9 +5344,23 @@ namespace vgui_editor_kit {
 			}
 			else if (d.chart)
 			{
-				// 图表内容不随旋转（期一限制）：提示边框见选中描边。
-				draw_chart_content(widget, cb, vg, *d.chart, ax, ay, aw, ah,
-					theme.text ? theme.text : 0xFFD8DEE9u);
+				const vgui_color chart_text = theme.text ? theme.text : 0xFFD8DEE9u;
+				if (std::fabs(rotation) > 0.01f && cb->save && cb->restore &&
+					cb->translate && cb->rotate)
+				{
+					const float cx = ax + aw * 0.5f;
+					const float cy = ay + ah * 0.5f;
+					cb->save(vg);
+					cb->translate(vg, cx, cy);
+					cb->rotate(vg, rotation * 0.01745329252f);
+					cb->translate(vg, -cx, -cy);
+					draw_chart_content(widget, cb, vg, *d.chart, ax, ay, aw, ah, chart_text);
+					cb->restore(vg);
+				}
+				else
+				{
+					draw_chart_content(widget, cb, vg, *d.chart, ax, ay, aw, ah, chart_text);
+				}
 			}
 
 			/* Selection / hover outline is real visual state: it is only
