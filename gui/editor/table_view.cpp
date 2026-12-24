@@ -350,6 +350,371 @@ namespace vgui_editor_kit {
 			vgui_custom_draw_texture_fit(widget, cb, vg, image.texture,
 				ix, iy, iw, ih, to_image_fit(image.fit), image.tint);
 		}
+
+		/* Draw an in-cell sparkline inside the cell rectangle: line, column
+		 * or win/loss bars with optional hi/lo/first/last/negative markers.
+		 * Missing points (present=0) are zero (empty_as_zero) or break the
+		 * line into segments otherwise. */
+		void draw_sparkline(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
+			const table_sparkline& spark, float x, float y, float width,
+			float height, vgui_color fallback_color)
+		{
+			if (!spark.valid || spark.values.empty() || width <= 4.0f || height <= 4.0f)
+				return;
+			const float scale = ui_scale_of(widget);
+			const float inset = 3.0f * scale;
+			const float iw = std::max(1.0f, width - inset * 2.0f);
+			const float ih = std::max(1.0f, height - inset * 2.0f);
+			const float ix = x + inset;
+			const float iy = y + inset;
+			const std::uint32_t color = to_ovg(spark.color ? spark.color : fallback_color);
+			auto present_at = [&](std::size_t i) -> bool {
+				return i >= spark.present.size() || spark.present[i] != 0;
+			};
+			double lo = 0.0, hi = 0.0;
+			bool any = false;
+			for (std::size_t i = 0; i < spark.values.size(); ++i)
+			{
+				if (!present_at(i) && !spark.empty_as_zero)
+					continue;
+				const double v = spark.values[i];
+				if (!any) { lo = hi = v; any = true; }
+				lo = std::min(lo, v);
+				hi = std::max(hi, v);
+			}
+			if (!any)
+				return;
+			if (spark.type == 2)
+			{
+				lo = std::min(lo, 0.0);
+				hi = std::max(hi, 0.0);
+			}
+			if (hi == lo) { hi = lo + 1.0; }
+			const std::size_t n = spark.values.size();
+			auto point_x = [&](std::size_t i) -> float {
+				return n <= 1 ? ix + iw * 0.5f
+					: ix + iw * static_cast<float>(i) / static_cast<float>(n - 1);
+			};
+			auto point_y = [&](double v) -> float {
+				const double t = (v - lo) / (hi - lo);
+				return iy + ih - static_cast<float>(t) * ih;
+			};
+			if (spark.axis)
+				ovg_tools::line(cb, vg, ix, iy + ih - 0.5f * scale, ix + iw,
+					iy + ih - 0.5f * scale, color, std::max(1.0f, scale), VG_LINE_CAP_BUTT);
+			if (spark.type == 1 || spark.type == 2)
+			{
+				const float slot = iw / static_cast<float>(n);
+				const float bar_w = std::max(1.0f, slot * 0.7f);
+				const float zero_y = spark.type == 2 ? point_y(0.0) : iy + ih;
+				for (std::size_t i = 0; i < n; ++i)
+				{
+					if (!present_at(i) && !spark.empty_as_zero)
+						continue;
+					const double v = spark.values[i];
+					const float top = spark.type == 2 ? point_y(std::max(0.0, v)) : point_y(v);
+					const float bottom = spark.type == 2 ? point_y(std::min(0.0, v)) : zero_y;
+					ovg_tools::fill_rect(cb, vg, ix + slot * static_cast<float>(i) +
+						(slot - bar_w) * 0.5f, top, bar_w,
+						std::max(1.0f, bottom - top), color);
+				}
+			}
+			else
+			{
+				std::vector<vec2> segment;
+				auto flush = [&]() {
+					if (segment.size() >= 2)
+						ovg_tools::stroke_polyline(cb, vg, segment.data(), segment.size(),
+							color, std::max(1.0f, scale), VG_LINE_CAP_ROUND, VG_LINE_JOIN_ROUND);
+					segment.clear();
+				};
+				for (std::size_t i = 0; i < n; ++i)
+				{
+					if (!present_at(i) && !spark.empty_as_zero)
+					{
+						flush();
+						continue;
+					}
+					segment.push_back({point_x(i), point_y(spark.values[i])});
+				}
+				flush();
+			}
+			auto marker = [&](std::size_t i) {
+				ovg_tools::fill_circle(cb, vg, point_x(i), point_y(spark.values[i]),
+					std::max(1.5f, 2.0f * scale), color);
+			};
+			if ((spark.markers & 1u) != 0 || (spark.markers & 2u) != 0 ||
+				(spark.markers & 4u) != 0 || (spark.markers & 8u) != 0 ||
+				(spark.markers & 16u) != 0)
+			{
+				std::size_t hi_i = 0, lo_i = 0;
+				bool have_hi = false, have_lo = false;
+				for (std::size_t i = 0; i < n; ++i)
+				{
+					if (!present_at(i)) continue;
+					if (!have_hi || spark.values[i] > spark.values[hi_i]) { hi_i = i; have_hi = true; }
+					if (!have_lo || spark.values[i] < spark.values[lo_i]) { lo_i = i; have_lo = true; }
+				}
+				if ((spark.markers & 1u) != 0 && have_hi) marker(hi_i);
+				if ((spark.markers & 2u) != 0 && have_lo) marker(lo_i);
+				if ((spark.markers & 4u) != 0 && present_at(0)) marker(0);
+				if ((spark.markers & 8u) != 0 && n > 0 && present_at(n - 1)) marker(n - 1);
+				if ((spark.markers & 16u) != 0)
+					for (std::size_t i = 0; i < n; ++i)
+						if (present_at(i) && spark.values[i] < 0.0) marker(i);
+			}
+		}
+		/* Vector chart content inside a drawing rect (bar/line/pie/scatter).
+		 * Series colours default to the Excel palette; palette index follows
+		 * series order so xlsx round-trips stay stable. */
+		void draw_chart_content(vgui_widget* widget, ovg_ctx_cb* cb, rvg_t* vg,
+			const table_chart& chart, float x, float y, float width, float height,
+			vgui_color text_color)
+		{
+			if (width <= 8.0f || height <= 8.0f)
+				return;
+			const float scale = ui_scale_of(widget);
+			static const std::uint32_t kPalette[] = {
+				0xFF4F81BDu, 0xFFC0504Du, 0xFF9BBB59u, 0xFF8064A2u,
+				0xFF4BACC6u, 0xFFF79646u, 0xFFC4BDC6u, 0xFF7D7C82u
+			};
+			auto series_color = [&](std::size_t i, vgui_color own) -> std::uint32_t {
+				return to_ovg(own ? own : kPalette[i % 8]);
+			};
+			float top = y + 4.0f * scale;
+			float bottom = y + height - 4.0f * scale;
+			const float text_h = 16.0f * scale;
+			if (chart.title_visible && !chart.title.empty())
+			{
+				draw_cell_text(widget, cb, vg, chart.title, x, top, width, text_h,
+					text_color, table_alignment::center);
+				top += text_h + 2.0f * scale;
+			}
+			float legend_h = 0.0f;
+			if (chart.legend && chart.series.size() > 1)
+				legend_h = text_h;
+			const float plot_bottom = bottom - legend_h - text_h;
+			const float plot_top = top;
+			const float plot_left = x + 34.0f * scale;
+			const float plot_right = x + width - 6.0f * scale;
+			const float plot_w = std::max(1.0f, plot_right - plot_left);
+			const float plot_h = std::max(1.0f, plot_bottom - plot_top);
+			if (!chart.has_data || chart.series.empty())
+			{
+				draw_cell_text(widget, cb, vg, "(no data)", x, y + height * 0.5f - text_h * 0.5f,
+					width, text_h, text_color, table_alignment::center);
+				return;
+			}
+			const table_chart_series& first = chart.series.front();
+			const std::size_t count = chart.kind == 2 ? first.values.size()
+				: [&]() {
+					std::size_t m = 0;
+					for (const auto& s : chart.series) m = std::max(m, s.values.size());
+					return m;
+				}();
+			if (count == 0)
+			{
+				draw_cell_text(widget, cb, vg, "(no data)", x, y + height * 0.5f - text_h * 0.5f,
+					width, text_h, text_color, table_alignment::center);
+				return;
+			}
+			auto present_of = [](const table_chart_series& s, std::size_t i) -> bool {
+				return i >= s.present.size() || s.present[i] != 0;
+			};
+			if (chart.kind == 2)
+			{
+				double total = 0.0;
+				for (double v : first.values)
+					if (v > 0.0) total += v;
+				if (total <= 0.0) return;
+				const float cx = plot_left + plot_w * 0.5f;
+				const float cy = plot_top + plot_h * 0.5f;
+				const float radius = std::min(plot_w, plot_h) * 0.5f;
+				float angle = -1.57079632679f;
+				for (std::size_t i = 0; i < first.values.size(); ++i)
+				{
+					const double v = first.values[i];
+					if (v <= 0.0 || !present_of(first, i)) continue;
+					const float sweep = static_cast<float>(v / total) * 6.28318530718f;
+					ovg_tools::fill_pie(cb, vg, cx, cy, radius, angle, angle + sweep,
+						series_color(i, first.color));
+					angle += sweep;
+				}
+			}
+			else
+			{
+				double lo = 0.0, hi = 0.0;
+				bool any = false;
+				auto consider = [&](double v, bool present) {
+					if (!present) return;
+					if (!any) { lo = hi = v; any = true; }
+					lo = std::min(lo, v);
+					hi = std::max(hi, v);
+				};
+				if (chart.kind == 3)
+				{
+					for (const auto& s : chart.series)
+						for (std::size_t i = 0; i < s.values.size(); ++i)
+						{
+							consider(s.values[i], present_of(s, i));
+							double xv = 0.0;
+							if (i < s.labels.size())
+							{
+								char* end = nullptr;
+								xv = std::strtod(s.labels[i].c_str(), &end);
+							}
+							consider(xv, i < s.labels.size());
+						}
+				}
+				else
+				{
+					for (const auto& s : chart.series)
+						for (std::size_t i = 0; i < s.values.size(); ++i)
+							consider(s.values[i], present_of(s, i));
+					lo = std::min(lo, 0.0);
+					hi = std::max(hi, 0.0);
+				}
+				if (!any) return;
+				if (hi == lo) { hi = lo + 1.0; }
+				auto map_x = [&](std::size_t i) -> float {
+					return count <= 1 ? plot_left + plot_w * 0.5f
+						: plot_left + plot_w * static_cast<float>(i) / static_cast<float>(count - 1);
+				};
+				auto map_y = [&](double v) -> float {
+					const double t = (v - lo) / (hi - lo);
+					return plot_top + plot_h - static_cast<float>(t) * plot_h;
+				};
+				const std::uint32_t axis_color = to_ovg(with_alpha(text_color, 0x88));
+				if (chart.grid)
+				{
+					for (int k = 0; k <= 4; ++k)
+					{
+						const float gy = plot_top + plot_h * static_cast<float>(k) / 4.0f;
+						ovg_tools::line(cb, vg, plot_left, gy, plot_right, gy, axis_color,
+							std::max(1.0f, scale), VG_LINE_CAP_BUTT);
+					}
+				}
+				ovg_tools::line(cb, vg, plot_left, plot_bottom, plot_right, plot_bottom,
+					axis_color, std::max(1.0f, scale), VG_LINE_CAP_BUTT);
+				char buffer[32];
+				std::snprintf(buffer, sizeof(buffer), "%g", hi);
+				draw_cell_text(widget, cb, vg, buffer, x, plot_top - text_h * 0.5f,
+					30.0f * scale, text_h, text_color, table_alignment::right);
+				std::snprintf(buffer, sizeof(buffer), "%g", lo);
+				draw_cell_text(widget, cb, vg, buffer, x, plot_bottom - text_h * 0.5f,
+					30.0f * scale, text_h, text_color, table_alignment::right);
+				if (chart.kind == 0)
+				{
+					const float slot = plot_w / static_cast<float>(count);
+					const float group_w = slot * 0.8f;
+					const float bar_w = std::max(1.0f, group_w / static_cast<float>(chart.series.size()));
+					const float zero_y = map_y(0.0);
+					for (std::size_t si = 0; si < chart.series.size(); ++si)
+					{
+						const auto& s = chart.series[si];
+						const std::uint32_t color = series_color(si, s.color);
+						for (std::size_t i = 0; i < s.values.size(); ++i)
+						{
+							if (!present_of(s, i)) continue;
+							const float bx = plot_left + slot * static_cast<float>(i) +
+								(slot - group_w) * 0.5f + bar_w * static_cast<float>(si);
+							const float top_v = map_y(std::max(0.0, s.values[i]));
+							const float bot_v = map_y(std::min(0.0, s.values[i]));
+							ovg_tools::fill_rect(cb, vg, bx, top_v, bar_w,
+								std::max(1.0f, bot_v - top_v), color);
+						}
+					}
+					for (std::size_t i = 0; i < count; ++i)
+					{
+						const std::string label = i < first.labels.size() ? first.labels[i] : std::to_string(i + 1);
+						draw_cell_text(widget, cb, vg, label,
+							plot_left + slot * static_cast<float>(i), plot_bottom + 2.0f * scale,
+							slot, text_h, text_color, table_alignment::center, true);
+					}
+				}
+				else if (chart.kind == 1)
+				{
+					for (std::size_t si = 0; si < chart.series.size(); ++si)
+					{
+						const auto& s = chart.series[si];
+						const std::uint32_t color = series_color(si, s.color);
+						std::vector<vec2> segment;
+						auto flush = [&]() {
+							if (segment.size() >= 2)
+								ovg_tools::stroke_polyline(cb, vg, segment.data(), segment.size(),
+									color, std::max(1.0f, 1.5f * scale), VG_LINE_CAP_ROUND, VG_LINE_JOIN_ROUND);
+							segment.clear();
+						};
+						for (std::size_t i = 0; i < s.values.size(); ++i)
+						{
+							if (!present_of(s, i))
+							{
+								flush();
+								continue;
+							}
+							segment.push_back({map_x(i), map_y(s.values[i])});
+						}
+						flush();
+					}
+					for (std::size_t i = 0; i < count; ++i)
+					{
+						const std::string label = i < first.labels.size() ? first.labels[i] : std::to_string(i + 1);
+						const float slot = plot_w / static_cast<float>(std::max<std::size_t>(count, 1));
+						draw_cell_text(widget, cb, vg, label,
+							(map_x(i) - slot * 0.5f), plot_bottom + 2.0f * scale,
+							slot, text_h, text_color, table_alignment::center, true);
+					}
+				}
+				else
+				{
+					double xlo = lo, xhi = hi;
+					bool first_x = true;
+					for (const auto& s : chart.series)
+						for (std::size_t i = 0; i < s.labels.size() && i < s.values.size(); ++i)
+						{
+							char* end = nullptr;
+							const double xv = std::strtod(s.labels[i].c_str(), &end);
+							if (first_x) { xlo = xhi = xv; first_x = false; }
+							xlo = std::min(xlo, xv);
+							xhi = std::max(xhi, xv);
+						}
+					if (xhi == xlo) xhi = xlo + 1.0;
+					auto map_sx = [&](double xv) -> float {
+						return plot_left + static_cast<float>((xv - xlo) / (xhi - xlo)) * plot_w;
+					};
+					for (std::size_t si = 0; si < chart.series.size(); ++si)
+					{
+						const auto& s = chart.series[si];
+						const std::uint32_t color = series_color(si, s.color);
+						for (std::size_t i = 0; i < s.values.size() && i < s.labels.size(); ++i)
+						{
+							if (!present_of(s, i)) continue;
+							char* end = nullptr;
+							const double xv = std::strtod(s.labels[i].c_str(), &end);
+							ovg_tools::fill_circle(cb, vg, map_sx(xv), map_y(s.values[i]),
+								std::max(1.5f, 2.5f * scale), color);
+						}
+					}
+				}
+			}
+			if (chart.legend && chart.series.size() > 1)
+			{
+				float lx = plot_left;
+				const float ly = bottom - text_h + 2.0f * scale;
+				for (std::size_t si = 0; si < chart.series.size(); ++si)
+				{
+					const auto& s = chart.series[si];
+					const float sw = std::max(8.0f * scale, std::min(14.0f * scale, text_h));
+					ovg_tools::fill_rect(cb, vg, lx, ly + (text_h - sw) * 0.5f, sw, sw,
+						series_color(si, s.color));
+					const float name_w = 90.0f * scale;
+					draw_cell_text(widget, cb, vg, s.name, lx + sw + 4.0f * scale, ly,
+						name_w, text_h, text_color, table_alignment::left, true);
+					lx += sw + 4.0f * scale + name_w + 10.0f * scale;
+					if (lx > plot_right) break;
+				}
+			}
+		}
 	}
 
 	/* --------------------------------------------------------------------- */
@@ -4538,6 +4903,15 @@ namespace vgui_editor_kit {
 					draw_edge(bx1 - 0.5f * scale, by0, bx1 - 0.5f * scale, by1, style.border[3]);
 				}
 
+				/* In-cell sparklines draw under text (and under in-cell images). */
+				if (source_.cell_sparkline && !is_edit_cell)
+				{
+					const table_sparkline spark = source_.cell_sparkline(row, column.id);
+					if (spark.valid)
+						draw_sparkline(widget, cb, vg, spark, cell_x, top,
+							column_width, row_height, accent);
+				}
+
 				/* In-cell images take priority over text: when the host returns
 				 * a texture for this cell the image is the cell's content, just
 				 * like Excel's "Place in Cell" pictures. */
@@ -4893,6 +5267,12 @@ namespace vgui_editor_kit {
 				else
 					vgui_custom_draw_texture_fit(widget, cb, vg, d.texture,
 						ax, ay, aw, ah, to_image_fit(d.fit), draw_tint);
+			}
+			else if (d.chart)
+			{
+				// 图表内容不随旋转（期一限制）：提示边框见选中描边。
+				draw_chart_content(widget, cb, vg, *d.chart, ax, ay, aw, ah,
+					theme.text ? theme.text : 0xFFD8DEE9u);
 			}
 
 			/* Selection / hover outline is real visual state: it is only

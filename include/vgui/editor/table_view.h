@@ -148,6 +148,19 @@ namespace vgui_editor_kit {
 		vgui_color tint = 0;	/* 0 keeps the theme/texture colour */
 	};
 
+	/* In-cell sparkline data (host-evaluated; the widget only draws). */
+	struct table_sparkline
+	{
+		bool valid = false;
+		int type = 0; /* 0 line, 1 column, 2 win/loss */
+		std::vector<double> values;
+		std::vector<char> present;
+		std::uint8_t markers = 0; /* 1 hi, 2 lo, 4 first, 8 last, 16 negative */
+		bool axis = false;
+		bool empty_as_zero = true;
+		vgui_color color = 0; /* 0 = accent */
+	};
+
 	/* How a floating drawing follows its anchor cells when layout changes.
 	 * Mirrors Excel's "move and size" / "move" / "don't move or size". */
 	enum class table_drawing_sizing
@@ -155,6 +168,27 @@ namespace vgui_editor_kit {
 		move_and_size = 0,	/* follow anchor cells in position and size */
 		move_only,			/* follow top-left anchor, keep fixed size */
 		fixed				/* stay at fixed content coordinates */
+	};
+
+	/* Host-evaluated chart payload (borrowed by table_drawing below). */
+	struct table_chart_series
+	{
+		std::string name;
+		std::vector<std::string> labels;
+		std::vector<double> values;
+		std::vector<char> present;
+		vgui_color color = 0;
+	};
+
+	struct table_chart
+	{
+		int kind = 0; /* 0 bar, 1 line, 2 pie, 3 scatter */
+		std::string title;
+		std::vector<table_chart_series> series;
+		bool legend = true;
+		bool grid = true;
+		bool title_visible = false;
+		bool has_data = false;
 	};
 
 	/* A floating picture anchored to a cell range.  Geometry is recomputed
@@ -166,6 +200,7 @@ namespace vgui_editor_kit {
 		std::string id;						/* stable id for selection / undo */
 		std::string key;					/* resource key resolved by the host */
 		vgui_texture* texture = nullptr;	/* borrowed; null -> not painted */
+		const table_chart* chart = nullptr; /* borrowed evaluated payload */
 		table_cell anchor_from{};			/* top-left anchor cell */
 		table_cell anchor_to{};				/* bottom-right anchor cell */
 		float from_dx = 0.0f, from_dy = 0.0f;	/* inset inside anchor_from */
@@ -274,6 +309,9 @@ namespace vgui_editor_kit {
 		 * Returning a null texture falls back to cell_text. */
 		std::function<table_cell_image(std::size_t row,
 			const std::string& column)> cell_image;
+		/* Optional in-cell sparkline query (host-evaluated values). */
+		std::function<table_sparkline(std::size_t row,
+			const std::string& column)> cell_sparkline;
 		/* Optional floating-drawing layer, pulled once per paint.  The host
 		 * should return only drawings intersecting the visible range for very
 		 * large sheets; geometry is recomputed from anchors each frame. */
