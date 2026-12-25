@@ -169,6 +169,7 @@ const type_descriptor descriptors[] = {
     {"switch", "Switch", false, detail::switch_properties, 144, 28},
     {"slider", "Slider", false, detail::slider_properties, 180, 28},
     {"progress", "Progress Bar", false, progress_properties, 180, 24},
+    {"combo", "Combo Box", false, detail::combo_properties, 180, 32},
     {"separator", "Separator", false, detail::separator_properties, 160, 8},
     {"list", "List", false, detail::list_properties, 210, 165},
     {"tree", "Tree", false, detail::tree_properties, 210, 180},
@@ -780,6 +781,16 @@ bool validate(const document& doc, diagnostic* error)
                     return (is_key(image) && doc.resources.contains(image)) ||
                         fail(error, icon_path, "unknown image resource key");
                 })) return false;
+                if (item.type == "combo") {
+                    std::set<std::string> values;
+                    for (const auto& option : items) {
+                        const auto& option_value = option.is_string() ? option.get_ref<const std::string&>() :
+                            option.contains("value") ? option.at("value").get_ref<const std::string&>() :
+                            option.at("text").get_ref<const std::string&>();
+                        if (!option_value.empty() && !values.insert(option_value).second)
+                            return fail(error, prop_path, "duplicate combo option value");
+                    }
+                }
             } else if (prop->type == value_type::gradient_stops) {
                 const auto* source = std::get_if<std::string>(&val);
                 std::string reason;

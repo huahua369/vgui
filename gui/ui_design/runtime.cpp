@@ -492,6 +492,101 @@ struct runtime::mounted_tree {
         const entry* owner = nullptr;
         std::map<vgui_item_id, std::string> actions;
     };
+    struct combo_state {
+        vgui_widget* button = nullptr;
+        vgui_widget* menu = nullptr;
+        std::vector<std::pair<vgui_item_id, std::string>> options; // Menu item ID -> option value.
+        int selected = -1;
+        std::string placeholder, node_id, action;
+        runtime_bindings::action_handler handler = nullptr;
+        void* user = nullptr;
+
+        int index_of(const std::string& value) const {
+            for (std::size_t i = 0; i < options.size(); ++i)
+                if (options[i].second == value) return static_cast<int>(i);
+            return -1;
+        }
+        bool is_open() const { return menu && vgui_menu_is_open(menu); }
+        void close() const { if (is_open()) vgui_menu_close(menu); }
+        void sync_button() const {
+            if (!button || !menu) return;
+            std::string label = placeholder;
+            if (selected >= 0 && selected < static_cast<int>(options.size())) {
+                const char* text = vgui_menu_get_item_text(menu, options[selected].first);
+                if (text && *text) label = text;
+            }
+            if (label != vgui_widget_get_text(button)) vgui_widget_set_text(button, label.c_str());
+        }
+        void sync_checks() const {
+            if (!menu) return;
+            for (std::size_t i = 0; i < options.size(); ++i)
+                vgui_menu_set_item_checked(menu, options[i].first, static_cast<int>(i) == selected ? 1 : 0);
+        }
+        void open() const {
+            if (!menu || !button || options.empty()) return;
+            sync_checks();
+            vgui_menu_open_below(menu, button);
+            if (selected >= 0 && is_open()) vgui_menu_set_cursor(menu, options[selected].first);
+        }
+        void select(int index, bool notify) {
+            if (index < 0 || index >= static_cast<int>(options.size()) || index == selected) return;
+            selected = index;
+            sync_button();
+            sync_checks();
+            if (notify && handler && !action.empty()) handler(node_id, action, user);
+        }
+        void step(int direction) {
+            const int count = static_cast<int>(options.size());
+            int current = selected;
+            for (int attempt = 0; attempt < count; ++attempt) {
+                current += direction;
+                if (current < 0) current = count - 1;
+                else if (current >= count) current = 0;
+                if (vgui_menu_get_item_enabled(menu, options[current].first)) {
+                    select(current, true);
+                    return;
+                }
+            }
+        }
+        void select_end(bool last) {
+            const int count = static_cast<int>(options.size());
+            for (int i = last ? count - 1 : 0; last ? i >= 0 : i < count; last ? --i : ++i)
+                if (vgui_menu_get_item_enabled(menu, options[i].first)) {
+                    select(i, true);
+                    return;
+                }
+        }
+        static void button_event(vgui_widget* widget, const vgui_event* event, void* user) {
+            auto& c = *static_cast<combo_state*>(user);
+            if (widget != c.button || !event) return;
+            if (event->type == VGUI_EVENT_CLICK) {
+                if (c.is_open()) c.close();
+                else c.open();
+                return;
+            }
+            if (event->type != VGUI_EVENT_KEY_DOWN || c.is_open()) return;
+            switch (event->key) {
+            case VGUI_KEY_UP:
+            case VGUI_KEY_DOWN:
+                if (event->mods & VGUI_MOD_ALT) c.open();
+                else c.step(event->key == VGUI_KEY_DOWN ? 1 : -1);
+                break;
+            case VGUI_KEY_HOME: c.select_end(false); break;
+            case VGUI_KEY_END: c.select_end(true); break;
+            case VGUI_KEY_ESCAPE: c.close(); break;
+            default: break;
+            }
+        }
+        static void menu_event(vgui_widget* menu, vgui_item_id item, void* user) {
+            auto& c = *static_cast<combo_state*>(user);
+            if (menu != c.menu) return;
+            for (std::size_t i = 0; i < c.options.size(); ++i)
+                if (c.options[i].first == item) {
+                    c.select(static_cast<int>(i), true);
+                    return;
+                }
+        }
+    };
     struct data_target {
         vgui_widget* widget;
         std::string_view node; // Points to the stable entry ID in this mount.
@@ -549,6 +644,7 @@ struct runtime::mounted_tree {
     vgui_widget* root = nullptr;
     std::map<std::string, entry, std::less<>> entries;
     std::map<vgui_widget*, menu_actions> menus;
+    std::map<vgui_widget*, combo_state> combos;
     std::map<std::string, data_field, std::less<>> fields;
     // Populated only after mount, when the field target vectors no longer grow.
     std::set<data_target*> active_data_transitions;
@@ -569,6 +665,11 @@ struct runtime::mounted_tree {
     float width = 0, height = 0;
     ~mounted_tree() {
         destroying = true;
+        for (const auto& [button, combo] : combos) {
+            if (!combo.menu) continue;
+            if (vgui_menu_is_open(combo.menu)) vgui_menu_close(combo.menu);
+            vgui_widget_destroy(combo.menu);
+        }
         if (active_modal.target) {
             auto* ctx = vgui_widget_get_context(root);
             if (vgui_modal_panel(ctx) == active_modal.target->panel)
@@ -923,7 +1024,7 @@ std::unique_ptr<runtime::mounted_tree> runtime::build_tree(const document& doc, 
         const auto kind = [&]() -> std::optional<vgui_widget_kind> {
             if (n.type == "panel") return VGUI_PANEL;
             if (n.type == "label") return VGUI_LABEL;
-            if (n.type == "button") return VGUI_BUTTON;
+            if (n.type == "button" || n.type == "combo") return VGUI_BUTTON;
             if (n.type == "edit") return VGUI_EDIT;
             if (n.type == "image") return VGUI_IMAGE;
             if (n.type == "gradient") return VGUI_GRADIENT;
@@ -1069,6 +1170,43 @@ std::unique_ptr<runtime::mounted_tree> runtime::build_tree(const document& doc, 
             }
         }
         detail::apply_primitive(w, n, p);
+        if (n.type == "combo") {
+            vgui_widget_set_a11y_role(w, VGUI_A11Y_ROLE_COMBOBOX);
+            auto& combo = next->combos[w];
+            combo.button = w;
+            combo.node_id = id;
+            combo.placeholder = text(n, "placeholder");
+            combo.action = text(n, "action");
+            if (!combo.action.empty()) {
+                combo.handler = bindings.on_action;
+                combo.user = bindings.user;
+            }
+            combo.menu = vgui_widget_create(ctx_, VGUI_MENU, nullptr);
+            if (!combo.menu) return false;
+            vgui_widget_set_id(combo.menu, (id + "_menu").c_str());
+            const auto options = nlohmann::json::parse(p.text("items"), nullptr, false);
+            if (options.is_array()) {
+                for (const auto& option : options) {
+                    const std::string label = option.is_string() ? option.get<std::string>() :
+                        option.value("text", std::string{});
+                    const std::string value = option.is_string() ? label : option.value("value", label);
+                    const bool enabled = !option.is_object() || !option.contains("enabled") ||
+                        option.at("enabled").get<bool>();
+                    const vgui_item_id item = vgui_menu_add_item(combo.menu, label.c_str());
+                    if (!item) continue;
+                    if (!enabled) vgui_menu_set_item_enabled(combo.menu, item, 0);
+                    combo.options.emplace_back(item, value);
+                }
+            }
+            if (p.has("menu_width")) vgui_menu_set_width(combo.menu, p.number("menu_width"));
+            if (p.has("menu_max_height")) vgui_menu_set_max_height(combo.menu, p.number("menu_max_height"));
+            vgui_menu_set_close_on_activate(combo.menu, 1);
+            vgui_menu_on_activate(combo.menu, &mounted_tree::combo_state::menu_event, &combo);
+            vgui_widget_on_event(w, &mounted_tree::combo_state::button_event, &combo);
+            combo.selected = combo.index_of(text(n, "value"));
+            combo.sync_button();
+            combo.sync_checks();
+        }
         for (const auto& binding : data_bindings()) {
             const auto it = n.props.find(binding.key);
             if (it == n.props.end()) continue;

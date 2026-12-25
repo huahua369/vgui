@@ -48,6 +48,7 @@ inline const property_descriptor menubar_properties[] = {
 // Menu entries are leaf {text, enabled?, checked?, action?, shortcut?, emoji?, icon?},
 // submenu {text, enabled?, children, shortcut?, emoji?, icon?}, or {separator:true};
 // shortcut is display-only. Menubar entries are headings {text, enabled?, children}.
+// Combo options are strings or {text, value?, enabled?}; 'value' defaults to 'text'.
 // 'children' is always an array. 'checked' (even false) makes a leaf checkable.
 // Enabled defaults to true; selected/expanded default to false. In single
 // selection mode the last selected row in document order wins.
@@ -59,7 +60,7 @@ inline constexpr std::size_t max_item_depth = 12; // Fits inside the document's 
 inline constexpr std::size_t max_row_buttons = 4;
 inline constexpr std::size_t max_label_bytes = 16384;
 
-enum class shape { list, tree, menu, menubar };
+enum class shape { list, tree, menu, menubar, combo };
 struct invalid { std::string reason; };
 
 [[noreturn]] inline void reject(const std::string& path, std::string_view reason)
@@ -141,11 +142,11 @@ inline void check_array(const json& items, shape kind, const std::string& path,
     for (std::size_t i = 0; i < items.size(); ++i) {
         const auto& item = items[i];
         const auto at = path + "[" + std::to_string(i) + "]";
-        if (kind == shape::list && item.is_string()) {
+        if ((kind == shape::list || kind == shape::combo) && item.is_string()) {
             check_text(item, at);
             continue;
         }
-        if (!item.is_object()) reject(at, kind == shape::list ? "expected a string or object" : "expected an object");
+        if (!item.is_object()) reject(at, kind == shape::list || kind == shape::combo ? "expected a string or object" : "expected an object");
         if (kind == shape::menu && item.contains("separator")) {
             check_fields(item, at, {"separator"});
             const auto& separator = item.at("separator");
@@ -168,11 +169,14 @@ inline void check_array(const json& items, shape kind, const std::string& path,
             check_fields(item, at, {"text", "enabled", "children"});
             if (children == item.end()) reject(at + ".children", "missing required array");
             break;
+        case shape::combo:
+            check_fields(item, at, {"text", "value", "enabled"});
+            break;
         }
         const auto label = item.find("text");
         if (label == item.end()) reject(at + ".text", "missing required text");
         check_text(*label, at + ".text");
-        for (const char* key : {"detail", "tooltip", "shortcut", "emoji"}) {
+        for (const char* key : {"detail", "tooltip", "shortcut", "emoji", "value"}) {
             if (const auto field = item.find(key); field != item.end()) check_text(*field, at + "." + key);
         }
         if (const auto color = item.find("text_color"); color != item.end()) {
@@ -195,7 +199,8 @@ inline void check_array(const json& items, shape kind, const std::string& path,
 inline bool parse(std::string_view type, std::string_view source, json& out, std::string& reason)
 {
     const auto kind = type == "list" ? std::optional{shape::list} : type == "tree" ? std::optional{shape::tree} :
-        type == "menu" ? std::optional{shape::menu} : type == "menubar" ? std::optional{shape::menubar} : std::nullopt;
+        type == "menu" ? std::optional{shape::menu} : type == "menubar" ? std::optional{shape::menubar} :
+        type == "combo" ? std::optional{shape::combo} : std::nullopt;
     reason.clear();
     try {
         if (!kind) reject("items", "widget type does not support collection items");

@@ -84,7 +84,7 @@ constexpr int outline_icon_size = 18;
 // Twemoji artwork (CC BY 4.0); see res/ui-designer/control-icons/README.md.
 constexpr std::string_view control_icon_types[] = {
     "panel", "label", "button", "edit", "image", "gradient", "checkbox", "radio", "switch",
-    "slider", "progress", "separator", "list", "tree", "menu", "menubar", "splitter", "tabview", "dock",
+    "slider", "progress", "separator", "list", "tree", "menu", "menubar", "splitter", "tabview", "dock", "combo",
 };
 constexpr int control_icon_size = 24;
 constexpr std::size_t control_icon_bytes = control_icon_size * control_icon_size * 4;
@@ -1930,6 +1930,9 @@ struct designer_workbench::impl {
                     row.tooltip = item.type == "list" || item.type == "tree" ?
                         strings.text("workbench.inspector.row_icons_hint",
                             R"(Optional row "icon" and up to four "buttons": [{"icon":"icons/open.png","action":"row.open"}]. Use a project-relative path or resource key. Valid edits apply immediately.)") :
+                        item.type == "combo" ?
+                        strings.text("workbench.inspector.combo_options_hint",
+                            R"(Options as ["Low","High"] or [{"text":"Low","value":"low","enabled":true}]. "value" selects the initial option. Valid edits apply immediately.)") :
                         strings.text("workbench.inspector.menu_icons_hint",
                             R"(Add "icon":"icons/open.png" to a menu item or submenu. Use a project-relative path or resource key. Valid edits apply immediately.)");
                     break;

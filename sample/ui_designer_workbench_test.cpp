@@ -396,7 +396,7 @@ void exercise_menus()
     auto* submenu = workbench.open_new_control();
     auto* resources = vgui_context_get_open_menu(ctx);
     check_menu_items(submenu, {"Panel", "Label", "Button", "Edit", "Image", "Gradient", "Checkbox", "Radio Button", "Switch",
-        "Slider", "Progress Bar", "Separator", "List", "Tree", "Menu", "Menu Bar", "Splitter", "Tab View", "Dock"});
+        "Slider", "Progress Bar", "Combo Box", "Separator", "List", "Tree", "Menu", "Menu Bar", "Splitter", "Tab View", "Dock"});
     check(vgui_menu_get_count(submenu) == static_cast<int>(ui::types().size()), "New Control does not match the schema");
     workbench.highlight(submenu, "Image");
     check(workbench.key(VGUI_KEY_ESCAPE) && !vgui_menu_is_open(submenu) &&
@@ -1881,7 +1881,7 @@ void exercise_control_schema()
             "new schema control has no default size: " + std::string(type.key));
         created.emplace(type.key, id);
     }
-    check(created.size() == 19 && created.contains("gradient"), "some declarative core controls are missing from the Resource menu");
+    check(created.size() == ui::types().size() && created.contains("gradient") && created.contains("combo"), "some declarative core controls are missing from the Resource menu");
 
     const auto tabs = created.at("tabview");
     workbench.bench.select(tabs);
@@ -2886,7 +2886,7 @@ void exercise_menu_language()
     check_controls("控件");
     auto* submenu = workbench.open_new_control();
     check_menu_items(submenu, {"面板", "标签", "按钮", "输入框", "图片", "渐变", "复选框", "单选按钮", "开关",
-        "滑块", "进度条", "分隔线", "列表", "树", "菜单", "菜单栏", "分栏", "选项卡", "停靠容器"});
+        "滑块", "进度条", "下拉框", "分隔线", "列表", "树", "菜单", "菜单栏", "分栏", "选项卡", "停靠容器"});
     workbench.highlight(submenu, "按钮");
     const auto revision = workbench.model.revision();
     workbench.strings = ui::designer_strings(designer_language::english);
@@ -2899,7 +2899,7 @@ void exercise_menu_language()
         const auto item = menu_item(resources, "New Control");
         submenu = vgui_menu_get_submenu(resources, item);
         check_menu_items(submenu, {"Panel", "Label", "Button", "Edit", "Image", "Gradient", "Checkbox", "Radio Button", "Switch",
-            "Slider", "Progress Bar", "Separator", "List", "Tree", "Menu", "Menu Bar", "Splitter", "Tab View", "Dock"});
+            "Slider", "Progress Bar", "Combo Box", "Separator", "List", "Tree", "Menu", "Menu Bar", "Splitter", "Tab View", "Dock"});
         if (vgui_menu_is_open(submenu))
             check(workbench.key(VGUI_KEY_ESCAPE) && !vgui_menu_is_open(submenu),
                 "translated New Control popup did not dismiss with Escape");
@@ -2910,7 +2910,7 @@ void exercise_menu_language()
         "translating the active menu changed the document");
     submenu = workbench.open_new_control();
     check_menu_items(submenu, {"Panel", "Label", "Button", "Edit", "Image", "Gradient", "Checkbox", "Radio Button", "Switch",
-        "Slider", "Progress Bar", "Separator", "List", "Tree", "Menu", "Menu Bar", "Splitter", "Tab View", "Dock"});
+        "Slider", "Progress Bar", "Combo Box", "Separator", "List", "Tree", "Menu", "Menu Bar", "Splitter", "Tab View", "Dock"});
     check(workbench.key(VGUI_KEY_ESCAPE) && workbench.key(VGUI_KEY_ESCAPE) && !vgui_context_get_open_menu(ctx),
         "could not dismiss the reopened New Control popup chain");
 }

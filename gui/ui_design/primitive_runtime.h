@@ -187,6 +187,8 @@ void apply_primitive(vgui_widget* widget, const node& n, const Access& props)
             if (props.has("radial")) vgui_widget_set_radial(widget, props.boolean("radial"));
             if (props.has("show_text")) vgui_widget_set_progress_text_visible(widget, props.boolean("show_text"));
         }
+    } else if (type == "combo") {
+        apply_primitive_text_alignment(widget, props);
     } else if (type == "separator") {
         const auto thickness = props.number("thickness");
         if (thickness > 0 && props.number("height") == 0)

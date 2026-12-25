@@ -405,6 +405,43 @@ void collection_json_round_trip()
     check(encode(decode(encode(full_depth))) == encode(full_depth), "deepest supported row round trips with buttons");
 }
 
+void combo_options_round_trip()
+{
+    const auto* desc = ui::find_type("combo");
+    check(desc && !desc->container && desc->initial_width > 0 && desc->initial_height > 0,
+        "combo is a leaf control descriptor");
+    for (const auto* key : {"items", "placeholder", "value", "text_align_x", "text_align_y",
+        "font_size", "font_weight", "font_slant", "text_color", "font_family",
+        "menu_width", "menu_max_height", "action", "enabled", "visible"}) {
+        check(ui::find_property("combo", key), std::string("combo exposes ") + key);
+    }
+    const auto doc = decode(json_document(R"({
+        "root":{"type":"panel","children":["mode"]},
+        "mode":{"type":"combo","props":{"placeholder":"Choose...","value":"medium",
+            "menu_width":210,"action":"mode.changed",
+            "items":["Low",{"text":"Medium","value":"medium"},{"text":"High","value":"high","enabled":false}]}}
+    })"));
+    const auto text = encode(doc);
+    check(text.find("\"items\": [") != std::string::npos && decode(text) == doc && encode(decode(text)) == text,
+        "combo options round trip canonically as a native JSON array");
+
+    const char* invalid[] = {
+        R"("[]")",
+        R"([{"value":"low"}])",
+        R"([{"text":"Low","selected":true}])",
+        R"([{"text":"Low","value":1}])",
+        R"([{"text":"Low","value":"low"},{"text":"Lower","value":"low"}])",
+        R"(["Low","Low"])",
+        R"([{"text":"Low","children":[]}])",
+        R"([{"separator":true}])",
+    };
+    for (const auto* items : invalid) {
+        const auto nodes = R"({"root":{"type":"panel","children":["mode"]},"mode":{"type":"combo","props":{"items":)"s + items + "}}}";
+        const auto error = reject_json(json_document(nodes), std::string("combo malformed items ") + items);
+        check(error.path == "/nodes/mode/props/items", "combo diagnostic points to items");
+    }
+}
+
 std::string gradient_keyframe_page(std::string_view keys)
 {
     return json_document(R"({"root":{"type":"panel","children":["paint"]},"paint":{"type":"gradient",
@@ -1584,6 +1621,7 @@ int main()
         {"font family resource validation and round trip", font_family_validation},
         {"schema, duplicates and hierarchy", reject_bad_schema_and_tree},
         {"collection JSON arrays", collection_json_round_trip},
+        {"combo options JSON", combo_options_round_trip},
         {"gradient keyframe JSON arrays", gradient_keyframe_round_trip},
         {"gradient keyframe stop round trip", gradient_keyframe_stops_round_trip},
         {"gradient keyframe stop count", gradient_keyframe_stop_count},

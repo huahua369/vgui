@@ -94,6 +94,21 @@ inline const property_descriptor separator_properties[] = {
     {"thickness", "Auto-height thickness", value_type::number, 0.0, 0, primitive_extent},
 };
 
+// Combo options are strings or {text, value?, enabled?} objects; 'value'
+// defaults to 'text' and identifies the selected option. An empty 'value'
+// selects nothing and displays 'placeholder'.
+inline const property_descriptor combo_properties[] = {
+    {"items", "Options (JSON)", value_type::items, std::string{"[]"}},
+    {"placeholder", "Placeholder", value_type::text, std::string{}},
+    {"value", "Selected value", value_type::text, std::string{}},
+    text_align_start, text_align_middle,
+    primitive_font_size, primitive_font_weight, primitive_font_slant,
+    primitive_text_color, primitive_font_family,
+    {"menu_width", "Menu width", value_type::number, 0.0, 0, primitive_extent},
+    {"menu_max_height", "Maximum menu height", value_type::number, 0.0, 0, primitive_extent},
+    {"action", "Action", value_type::action_key, std::string{}},
+};
+
 inline const property_descriptor extra_panel_properties[] = {
     {"background_style", "Background style", value_type::choice, std::string("solid"), 0, 0, fill_styles},
     {"background_gradient_direction", "Gradient direction", value_type::choice, std::string("vertical"), 0, 0, gradient_directions},

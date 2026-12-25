@@ -3230,6 +3230,116 @@ void test_radio_group_input() {
         "runtime input does not change saved initial selections");
 }
 
+void test_combo_control() {
+    ui::document doc;
+    ui::diagnostic error;
+    const bool decoded = ui::decode_json(R"({"format":"vgui-ui-design","version":1,"root":"root","nodes":{
+        "root":{"type":"panel","children":["mode"]},
+        "mode":{"type":"combo","props":{"x":20,"y":20,"width":180,"height":32,
+            "placeholder":"Choose...","value":"medium","action":"mode.changed","menu_width":200,
+            "items":[{"text":"Low","value":"low"},{"text":"Medium","value":"medium"},
+                {"text":"High","value":"high","enabled":false}]}}
+    }})", doc, &error);
+    check(decoded, "decode combo page: " + error.path + " " + error.message);
+    const auto original = doc;
+    std::unique_ptr<vgui_context, decltype(&vgui_destroy)> ctx(vgui_create(nullptr, 16), &vgui_destroy);
+    check(bool(ctx), "create combo context");
+    action_log actions;
+    ui::runtime_bindings bindings;
+    bindings.user = &actions;
+    bindings.on_action = [](std::string_view id, std::string_view action, void* user) noexcept {
+        on_action(id, action, user);
+    };
+    ui::runtime rt(ctx.get());
+    const bool mounted = rt.mount(doc, 1, bindings, &error);
+    check(mounted, "mount combo page: " + error.path + " " + error.message);
+    const auto snap = rt.layout({280, 160, 1});
+    check(bool(snap), "layout combo page");
+    auto* button = rt.widget("mode");
+    check(button && vgui_widget_get_kind(button) == VGUI_BUTTON &&
+        vgui_widget_get_a11y_role(button) == VGUI_A11Y_ROLE_COMBOBOX &&
+        std::string(vgui_widget_get_text(button)) == "Medium", "combo renders the initial selected label");
+
+    const auto& rect = node(*snap, "mode").rect_px;
+    const float cx = rect.x + rect.width / 2, cy = rect.y + rect.height / 2;
+    const auto click_button = [&]() {
+        vgui_input_mouse_move(ctx.get(), cx, cy);
+        vgui_input_mouse_down(ctx.get(), 1, cx, cy, 0);
+        vgui_input_mouse_up(ctx.get(), 1, cx, cy, 0);
+    };
+    const auto press = [&](vgui_key key, int mods = 0) {
+        vgui_input_key(ctx.get(), key, 1, mods);
+        vgui_input_key(ctx.get(), key, 0, mods);
+    };
+    click_button();
+    auto* menu = vgui_context_get_open_menu(ctx.get());
+    check(menu && std::string(vgui_widget_get_id(menu)) == "mode_menu" &&
+        vgui_menu_get_count(menu) == 3 && vgui_menu_get_width(menu) == 200.f,
+        "clicking combo opens a detached popup menu below the button");
+    const auto low = vgui_menu_get_item_at(menu, 0), medium = vgui_menu_get_item_at(menu, 1),
+        high = vgui_menu_get_item_at(menu, 2);
+    check(vgui_menu_get_cursor(menu) == medium && vgui_menu_get_item_checked(menu, medium) &&
+        !vgui_menu_get_item_enabled(menu, high), "combo starts on the current selection and honors disabled options");
+    press(VGUI_KEY_ESCAPE);
+    check(!vgui_context_get_open_menu(ctx.get()), "Escape closes the combo popup");
+
+    vgui_set_focus(ctx.get(), button);
+    auto* focused = vgui_get_focus(ctx.get());
+    press(VGUI_KEY_DOWN);
+    check(std::string(vgui_widget_get_text(button)) == "Low" && vgui_get_focus(ctx.get()) == focused &&
+        actions.calls == 1 && actions.id == "mode" && actions.action == "mode.changed",
+        "closed Down wraps past a disabled option, fires the action and keeps focus");
+    press(VGUI_KEY_HOME);
+    check(std::string(vgui_widget_get_text(button)) == "Low" && actions.calls == 1,
+        "Home on the first enabled option does not fire a duplicate action");
+    press(VGUI_KEY_END);
+    check(std::string(vgui_widget_get_text(button)) == "Medium" && actions.calls == 2,
+        "End skips the disabled last option");
+
+    press(VGUI_KEY_DOWN, VGUI_MOD_ALT);
+    menu = vgui_context_get_open_menu(ctx.get());
+    check(menu && vgui_menu_get_cursor(menu) == medium, "Alt+Down opens the combo at the current selection");
+    press(VGUI_KEY_ENTER);
+    check(!vgui_context_get_open_menu(ctx.get()) && std::string(vgui_widget_get_text(button)) == "Medium" &&
+        actions.calls == 2, "activating the checked item leaves the selection and action count unchanged");
+    press(VGUI_KEY_DOWN, VGUI_MOD_ALT);
+    menu = vgui_context_get_open_menu(ctx.get());
+    check(menu, "Alt+Down reopens the combo");
+    vgui_menu_set_cursor(menu, high);
+    press(VGUI_KEY_ENTER);
+    check(!vgui_context_get_open_menu(ctx.get()) && std::string(vgui_widget_get_text(button)) == "Medium" &&
+        actions.calls == 2, "a disabled combo option cannot be activated");
+    press(VGUI_KEY_DOWN, VGUI_MOD_ALT);
+    menu = vgui_context_get_open_menu(ctx.get());
+    check(menu, "Alt+Down opens the combo again");
+    vgui_menu_set_cursor(menu, low);
+    press(VGUI_KEY_ENTER);
+    check(std::string(vgui_widget_get_text(button)) == "Low" && actions.calls == 3,
+        "activating an enabled menu item selects its value and fires the action");
+
+    check(doc == original, "combo interaction never mutates the document");
+    ui::document empty(doc);
+    empty.nodes.at("mode").props["value"] = "";
+    empty.nodes.at("mode").props["items"] = R"json([{"text":"(None)","value":""},"One","Two"])json";
+    const bool remounted = rt.mount(empty, 2, bindings, &error);
+    check(remounted, "remount combo with an empty-valued option: " + error.path + " " + error.message);
+    check(std::string(vgui_widget_get_text(rt.widget("mode"))) == "(None)", "combo displays an empty-valued option");
+    vgui_set_focus(ctx.get(), rt.widget("mode"));
+    press(VGUI_KEY_DOWN, VGUI_MOD_ALT);
+    auto* empty_menu = vgui_context_get_open_menu(ctx.get());
+    check(empty_menu && vgui_menu_get_cursor(empty_menu) == vgui_menu_get_item_at(empty_menu, 0) &&
+        vgui_menu_get_item_checked(empty_menu, vgui_menu_get_item_at(empty_menu, 0)),
+        "an empty-valued option is checked and receives the menu cursor");
+    press(VGUI_KEY_ESCAPE);
+    empty.nodes.at("mode").props.erase("value");
+    empty.nodes.at("mode").props["items"] = R"(["One","Two"])";
+    const bool remounted_again = rt.mount(empty, 3, bindings, &error);
+    check(remounted_again, "remount combo with placeholder: " + error.path + " " + error.message);
+    check(std::string(vgui_widget_get_text(rt.widget("mode"))) == "Choose...", "combo displays its placeholder without a selection");
+    rt.unmount();
+    check(!vgui_context_get_open_menu(ctx.get()), "unmount destroys combo popups");
+}
+
 void run() {
     std::unique_ptr<vgui_context, decltype(&vgui_destroy)> ctx(vgui_create(nullptr, 16), &vgui_destroy);
     check(bool(ctx), "create headless context");
@@ -3366,6 +3476,7 @@ int main(int argc, char** argv) {
         test_switch_appearance();
         test_progress_colors();
         test_radio_group_input();
+        test_combo_control();
         test_label_orientation();
         test_font_properties();
         test_font_families();
