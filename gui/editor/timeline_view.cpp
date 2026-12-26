@@ -30,8 +30,8 @@ namespace vgui_editor_kit {
 		constexpr float kKeyframeHit = 7.0f;
 		/* Keeps edge keyframes and the playhead cap clear of the header grip. */
 		constexpr float kLaneEdgeInset = kKeyframeHit;
-		constexpr float kTransportButtonWidths[5] = { 34.0f, 28.0f, 48.0f, 28.0f, 40.0f };
-		constexpr float kTransportGap = 4.0f;
+		constexpr int kTransportSlotCount = 7;
+		constexpr float kTransportButtonWidth = 28.0f;
 		constexpr float kTransportEdge = 6.0f;
 		constexpr double kEpsilon = 1e-9;
 		constexpr double kMinPixelsPerSecond = 0.001;
@@ -60,25 +60,45 @@ namespace vgui_editor_kit {
 		{
 			switch (index)
 			{
-			case 0: // stop
-				ovg_tools::fill_rect(cb, vg, cx - s, cy - s, 2.0f * s, 2.0f * s, color);
+			case 0: // jump to start: bar + left-pointing triangle
+				ovg_tools::fill_rect(cb, vg, cx - s * 0.95f, cy - s, s * 0.35f, 2.0f * s, color);
+				ovg_tools::fill_triangle(cb, vg, cx + s * 0.8f, cy - s,
+					cx + s * 0.8f, cy + s, cx - s * 0.4f, cy, color);
 				break;
-			case 1: // previous frame
-				ovg_tools::fill_rect(cb, vg, cx - s, cy - s, s * 0.4f, 2.0f * s, color);
-				ovg_tools::fill_triangle(cb, vg, cx + s, cy - s,
-					cx + s, cy + s, cx - s * 0.4f, cy, color);
+			case 1: // previous step: diamond + left-pointing triangle
+				ovg_tools::fill_triangle(cb, vg, cx - s * 0.6f, cy - s,
+					cx - s * 0.6f, cy + s, cx + s * 0.3f, cy, color);
+				ovg_tools::fill_triangle(cb, vg, cx - s * 0.6f, cy - s,
+					cx - s * 1.5f, cy, cx - s * 0.6f, cy + s, color);
+				ovg_tools::fill_triangle(cb, vg, cx + s * 1.35f, cy - s * 0.85f,
+					cx + s * 1.35f, cy + s * 0.85f, cx + s * 0.45f, cy, color);
 				break;
-			case 2: // play / pause (caller picks via index 6)
+			case 2: // reverse play
+				ovg_tools::fill_triangle(cb, vg, cx + s * 0.8f, cy - s,
+					cx + s * 0.8f, cy + s, cx - s * 0.8f, cy, color);
+				break;
+			case 3: // play
 				ovg_tools::fill_triangle(cb, vg, cx - s * 0.8f, cy - s,
-					cx - s * 0.8f, cy + s, cx + s, cy, color);
+					cx - s * 0.8f, cy + s, cx + s * 0.8f, cy, color);
 				break;
-			case 3: // next frame
-				ovg_tools::fill_triangle(cb, vg, cx - s, cy - s,
-					cx - s, cy + s, cx + s, cy, color);
-				ovg_tools::fill_rect(cb, vg, cx + s * 0.6f, cy - s,
-					s * 0.4f, 2.0f * s, color);
+			case 4: // next step: right-pointing triangle + diamond
+				ovg_tools::fill_triangle(cb, vg, cx - s * 1.35f, cy - s * 0.85f,
+					cx - s * 1.35f, cy + s * 0.85f, cx - s * 0.45f, cy, color);
+				ovg_tools::fill_triangle(cb, vg, cx + s * 0.6f, cy - s,
+					cx + s * 0.6f, cy + s, cx - s * 0.3f, cy, color);
+				ovg_tools::fill_triangle(cb, vg, cx + s * 0.6f, cy - s,
+					cx + s * 1.5f, cy, cx + s * 0.6f, cy + s, color);
 				break;
-			case 4: // loop
+			case 5: // jump to end: right-pointing triangle + bar
+				ovg_tools::fill_triangle(cb, vg, cx - s * 0.8f, cy - s,
+					cx - s * 0.8f, cy + s, cx + s * 0.4f, cy, color);
+				ovg_tools::fill_rect(cb, vg, cx + s * 0.6f, cy - s, s * 0.35f, 2.0f * s, color);
+				break;
+			case 6: // pause
+				ovg_tools::fill_rect(cb, vg, cx - s * 0.75f, cy - s, s * 0.45f, 2.0f * s, color);
+				ovg_tools::fill_rect(cb, vg, cx + s * 0.3f, cy - s, s * 0.45f, 2.0f * s, color);
+				break;
+			case 7: // loop
 				ovg_tools::line(cb, vg, cx - s, cy - s * 0.45f,
 					cx + s * 0.45f, cy - s * 0.45f, color, 1.5f);
 				ovg_tools::fill_triangle(cb, vg, cx + s * 0.8f, cy - s * 0.9f,
@@ -88,21 +108,15 @@ namespace vgui_editor_kit {
 				ovg_tools::fill_triangle(cb, vg, cx - s * 0.8f, cy + s * 0.9f,
 					cx - s * 0.8f, cy, cx - s * 0.25f, cy + s * 0.45f, color);
 				break;
-			case 6: // pause
-				ovg_tools::fill_rect(cb, vg, cx - s, cy - s, s * 0.7f, 2.0f * s, color);
-				ovg_tools::fill_rect(cb, vg, cx + s * 0.3f, cy - s, s * 0.7f, 2.0f * s, color);
-				break;
 			default: break;
 			}
 		}
 
-		/* 播放控制按钮组右对齐：从内容区右边缘向左排布。 */
+		/* 播放控制按钮组居中排布：七个等宽槽位（含循环），暂停态中间两个槽位合并。 */
 		float transport_buttons_origin(float content_width, float scale)
 		{
-			float total = kTransportEdge * scale;
-			for (float w : kTransportButtonWidths) total += w * scale;
-			total += 4.0f * kTransportGap * scale;
-			return content_width - total;
+			const float total = kTransportSlotCount * kTransportButtonWidth * scale;
+			return std::max(0.0f, (content_width - total) * 0.5f);
 		}
 
 		bool near_time(double a, double b)
@@ -1080,7 +1094,7 @@ namespace vgui_editor_kit {
 
 	void timeline_view::play()
 	{
-		if (playing_)
+		if (playing_ && !reverse_)
 			return;
 		if (playhead_ >= duration_ && !loop_)
 		{
@@ -1088,6 +1102,21 @@ namespace vgui_editor_kit {
 			notify_playhead();
 		}
 		playing_ = true;
+		reverse_ = false;
+		notify_change();
+	}
+
+	void timeline_view::play_reverse()
+	{
+		if (playing_ && reverse_)
+			return;
+		if (playhead_ <= 0.0 && !loop_)
+		{
+			playhead_ = duration_;
+			notify_playhead();
+		}
+		playing_ = true;
+		reverse_ = true;
 		notify_change();
 	}
 
@@ -1096,6 +1125,7 @@ namespace vgui_editor_kit {
 		if (!playing_)
 			return;
 		playing_ = false;
+		reverse_ = false;
 		notify_change();
 	}
 
@@ -1104,6 +1134,7 @@ namespace vgui_editor_kit {
 		const bool was_playing = playing_;
 		const bool had_time = !near_time(playhead_, 0.0);
 		playing_ = false;
+		reverse_ = false;
 		playhead_ = 0.0;
 		if (had_time)
 			notify_playhead();
@@ -1141,7 +1172,8 @@ namespace vgui_editor_kit {
 	{
 		if (!playing_ || !std::isfinite(delta_seconds) || delta_seconds <= 0.0)
 			return;
-		double next = playhead_ + delta_seconds;
+		const double direction = reverse_ ? -1.0 : 1.0;
+		double next = playhead_ + direction * delta_seconds;
 		bool stopped = false;
 		if (loop_)
 		{
@@ -1150,7 +1182,14 @@ namespace vgui_editor_kit {
 			if (next < 0.0)
 				next += duration_;
 		}
-		else if (next >= duration_)
+		else if (reverse_ && next <= 0.0)
+		{
+			next = 0.0;
+			playing_ = false;
+			reverse_ = false;
+			stopped = true;
+		}
+		else if (!reverse_ && next >= duration_)
 		{
 			next = duration_;
 			playing_ = false;
@@ -1172,6 +1211,7 @@ namespace vgui_editor_kit {
 			return;
 		const bool was_playing = playing_;
 		playing_ = false;
+		reverse_ = false;
 		const double next = std::clamp(
 			playhead_ + (double)frames / frame_rate_, 0.0, duration_);
 		const bool moved = !near_time(next, playhead_);
@@ -1199,6 +1239,8 @@ namespace vgui_editor_kit {
 		if (playing_ == playing)
 			return;
 		playing_ = playing;
+		if (!playing_)
+			reverse_ = false;
 		notify_change();
 	}
 
@@ -1213,9 +1255,28 @@ namespace vgui_editor_kit {
 		{
 		case transport_action::stop: stop(); break;
 		case transport_action::previous_frame: step_frames(-1); break;
+		case transport_action::reverse_play:
+			if (playing_ && reverse_)
+				pause();
+			else
+				play_reverse();
+			break;
 		case transport_action::toggle_play: toggle_play(); break;
 		case transport_action::next_frame: step_frames(1); break;
 		case transport_action::toggle_loop: set_loop(!loop_); break;
+		case transport_action::jump_to_end:
+		{
+			const bool was_playing = playing_;
+			const bool moved = !near_time(playhead_, duration_);
+			playing_ = false;
+			reverse_ = false;
+			playhead_ = duration_;
+			if (moved)
+				notify_playhead();
+			if (was_playing || moved)
+				notify_change();
+			break;
+		}
 		default: break;
 		}
 	}
@@ -2300,24 +2361,22 @@ namespace vgui_editor_kit {
 			content_x < 0.0f || content_x >= m.width)
 			return -1;
 		const float scale = ui_scale();
-		float x = transport_buttons_origin(m.width, scale);
-		for (int i = 0; i < 5; ++i)
-		{
-			const float width = kTransportButtonWidths[i] * scale;
-			if (content_x >= x && content_x < x + width)
-				return i;
-			x += width + kTransportGap * scale;
-		}
-		return -1;
+		const float width = kTransportButtonWidth * scale;
+		const float left = transport_buttons_origin(m.width, scale);
+		const float total = kTransportSlotCount * width;
+		if (content_x < left || content_x >= left + total)
+			return -1;
+		const int slot = std::clamp((int)((content_x - left) / width), 0, kTransportSlotCount - 1);
+		/* 播放中中间两个槽位合并成暂停按钮。 */
+		if (slot == 3 && playing_)
+			return 2;
+		return slot;
 	}
 
 	float timeline_view::transport_button_x(int button) const
 	{
 		const float scale = ui_scale();
-		float x = transport_buttons_origin(layout_metrics().width, scale);
-		for (int i = 0; i < 5 && i < button; ++i)
-			x += kTransportButtonWidths[i] * scale + kTransportGap * scale;
-		return x;
+		return transport_buttons_origin(layout_metrics().width, scale) + button * kTransportButtonWidth * scale;
 	}
 
 	double timeline_view::choose_time_step() const
@@ -2409,9 +2468,12 @@ namespace vgui_editor_kit {
 					{
 					case 0: self->dispatch_transport(transport_action::stop); break;
 					case 1: self->dispatch_transport(transport_action::previous_frame); break;
-					case 2: self->dispatch_transport(transport_action::toggle_play); break;
-					case 3: self->dispatch_transport(transport_action::next_frame); break;
-					case 4: self->dispatch_transport(transport_action::toggle_loop); break;
+					case 2: self->dispatch_transport(self->playing_
+						? transport_action::toggle_play : transport_action::reverse_play); break;
+					case 3: self->dispatch_transport(transport_action::toggle_play); break;
+					case 4: self->dispatch_transport(transport_action::next_frame); break;
+					case 5: self->dispatch_transport(transport_action::jump_to_end); break;
+					case 6: self->dispatch_transport(transport_action::toggle_loop); break;
 					default: break;
 					}
 					return 1;
@@ -3213,7 +3275,6 @@ namespace vgui_editor_kit {
 		if (context_)
 			vgui_context_get_theme(context_, &theme);
 		const vgui_color text = theme_color(theme.text, 0xFFE8EEF8u);
-		const vgui_color accent = theme_color(theme.accent, 0xFF409EFFu);
 		const vgui_color button_bg = theme_color(theme.button_bg,
 			0xFF262D38u);
 		const vgui_color button_border = theme_color(theme.button_border,
@@ -3229,34 +3290,62 @@ namespace vgui_editor_kit {
 			x + m.width, y + m.transport_y + m.transport_height,
 			to_ovg(panel_border), 1.0f, VG_LINE_CAP_BUTT);
 
-		for (int i = 0; i < 5; ++i)
+		const float origin = transport_buttons_origin(m.width, scale);
+		const float slot = kTransportButtonWidth * scale;
+		const float total = kTransportSlotCount * slot;
+		const float by = y + m.transport_y + 4.0f * scale;
+		const float bh = 18.0f * scale;
+		const float cy = by + bh * 0.5f;
+		const float icon_s = 4.6f * scale;
+		ovg_tools::fill_round_rect(cb, vg, x + origin, by, total, bh,
+			4.0f * scale, to_ovg(button_bg));
+		ovg_tools::stroke_round_rect_frame(cb, vg, x + origin, by, total, bh,
+			4.0f * scale, to_ovg(button_border), 1.0f);
+		/* 分段按钮之间的细分隔线；暂停态中间两槽合并，不画槽 3 的分隔线。 */
+		for (int boundary = 1; boundary < kTransportSlotCount; ++boundary)
 		{
-			const bool checked = i == 4 && loop_;
-			const float bx = x + transport_button_x(i);
-			const float by = y + m.transport_y + 4.0f * scale;
-			const float bw = kTransportButtonWidths[i] * scale;
-			const float bh = 18.0f * scale;
-			ovg_tools::fill_round_rect(cb, vg, bx, by, bw, bh,
-				4.0f * scale, to_ovg(checked ? with_alpha(accent, 0x50)
-					: button_bg));
-			ovg_tools::stroke_round_rect_frame(cb, vg, bx, by, bw, bh,
-				4.0f * scale, to_ovg(checked ? accent : button_border),
-				1.0f);
-			const vgui_color icon_color = checked ? accent : text;
-			transport_icon(cb, vg, playing_ && i == 2 ? 6 : i,
-				bx + bw * 0.5f, by + bh * 0.5f, 4.6f * scale,
-				to_ovg(icon_color));
+			if (playing_ && boundary == 3)
+				continue;
+			const float sx = x + origin + boundary * slot;
+			ovg_tools::line(cb, vg, sx, by + 3.0f * scale, sx,
+				by + bh - 3.0f * scale, to_ovg(button_border), 1.0f,
+				VG_LINE_CAP_BUTT);
+		}
+		const vgui_color accent = theme_color(theme.accent, 0xFF409EFFu);
+		if (loop_)
+		{
+			ovg_tools::fill_round_rect(cb, vg, x + origin + slot * 6.0f, by,
+				slot, bh, 4.0f * scale, to_ovg(with_alpha(accent, 0x50)));
+			ovg_tools::stroke_round_rect_frame(cb, vg, x + origin + slot * 6.0f, by,
+				slot, bh, 4.0f * scale, to_ovg(accent), 1.0f);
+		}
+		const uint32_t icon_color = to_ovg(text);
+		const uint32_t loop_icon_color = to_ovg(loop_ ? accent : text);
+		if (playing_)
+		{
+			transport_icon(cb, vg, 0, x + origin + slot * 0.5f, cy, icon_s, icon_color);
+			transport_icon(cb, vg, 1, x + origin + slot * 1.5f, cy, icon_s, icon_color);
+			transport_icon(cb, vg, 6, x + origin + slot * 3.0f, cy, icon_s, icon_color);
+			transport_icon(cb, vg, 4, x + origin + slot * 4.5f, cy, icon_s, icon_color);
+			transport_icon(cb, vg, 5, x + origin + slot * 5.5f, cy, icon_s, icon_color);
+			transport_icon(cb, vg, 7, x + origin + slot * 6.5f, cy, icon_s, loop_icon_color);
+		}
+		else
+		{
+			for (int i = 0; i < kTransportSlotCount; ++i)
+				transport_icon(cb, vg, i == 6 ? 7 : i, x + origin + slot * (i + 0.5f), cy, icon_s,
+					i == 6 ? loop_icon_color : icon_color);
 		}
 
-		const float transport_left = transport_buttons_origin(m.width, scale);
-		if (transport_left > 200.0f * scale)
+		const float transport_left = origin;
+		if (transport_left > 120.0f * scale)
 		{
 			char buffer[64];
 			std::snprintf(buffer, sizeof(buffer), "%.3f / %.3f s",
 				playhead_, duration_);
 			vgui_custom_draw_text(widget, cb, vg, buffer,
 				x + kTransportEdge * scale, y + m.transport_y,
-				transport_left - kTransportEdge * scale - 8.0f * scale,
+				transport_left - 2.0f * kTransportEdge * scale,
 				m.transport_height, with_alpha(text, 0xD0), 0.0f, 0.5f);
 		}
 	}

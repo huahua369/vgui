@@ -68,9 +68,11 @@ namespace vgui_editor_kit {
 	{
 		stop,
 		previous_frame,
+		reverse_play,
 		toggle_play,
 		next_frame,
-		toggle_loop
+		toggle_loop,
+		jump_to_end
 	};
 
 	struct timeline_keyframe
@@ -286,6 +288,7 @@ namespace vgui_editor_kit {
 		void set_playhead(double seconds);
 		double playhead() const noexcept;
 		void play();
+		void play_reverse();
 		void pause();
 		/* Pauses and rewinds to 0. */
 		void stop();
@@ -489,6 +492,7 @@ namespace vgui_editor_kit {
 		bool snap_to_frames_ = true;
 		double snap_step_ = 1.0 / 30.0;
 		bool playing_ = false;
+		bool reverse_ = false;
 		bool loop_ = false;
 
 		command_stack* commands_ = nullptr;
