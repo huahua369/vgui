@@ -3190,7 +3190,7 @@ namespace hz
 				auto ew = e.what();
 				if (ew)
 				{
-					printf(ew);
+					printf("%s", ew);
 					printf("load icu error!\n");
 				}
 			}
