@@ -3292,7 +3292,7 @@ namespace hz
 	{
 		int utf;
 		int ret = 0;
-		while (utf = *utf16++)
+		while ((utf = *utf16++) != 0)
 			ret += ((utf < 0xD800) || (utf > 0xDFFF)) ? 2 : 1;
 		return ret;
 	}
