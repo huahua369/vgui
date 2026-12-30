@@ -30,7 +30,8 @@ namespace vgui_editor_kit {
 		constexpr float kKeyframeHit = 7.0f;
 		/* Keeps edge keyframes and the playhead cap clear of the header grip. */
 		constexpr float kLaneEdgeInset = kKeyframeHit;
-		constexpr int kTransportSlotCount = 7;
+		/* 基础槽位：停止 / 上一帧 / 倒放 / 播放 / 下一帧 / 终点 / 循环。 */
+		constexpr int kTransportBaseSlotCount = 7;
 		constexpr float kTransportButtonWidth = 28.0f;
 		constexpr float kTransportEdge = 6.0f;
 		constexpr double kEpsilon = 1e-9;
@@ -108,14 +109,28 @@ namespace vgui_editor_kit {
 				ovg_tools::fill_triangle(cb, vg, cx - s * 0.8f, cy + s * 0.9f,
 					cx - s * 0.8f, cy, cx - s * 0.25f, cy + s * 0.45f, color);
 				break;
+			case 8: // preview: monitor screen + play triangle
+			{
+				const float stroke = std::max(1.0f, s * 0.3f);
+				ovg_tools::stroke_round_rect_frame(cb, vg, cx - s * 1.35f,
+					cy - s * 1.05f, s * 2.7f, s * 1.8f, s * 0.35f, color, stroke);
+				ovg_tools::fill_triangle(cb, vg, cx - s * 0.35f, cy - s * 0.5f,
+					cx - s * 0.35f, cy + s * 0.5f, cx + s * 0.55f, cy, color);
+				ovg_tools::line(cb, vg, cx, cy + s * 0.75f, cx, cy + s * 1.25f,
+					color, stroke);
+				ovg_tools::line(cb, vg, cx - s * 0.55f, cy + s * 1.25f,
+					cx + s * 0.55f, cy + s * 1.25f, color, stroke);
+				break;
+			}
 			default: break;
 			}
 		}
 
-		/* 播放控制按钮组居中排布：七个等宽槽位（含循环），暂停态中间两个槽位合并。 */
-		float transport_buttons_origin(float content_width, float scale)
+		/* 播放控制按钮组居中排布：七个等宽槽位（含循环），暂停态中间两个槽位合并；
+		 * 启用预览按钮时在循环右侧追加第八个槽位。 */
+		float transport_buttons_origin(float content_width, float scale, int slots)
 		{
-			const float total = kTransportSlotCount * kTransportButtonWidth * scale;
+			const float total = slots * kTransportButtonWidth * scale;
 			return std::max(0.0f, (content_width - total) * 0.5f);
 		}
 
@@ -1277,6 +1292,7 @@ namespace vgui_editor_kit {
 				notify_change();
 			break;
 		}
+		case transport_action::preview: break;
 		default: break;
 		}
 	}
@@ -1298,6 +1314,16 @@ namespace vgui_editor_kit {
 			cancel_gesture();
 		transport_visible_ = visible;
 		clamp_scroll();
+		notify_change();
+	}
+
+	void timeline_view::set_transport_preview_visible(bool visible)
+	{
+		if (transport_preview_ == visible)
+			return;
+		transport_preview_ = visible;
+		if (widget_)
+			vgui_widget_mark_dirty(widget_);
 		notify_change();
 	}
 
@@ -2362,11 +2388,12 @@ namespace vgui_editor_kit {
 			return -1;
 		const float scale = ui_scale();
 		const float width = kTransportButtonWidth * scale;
-		const float left = transport_buttons_origin(m.width, scale);
-		const float total = kTransportSlotCount * width;
+		const int slots = kTransportBaseSlotCount + (transport_preview_ ? 1 : 0);
+		const float left = transport_buttons_origin(m.width, scale, slots);
+		const float total = slots * width;
 		if (content_x < left || content_x >= left + total)
 			return -1;
-		const int slot = std::clamp((int)((content_x - left) / width), 0, kTransportSlotCount - 1);
+		const int slot = std::clamp((int)((content_x - left) / width), 0, slots - 1);
 		/* 播放中中间两个槽位合并成暂停按钮。 */
 		if (slot == 3 && playing_)
 			return 2;
@@ -2376,7 +2403,9 @@ namespace vgui_editor_kit {
 	float timeline_view::transport_button_x(int button) const
 	{
 		const float scale = ui_scale();
-		return transport_buttons_origin(layout_metrics().width, scale) + button * kTransportButtonWidth * scale;
+		const int slots = kTransportBaseSlotCount + (transport_preview_ ? 1 : 0);
+		return transport_buttons_origin(layout_metrics().width, scale, slots) +
+			button * kTransportButtonWidth * scale;
 	}
 
 	double timeline_view::choose_time_step() const
@@ -2474,6 +2503,7 @@ namespace vgui_editor_kit {
 					case 4: self->dispatch_transport(transport_action::next_frame); break;
 					case 5: self->dispatch_transport(transport_action::jump_to_end); break;
 					case 6: self->dispatch_transport(transport_action::toggle_loop); break;
+					case 7: self->dispatch_transport(transport_action::preview); break;
 					default: break;
 					}
 					return 1;
@@ -3290,9 +3320,10 @@ namespace vgui_editor_kit {
 			x + m.width, y + m.transport_y + m.transport_height,
 			to_ovg(panel_border), 1.0f, VG_LINE_CAP_BUTT);
 
-		const float origin = transport_buttons_origin(m.width, scale);
+		const int slots = kTransportBaseSlotCount + (transport_preview_ ? 1 : 0);
+		const float origin = transport_buttons_origin(m.width, scale, slots);
 		const float slot = kTransportButtonWidth * scale;
-		const float total = kTransportSlotCount * slot;
+		const float total = slots * slot;
 		const float by = y + m.transport_y + 4.0f * scale;
 		const float bh = 18.0f * scale;
 		const float cy = by + bh * 0.5f;
@@ -3302,7 +3333,7 @@ namespace vgui_editor_kit {
 		ovg_tools::stroke_round_rect_frame(cb, vg, x + origin, by, total, bh,
 			4.0f * scale, to_ovg(button_border), 1.0f);
 		/* 分段按钮之间的细分隔线；暂停态中间两槽合并，不画槽 3 的分隔线。 */
-		for (int boundary = 1; boundary < kTransportSlotCount; ++boundary)
+		for (int boundary = 1; boundary < slots; ++boundary)
 		{
 			if (playing_ && boundary == 3)
 				continue;
@@ -3329,12 +3360,17 @@ namespace vgui_editor_kit {
 			transport_icon(cb, vg, 4, x + origin + slot * 4.5f, cy, icon_s, icon_color);
 			transport_icon(cb, vg, 5, x + origin + slot * 5.5f, cy, icon_s, icon_color);
 			transport_icon(cb, vg, 7, x + origin + slot * 6.5f, cy, icon_s, loop_icon_color);
+			if (transport_preview_)
+				transport_icon(cb, vg, 8, x + origin + slot * 7.5f, cy, icon_s, icon_color);
 		}
 		else
 		{
-			for (int i = 0; i < kTransportSlotCount; ++i)
-				transport_icon(cb, vg, i == 6 ? 7 : i, x + origin + slot * (i + 0.5f), cy, icon_s,
+			for (int i = 0; i < slots; ++i)
+			{
+				const int icon = i == 6 ? 7 : (i == 7 ? 8 : i);
+				transport_icon(cb, vg, icon, x + origin + slot * (i + 0.5f), cy, icon_s,
 					i == 6 ? loop_icon_color : icon_color);
+			}
 		}
 
 		const float transport_left = origin;

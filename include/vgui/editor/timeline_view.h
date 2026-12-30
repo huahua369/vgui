@@ -72,7 +72,9 @@ namespace vgui_editor_kit {
 		toggle_play,
 		next_frame,
 		toggle_loop,
-		jump_to_end
+		jump_to_end,
+		/* Extra button appended after loop when set_transport_preview_visible(true). */
+		preview
 	};
 
 	struct timeline_keyframe
@@ -310,6 +312,9 @@ namespace vgui_editor_kit {
 		/* Hides the transport row and disables Space playback when false.
 		 * The playback API and other keyboard navigation remain available. */
 		void set_transport_visible(bool visible);
+		/* Shows an extra preview button after the loop slot; clicking it
+		 * dispatches transport_action::preview to the listener. */
+		void set_transport_preview_visible(bool visible);
 		void set_track_header(std::string text);
 
 		/* ---- editing --------------------------------------------------- */
@@ -500,6 +505,7 @@ namespace vgui_editor_kit {
 		bool enabled_ = true;
 		bool multi_select_ = true;
 		bool transport_visible_ = true;
+		bool transport_preview_ = false;
 		std::string track_header_ = "TRACKS";
 		bool clipboard_shortcuts_enabled_ = true;
 		float drag_threshold_ = -1.0f;
